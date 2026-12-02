@@ -1,0 +1,41 @@
+"""Host and reviewer-name checks (stdlib only: usable without the `[ui]` extra)."""
+
+from __future__ import annotations
+
+import ipaddress
+import re
+
+REVIEWER_RE = re.compile(r"[A-Za-z0-9._-]{1,32}")
+DEFAULT_REVIEWER = "reviewer"
+_NOT_REVIEWER_CHAR = re.compile(r"[^A-Za-z0-9._-]")
+_MAX_REVIEWER = 32
+
+
+def host_without_port(host_header: str) -> str:
+    """The host part of a `Host` header, lowercased. IPv6 literals keep their brackets."""
+    host = host_header.strip().lower()
+    if host.startswith("["):
+        end = host.find("]")
+        return host[: end + 1] if end != -1 else host
+    if host.count(":") == 1:
+        return host.split(":", 1)[0]
+    return host
+
+
+def is_loopback(host: str) -> bool:
+    """True for `localhost`, `127.0.0.0/8` and `::1` (bracketed or not); no port allowed."""
+    name = host.strip().lower()
+    if name.startswith("[") and name.endswith("]"):
+        name = name[1:-1]
+    if name == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(name).is_loopback
+    except ValueError:
+        return False
+
+
+def sanitize_reviewer(name: str) -> str:
+    """Keep only `[A-Za-z0-9._-]`, at most 32 characters; `reviewer` when nothing is left."""
+    cleaned = _NOT_REVIEWER_CHAR.sub("", name)[:_MAX_REVIEWER]
+    return cleaned or DEFAULT_REVIEWER

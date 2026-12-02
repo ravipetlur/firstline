@@ -1,0 +1,582 @@
+"""The admin UI application: routes, page rendering and per-request database access.
+
+Every page goes through `render`, which adds the status strip; every database read or write
+goes through `db_call`, which runs it on a worker thread with its own short-lived connection
+and turns a locked database into HTTP 503.
+"""
+
+from __future__ import annotations
+
+import hmac
+import mimetypes
+import secrets
+import sqlite3
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime
+from importlib import resources
+from pathlib import Path
+from typing import Any, cast
+from urllib.parse import quote, urlsplit
+
+import uvicorn
+from jinja2 import Environment, PackageLoader, StrictUndefined
+from starlette.applications import Starlette
+from starlette.concurrency import run_in_threadpool
+from starlette.exceptions import HTTPException
+from starlette.middleware import Middleware
+from starlette.requests import Request
+from starlette.responses import (
+    HTMLResponse,
+    JSONResponse,
+    PlainTextResponse,
+    RedirectResponse,
+    Response,
+)
+from starlette.routing import BaseRoute, Mount, Route
+from starlette.staticfiles import StaticFiles
+
+from firstline.autonomy import MODE_CAPS, ActionKind, Mode
+from firstline.clock import utcnow
+from firstline.config import FirstlineConfig
+from firstline.eval.agreement import pct, pct1_floor
+from firstline.ui import db
+from firstline.ui.commands import Refused, change_mode, record_label, set_kill, whoami
+from firstline.ui.filters import age_tag, clock, short_rev, time_tag, usd
+from firstline.ui.kinds import kind_label, kind_short
+from firstline.ui.queries.autonomy import AutonomyRow, autonomy_rows
+from firstline.ui.queries.inbox import (
+    InboxItem,
+    ReviewSession,
+    pending_count,
+    pending_items,
+    receipt_text,
+    review_session,
+)
+from firstline.ui.queries.metrics import read_metrics
+from firstline.ui.queries.spend import spend_report
+from firstline.ui.queries.status import read_status
+from firstline.ui.queries.timeline import (
+    TICKET_LIMIT,
+    TicketRow,
+    Timeline,
+    find_ticket,
+    ticket_count,
+    ticket_list,
+    timeline,
+)
+from firstline.ui.security import (
+    SESSION_COOKIE,
+    SecurityMiddleware,
+    Signer,
+    read_form,
+    sanitize_reviewer,
+    session_cookie,
+)
+
+BUSY = "Database busy, try again."
+HOME = "/inbox"
+VIEWS: dict[str, str] = {
+    "inbox": "Review Inbox",
+    "tickets": "Tickets",
+    "autonomy": "Autonomy",
+    "metrics": "Metrics",
+    "spend": "Spend",
+}
+_FRIENDLY_ERRORS = {
+    404: "Nothing lives at this address.",
+    405: "That action is not available here.",
+}
+
+mimetypes.add_type("font/woff2", ".woff2")
+
+
+@dataclass(frozen=True)
+class UIContext:
+    cfg: FirstlineConfig
+    db_path: Path
+    clock: Callable[[], datetime]
+    templates: Environment
+    signer: Signer
+    token: str | None
+    default_reviewer: str
+
+
+def ctx(request: Request) -> UIContext:
+    """The app's `UIContext` (set once by `create_app`)."""
+    return cast(UIContext, request.app.state.ctx)
+
+
+def wants_json(request: Request) -> bool:
+    return "application/json" in request.headers.get("accept", "")
+
+
+def view_of(path: str) -> str:
+    """The view a path belongs to: `/tickets/jira/SUP-1` -> `tickets`; unknown -> ``."""
+    first = path.strip("/").split("/", 1)[0]
+    return first if first in VIEWS else ""
+
+
+async def db_call[T](request: Request, fn: Callable[[sqlite3.Connection], T]) -> T:
+    """Run `fn` on a worker thread with a fresh connection, closed afterwards.
+
+    A locked or busy database (the engine holding the write lock past the busy timeout)
+    becomes `HTTPException(503, "Database busy, try again.")`, never a 500 or a hang.
+    """
+    path = ctx(request).db_path
+
+    def run() -> T:
+        conn = db.connect(path)
+        try:
+            return fn(conn)
+        finally:
+            conn.close()
+
+    try:
+        return await run_in_threadpool(run)
+    except sqlite3.OperationalError as exc:
+        text = str(exc).lower()
+        if "locked" in text or "busy" in text:
+            raise HTTPException(503, BUSY, headers={"Retry-After": "1"}) from exc
+        raise
+
+
+def _base_context(request: Request) -> dict[str, Any]:
+    return {
+        "csrf": getattr(request.state, "csrf", ""),
+        "reviewer": getattr(request.state, "reviewer", ""),
+        "view": view_of(request.url.path),
+    }
+
+
+def _page(
+    request: Request, template: str, context: dict[str, Any], *, status_code: int = 200
+) -> HTMLResponse:
+    """A page without the status strip (login, errors): no database access."""
+    html = (
+        ctx(request)
+        .templates.get_template(template)
+        .render({**_base_context(request), "killed": False, **context})
+    )
+    return HTMLResponse(html, status_code=status_code, headers={"Cache-Control": "no-store"})
+
+
+async def render(
+    request: Request, template: str, context: dict[str, Any], *, status_code: int = 200
+) -> HTMLResponse:
+    """Render a view inside the shell. Adds `status`, `view`, `csrf`, `reviewer`, `killed`
+    (and `now`) to the context; `context` may set `view` itself."""
+    c = ctx(request)
+    now = c.clock()
+    status = await db_call(request, lambda conn: read_status(conn, c.cfg, now))
+    page = {
+        **_base_context(request),
+        **context,
+        "status": status,
+        "killed": status.kill.on,
+        "now": now,
+        "csrf": getattr(request.state, "csrf", ""),
+        "reviewer": getattr(request.state, "reviewer", ""),
+    }
+    html = c.templates.get_template(template).render(page)
+    return HTMLResponse(html, status_code=status_code, headers={"Cache-Control": "no-store"})
+
+
+def safe_next(target: str | None) -> str:
+    """A same-site path to return to after login; anything else goes to the inbox."""
+    if not target or not target.startswith("/") or target.startswith("//"):
+        return HOME
+    if "\\" in target or any(ch.isspace() or not ch.isprintable() for ch in target):
+        return HOME
+    parts = urlsplit(target)
+    return HOME if parts.scheme or parts.netloc else target
+
+
+async def _http_error(request: Request, exc: Exception) -> Response:
+    error = exc if isinstance(exc, HTTPException) else HTTPException(500)
+    detail = str(error.detail)
+    if detail == HTTPException(error.status_code).detail:
+        detail = _FRIENDLY_ERRORS.get(error.status_code, detail)
+    if wants_json(request):
+        return JSONResponse(
+            {"ok": False, "error": detail}, status_code=error.status_code, headers=error.headers
+        )
+    response = _page(
+        request,
+        "error.html",
+        {"code": error.status_code, "message": detail},
+        status_code=error.status_code,
+    )
+    for name, value in (error.headers or {}).items():
+        response.headers[name] = value
+    return response
+
+
+# --- endpoints -------------------------------------------------------------------------
+
+
+async def home(request: Request) -> Response:
+    return RedirectResponse(HOME, status_code=303)
+
+
+async def placeholder(request: Request) -> Response:
+    """Temporary body for views a later build step fills in."""
+    return await render(request, "placeholder.html", {})
+
+
+def _reviewer(request: Request) -> str:
+    return str(getattr(request.state, "reviewer", ""))
+
+
+def _receipt(session: ReviewSession, pending: int) -> str | None:
+    """The receipt once the queue is empty and this session labelled something."""
+    return receipt_text(session) if pending == 0 and session.reviewed else None
+
+
+async def inbox(request: Request) -> Response:
+    return await _inbox_page(request)
+
+
+async def _inbox_page(
+    request: Request, *, error: str | None = None, status_code: int = 200
+) -> HTMLResponse:
+    """The Review Inbox: the pending queue (details rendered in), the HUD or the receipt."""
+    c = ctx(request)
+    now = c.clock()
+    reviewer = _reviewer(request)
+
+    def read(conn: sqlite3.Connection) -> tuple[list[InboxItem], int, ReviewSession]:
+        items, total = pending_items(conn)
+        return items, total, review_session(conn, reviewer, now)
+
+    items, total, session = await db_call(request, read)
+    context = {
+        "view": "inbox",
+        "items": items,
+        "total": total,
+        "session": session,
+        "elapsed_s": session.elapsed_s(now),
+        "receipt": _receipt(session, total),
+        "error": error,
+    }
+    return await render(request, "inbox.html", context, status_code=status_code)
+
+
+async def tickets(request: Request) -> Response:
+    """The tickets list: newest activity first, at most 200."""
+
+    def read(conn: sqlite3.Connection) -> tuple[list[TicketRow], int]:
+        return ticket_list(conn, limit=TICKET_LIMIT), ticket_count(conn)
+
+    rows, total = await db_call(request, read)
+    return await render(request, "tickets.html", {"tickets": rows, "total": total})
+
+
+async def ticket_find(request: Request) -> Response:
+    """`/tickets/find?key=`: the newest ticket with that key (any case), or a 404 page."""
+    key = request.query_params.get("key", "").strip()
+    found = await db_call(request, lambda conn: find_ticket(conn, key)) if key else None
+    if found is None:
+        raise HTTPException(404, f"No ticket {key} in this database.")
+    source, name = found
+    return RedirectResponse(f"/tickets/{quote(source, safe='')}/{quote(name, safe='/')}", 303)
+
+
+async def ticket_timeline(request: Request) -> Response:
+    source = str(request.path_params["source"])
+    key = str(request.path_params["key"])
+    found: Timeline | None = await db_call(request, lambda conn: timeline(conn, source, key))
+    if found is None:
+        raise HTTPException(404, f"No ticket {key} in this database.")
+    return await render(request, "timeline.html", {"tl": found})
+
+
+async def post_review(request: Request) -> Response:
+    """`POST /reviews` (`outbox_id`, `label`, optional `reason`): label one proposal.
+
+    JSON callers get the new queue depth and session; forms are sent back to the inbox.
+    """
+    form = await read_form(request)
+    c = ctx(request)
+    reviewer = _reviewer(request)
+    try:
+        outbox_id = int(form.get("outbox_id", "").strip())
+    except ValueError:
+        outbox_id = 0
+    if not 0 < outbox_id < 2**63:  # SQLite integers are 64-bit
+        raise HTTPException(400, "Pick a proposal to label.")
+    label = form.get("label", "").strip()
+    reason = form.get("reason", "").strip() or None
+
+    def write(conn: sqlite3.Connection) -> tuple[int, ReviewSession]:
+        record_label(
+            conn, outbox_id=outbox_id, label=label, reason=reason, reviewer=reviewer, clock=c.clock
+        )
+        return pending_count(conn), review_session(conn, reviewer, c.clock())
+
+    try:
+        pending, session = await db_call(request, write)
+    except Refused as exc:
+        if wants_json(request):
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
+        return await _inbox_page(request, error=str(exc), status_code=409)
+    if not wants_json(request):
+        return RedirectResponse("/inbox", status_code=303)
+    return JSONResponse(
+        {
+            "ok": True,
+            "pending": pending,
+            "session": {
+                "reviewed": session.reviewed,
+                "useful": session.useful,
+                "started_at": session.started_at,
+                "last_at": session.last_at,
+                "duration": clock(session.duration_s),
+                "receipt": _receipt(session, pending),
+            },
+        }
+    )
+
+
+async def autonomy(request: Request) -> Response:
+    return await _autonomy_page(request)
+
+
+async def _autonomy_page(
+    request: Request, *, error: str | None = None, status_code: int = 200
+) -> HTMLResponse:
+    """The Autonomy screen: one row per action kind, then the kill switch panel."""
+    c = ctx(request)
+    rows: list[AutonomyRow] = await db_call(request, lambda conn: autonomy_rows(conn, c.cfg))
+    return await render(
+        request, "autonomy.html", {"rows": rows, "error": error}, status_code=status_code
+    )
+
+
+async def metrics(request: Request) -> Response:
+    """Review agreement per kind, per reviewer, and the latest reasons proposals were wrong."""
+    c = ctx(request)
+    found = await db_call(request, lambda conn: read_metrics(conn, c.cfg))
+    return await render(request, "metrics.html", {"m": found})
+
+
+async def spend(request: Request) -> Response:
+    """Spend against the day and month caps, and by day, lane and model."""
+    c = ctx(request)
+    report = await db_call(request, lambda conn: spend_report(conn, c.cfg.llm.budget, c.clock()))
+    return await render(request, "spend.html", {"report": report})
+
+
+async def post_autonomy(request: Request) -> Response:
+    """`POST /autonomy/{kind}` (`mode`): move one action kind to a mode, or say why not."""
+    form = await read_form(request)
+    try:
+        kind = ActionKind(str(request.path_params["kind"]))
+    except ValueError:
+        raise HTTPException(404, "No such action kind.") from None
+    try:
+        target = Mode(form.get("mode", "").strip())
+    except ValueError:
+        raise HTTPException(400, "Pick one of off, shadow, suggest or auto.") from None
+    c = ctx(request)
+    reviewer = _reviewer(request)
+
+    def write(conn: sqlite3.Connection) -> None:
+        change_mode(conn, c.cfg, kind=kind, target=target, reviewer=reviewer)
+
+    try:
+        await db_call(request, write)
+    except Refused as exc:
+        if wants_json(request):
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
+        return await _autonomy_page(request, error=str(exc), status_code=409)
+    if wants_json(request):
+        return JSONResponse({"ok": True, "kind": kind.value, "mode": target.value})
+    return RedirectResponse("/autonomy", status_code=303)
+
+
+def _referer_path(request: Request) -> str:
+    """The path of a same-origin `Referer`, else `/autonomy`."""
+    fallback = "/autonomy"
+    parts = urlsplit(request.headers.get("referer", ""))
+    path = parts.path
+    if parts.netloc != request.url.netloc or not path.startswith("/") or path.startswith("//"):
+        return fallback
+    if "\\" in path or any(ch.isspace() or not ch.isprintable() for ch in path):
+        return fallback
+    return path
+
+
+async def post_kill(request: Request) -> Response:
+    """`POST /kill` (`state=on|off`, `confirm`): engage the kill switch, or resume writing."""
+    form = await read_form(request)
+    state = form.get("state", "").strip()
+    if state not in ("on", "off"):
+        raise HTTPException(400, "state must be on or off.")
+    c = ctx(request)
+    reviewer = _reviewer(request)
+    on = state == "on"
+    confirm = form.get("confirm")
+
+    def write(conn: sqlite3.Connection) -> None:
+        set_kill(conn, c.cfg, on=on, confirm=confirm, reviewer=reviewer)
+
+    try:
+        await db_call(request, write)
+    except Refused as exc:
+        if wants_json(request):
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
+        return await _autonomy_page(request, error=str(exc), status_code=409)
+    if wants_json(request):
+        return JSONResponse({"ok": True, "on": on})
+    return RedirectResponse(_referer_path(request), status_code=303)
+
+
+async def login_page(request: Request) -> Response:
+    c = ctx(request)
+    target = safe_next(request.query_params.get("next"))
+    if c.token is None or request.state.session_auth:
+        return RedirectResponse(target, status_code=303)
+    return _page(
+        request, "login.html", {"next": target, "error": None, "name": request.state.reviewer}
+    )
+
+
+async def login_submit(request: Request) -> Response:
+    c = ctx(request)
+    form = await read_form(request)
+    target = safe_next(form.get("next"))
+    if c.token is None:
+        return RedirectResponse(target, status_code=303)
+    sent = form.get("token", "").strip().encode()
+    if not sent or not hmac.compare_digest(sent, c.token.encode()):
+        context = {"next": target, "error": "Wrong token.", "name": form.get("name", "")}
+        return _page(request, "login.html", context, status_code=401)
+    name = sanitize_reviewer(form.get("name") or c.default_reviewer)
+    response = RedirectResponse(target, status_code=303)
+    session_cookie(response, request, c.signer, name=name, auth=True)
+    return response
+
+
+async def logout(request: Request) -> Response:
+    await read_form(request)
+    response = RedirectResponse(
+        "/login" if ctx(request).token is not None else HOME, status_code=303
+    )
+    response.delete_cookie(SESSION_COOKIE, path="/", httponly=True, samesite="strict")
+    return response
+
+
+async def set_reviewer(request: Request) -> Response:
+    """`POST /whoami` (`name`): keep a new reviewer name in the session."""
+    form = await read_form(request)
+    try:
+        name = whoami(form.get("name", ""))
+    except Refused as exc:
+        raise HTTPException(400, str(exc)) from exc
+    response = RedirectResponse(HOME, status_code=303)
+    session_cookie(
+        response, request, ctx(request).signer, name=name, auth=request.state.session_auth
+    )
+    return response
+
+
+async def healthz(request: Request) -> Response:
+    return PlainTextResponse("ok")
+
+
+async def favicon(request: Request) -> Response:
+    """`/favicon.ico` for clients that ask for it by habit: the same SVG pages link to."""
+    icon = resources.files("firstline.ui").joinpath("static/favicon.svg").read_bytes()
+    return Response(icon, media_type="image/svg+xml", headers={"Cache-Control": "max-age=86400"})
+
+
+def routes() -> list[BaseRoute]:
+    """The routing table. Later views replace their placeholder entry here."""
+    return [
+        Route("/", home, methods=["GET"]),
+        Route("/inbox", inbox, methods=["GET"]),
+        Route("/reviews", post_review, methods=["POST"]),
+        Route("/tickets", tickets, methods=["GET"]),
+        Route("/tickets/find", ticket_find, methods=["GET"]),
+        Route("/tickets/{source}/{key:path}", ticket_timeline, methods=["GET"]),
+        Route("/autonomy", autonomy, methods=["GET"]),
+        Route("/autonomy/{kind}", post_autonomy, methods=["POST"]),
+        Route("/kill", post_kill, methods=["POST"]),
+        Route("/metrics", metrics, methods=["GET"]),
+        Route("/spend", spend, methods=["GET"]),
+        Route("/login", login_page, methods=["GET"]),
+        Route("/login", login_submit, methods=["POST"]),
+        Route("/logout", logout, methods=["POST"]),
+        Route("/whoami", set_reviewer, methods=["POST"]),
+        Route("/healthz", healthz, methods=["GET"]),
+        Route("/favicon.ico", favicon, methods=["GET"]),
+        Mount("/static", app=StaticFiles(packages=[("firstline.ui", "static")]), name="static"),
+    ]
+
+
+def _templates() -> Environment:
+    env = Environment(
+        loader=PackageLoader("firstline.ui", "templates"),
+        autoescape=True,
+        undefined=StrictUndefined,
+        trim_blocks=True,
+        lstrip_blocks=True,
+    )
+    env.filters.update(
+        usd=usd, clock=clock, time=time_tag, ago=age_tag, pct=pct, pct1=pct1_floor, rev=short_rev
+    )
+    shared: dict[str, Any] = {
+        "VIEWS": VIEWS,
+        "kind_short": kind_short,
+        "kind_label": kind_label,
+        "MODES": list(Mode),
+        "MODE_CAPS": MODE_CAPS,
+        "HOME": HOME,
+    }
+    env.globals.update(shared)
+    return env
+
+
+def create_app(
+    cfg: FirstlineConfig,
+    *,
+    db_path: Path,
+    default_reviewer: str,
+    token: str | None = None,
+    clock: Callable[[], datetime] = utcnow,
+    secret: bytes | None = None,
+) -> Starlette:
+    """The admin UI app. Migrates `db_path` once; `secret` defaults to a per-process random
+    key, so sessions end when the server restarts.
+
+    Raises `ValueError` for an empty or blank `token` (an env var set to ""): it would let
+    anyone log in with an empty field.
+    """
+    if token is not None and not token.strip():
+        raise ValueError("ui.auth_token resolved to an empty token; refusing to start")
+    db.ensure_schema(Path(db_path))
+    signer = Signer(secret if secret is not None else secrets.token_bytes(32))
+    reviewer = sanitize_reviewer(default_reviewer)
+    app = Starlette(
+        routes=routes(),
+        middleware=[
+            Middleware(SecurityMiddleware, token=token, signer=signer, default_reviewer=reviewer)
+        ],
+        exception_handlers={HTTPException: _http_error},
+    )
+    app.state.ctx = UIContext(
+        cfg=cfg,
+        db_path=Path(db_path),
+        clock=clock,
+        templates=_templates(),
+        signer=signer,
+        token=token,
+        default_reviewer=reviewer,
+    )
+    return app
+
+
+def serve(app: Starlette, *, host: str, port: int) -> None:
+    """Run the app with uvicorn (no Server header; proxy headers are not trusted)."""
+    uvicorn.run(app, host=host, port=port, server_header=False, proxy_headers=False)

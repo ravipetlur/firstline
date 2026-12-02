@@ -1,0 +1,41 @@
+{#- Shared pieces. Import with: {% from "_macros.html" import keycap, stage, ladder %} -#}
+
+{#- A key as a small mono chip: {{ keycap("⌘K") }} -#}
+{% macro keycap(k) -%}
+<kbd class="key">{{ k }}</kbd>
+{%- endmacro %}
+
+{#- A mode drawn as a print stage (DESIGN.md "Autonomy as print stages").
+    short=true prints only the mode name, for tight places like the status strip. -#}
+{% macro stage(mode, short=false) -%}
+{%- set m = mode|string -%}
+{%- set labels = {
+    "off": "OFF",
+    "shadow": "SHADOW · not written",
+    "suggest": "SUGGEST · needs you",
+    "auto": "AUTO · written",
+} -%}
+<span class="stage stage-{{ m }}" title="{{ labels[m] }}">{{ m|upper if short else labels[m] }}</span>
+{%- endmacro %}
+
+{#- Four squares, off -> shadow -> suggest -> auto. The squares up to `mode` are drawn in
+    that mode's stage look (off draws none); squares above `cap` (the kind's ceiling) are
+    dotted. -#}
+{% macro ladder(mode, cap=none) -%}
+{%- set rank = MODES.index(mode) -%}
+{%- set cap_rank = MODES.index(cap) if cap else MODES|length - 1 -%}
+<span class="ladder" role="img" aria-label="{{ mode|string }}: one of off, shadow, suggest, auto{% if cap %}; at most {{ cap|string }}{% endif %}">
+{%- for m in MODES -%}
+<span class="rung{% if rank > 0 and loop.index0 <= rank %} rung-{{ mode|string }}{% endif %}{% if loop.index0 > cap_rank %} capped{% endif %}" title="{{ m|string }}"></span>
+{%- endfor -%}
+</span>
+{%- endmacro %}
+
+{#- The evidence line for one kind, in mono: agreement, Wilson lower bound, reviews, bar. -#}
+{% macro evidence_line(ev) -%}
+{%- if ev.reviews == 0 -%}
+no reviews yet · bar {{ ev.bar|pct }}
+{%- else -%}
+agreement {{ ev.agreement|pct }} · lower bound {{ ev.lower_bound|pct1 }} · {{ ev.reviews }} review{{ "" if ev.reviews == 1 else "s" }} · bar {{ ev.bar|pct }}
+{%- endif -%}
+{%- endmacro %}

@@ -1,0 +1,48 @@
+name: Bug report
+description: Something in Firstline doesn't work as documented.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. Please don't paste real ticket text, customer data, tokens or
+        internal URLs; a synthetic example is enough. Security problems go through
+        [SECURITY.md](https://github.com/ravipetlur/firstline/blob/main/SECURITY.md), not here.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: How to reproduce
+      description: Commands, a trimmed config (secrets removed) and, if you can, a synthetic ticket.
+      render: shell
+  - type: input
+    id: version
+    attributes:
+      label: Firstline commit
+      description: Output of `git rev-parse --short HEAD` in your clone.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Triage or assist
+        - Investigate lane
+        - Writeback, autonomy or kill switch
+        - Redaction
+        - Ticket source (Jira, GitHub Issues)
+        - Slack
+        - Logs or code reader
+        - Admin UI
+        - CLI, config or doctor
+        - Other
+  - type: textarea
+    id: env
+    attributes:
+      label: Environment
+      description: OS, Python version, model provider, and which extras you installed.

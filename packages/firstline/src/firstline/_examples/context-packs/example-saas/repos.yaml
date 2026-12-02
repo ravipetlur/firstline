@@ -1,0 +1,16 @@
+# Code catalog: the repos the investigate lane may read (read-only, via local mirrors).
+# Fill it, then run `firstline code sync`. Names and URLs come only from this file.
+# `include` / `exclude` are globs over repo paths. Secret-looking paths (.env, keys,
+# credentials, .git, ...) are always denied, whatever the globs say.
+repos:
+  - name: web-app
+    url: https://git.example.com/northwind/web-app.git
+    default_branch: main
+    description: Customer-facing web app and REST API (Python).
+    exclude: ["vendor/**", "**/*.min.js"]
+    # `match`: case signals that pick this repo for an investigation, one point per signal hit.
+    match:
+      routes: [bug]
+      labels: [incident]
+      components: [web, api, webhooks]
+      keywords: [login, checkout, webhook, export, timeout, "500"]

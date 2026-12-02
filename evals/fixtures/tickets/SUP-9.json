@@ -1,0 +1,18 @@
+{
+  "source": "fake",
+  "key": "SUP-9",
+  "title": "Feature request: scheduled report emails",
+  "body": "Can reports be emailed automatically every Monday? Would save our team a lot of manual work.",
+  "status": "Open",
+  "reporter_org": "globex.example",
+  "fields": {
+    "priority": "P4"
+  },
+  "comments": [],
+  "updated": "2026-11-30T09:06:00Z",
+  "url": null,
+  "expected": {
+    "route": "feature",
+    "priority": "P4"
+  }
+}

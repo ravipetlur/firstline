@@ -1,0 +1,12 @@
+# Synthetic repo catalog for the investigate replay. The URL is fictional: replay never syncs a
+# mirror; it reads the repo's files from evals/fixtures/repos/<name>/ (next to this pack).
+repos:
+  - name: acme-api
+    url: https://git.example.com/acme/acme-api.git
+    default_branch: main
+    description: Synthetic API and webhook service for replay fixtures.
+    exclude: ["**/__pycache__/**"]
+    match:
+      routes: [bug]
+      components: [api, webhooks]
+      keywords: [webhook, retry, timeout, export, timezone]

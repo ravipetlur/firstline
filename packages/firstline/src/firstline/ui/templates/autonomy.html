@@ -1,0 +1,139 @@
+{% extends "base.html" %}
+{% from "_macros.html" import keycap, stage, ladder, evidence_line %}
+{% block title %}Autonomy{% endblock %}
+
+{% block keyhelp %}
+      <dt>{{ keycap("⇧Esc") }}</dt><dd>Hold for one second: stop every write</dd>
+{% endblock %}
+
+{% block content %}
+{%- set BUTTONS = [
+    ("off", "Off"),
+    ("shadow", "Shadow"),
+    ("suggest", "Suggest"),
+    ("auto", "Promote to auto"),
+] -%}
+<section class="view autonomy">
+  <header class="view-head auto-head">
+    <div class="auto-intro">
+      <h1 class="view-title">Autonomy</h1>
+      <p class="muted">Each action moves off, shadow, suggest, auto. Auto unlocks only when reviewers agree with the agent often enough. You flip the switch; Firstline never promotes itself.</p>
+    </div>
+    <ul class="auto-legend" aria-label="Ladder legend">
+      <li><span class="rung" aria-hidden="true"></span>off</li>
+      <li><span class="rung rung-shadow" aria-hidden="true"></span>shadow · not written</li>
+      <li><span class="rung rung-suggest" aria-hidden="true"></span>suggest · needs you</li>
+      <li><span class="rung rung-auto" aria-hidden="true"></span>auto · written</li>
+    </ul>
+  </header>
+
+  {% if error %}
+  <p class="banner banner-wrong" role="alert"><span class="banner-label">Not changed</span>{{ error }}</p>
+  {% endif %}
+
+  {% if killed %}
+  <p class="muted autonomy-killnote">Kill switch on: every action runs as shadow.</p>
+  {% endif %}
+
+  {#- Mode changes have no keyboard shortcut on purpose: they are rare and consequential. -#}
+  <section class="auto-table" aria-label="Actions">
+    <div class="auto-row auto-row-head" aria-hidden="true">
+      <span class="label">Action</span><span class="label">Ladder</span><span class="label">Evidence</span><span class="label">Mode</span>
+    </div>
+    <ul class="auto-rows">
+    {% for row in rows %}
+      {%- set ev = row.evidence -%}
+      {#- One reason under the mode group: the at-auto flag, else what blocks the next step
+          up, else what blocks auto (its cap or the evidence gate). -#}
+      {%- set rank = MODES.index(row.configured) -%}
+      {%- set up = MODES[rank + 1] if rank + 1 < MODES|length else none -%}
+      {%- set top = MODES[-1] -%}
+      {%- if row.below_bar_while_auto -%}
+        {%- set why = "At auto but below the bar now. Consider demoting." -%}
+      {%- elif up is not none and row.blockers[up] -%}
+        {%- set why = row.blockers[up] -%}
+      {%- elif row.configured != top and row.blockers[top] -%}
+        {%- set why = row.blockers[top] -%}
+      {%- else -%}
+        {%- set why = none -%}
+      {%- endif %}
+      <li class="auto-row" data-kind="{{ row.kind.value }}">
+        <div class="auto-name">
+          <h2 class="auto-title">{{ row.label }}</h2>
+          <p class="auto-desc muted">{{ row.description }}</p>
+          <p class="auto-source muted">
+            {%- if row.source == "config" -%}from firstline.yaml
+            {%- elif row.source == "invalid" -%}invalid setting, reads as shadow
+            {%- else -%}set{% if row.changed_by %} by {{ row.changed_by }}{% endif %}{% if row.changed_at %} · {{ row.changed_at|time }}{% endif %}
+            {%- endif -%}
+          </p>
+        </div>
+        <div class="auto-state">
+          {{ ladder(row.configured, row.cap) }}
+          {{ stage(row.effective) }}
+        </div>
+        <div class="auto-ev">
+          <p class="auto-evidence mono">{{- evidence_line(ev) -}}</p>
+          {% if ev.reviews %}
+          <span class="ev-bar{% if ev.clears_bar %} clears{% endif %}" style="--fill: {{ '%.3f'|format(ev.agreement) }}; --bar: {{ '%.3f'|format(ev.bar) }}" aria-hidden="true"><span class="ev-fill"></span><span class="ev-tick"></span></span>
+          {% endif %}
+        </div>
+        <div class="auto-modes">
+          <div class="seg" role="group" aria-label="Mode for {{ row.label }}">
+            {% for value, text in BUTTONS %}
+            {%- set mode = MODES[loop.index0] -%}
+            {%- set blocker = row.blockers[mode] -%}
+            <form method="post" action="/autonomy/{{ row.kind.value }}" class="seg-form">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              {% if mode == row.configured and row.source != "invalid" %}
+              <button type="button" class="seg-btn" aria-pressed="true" disabled>{{ text }}</button>
+              {% else %}
+              <button type="submit" class="seg-btn" name="mode" value="{{ value }}" aria-pressed="false"{% if blocker %} disabled title="{{ blocker }}"{% endif %}>{{ text }}</button>
+              {% endif %}
+            </form>
+            {% endfor %}
+          </div>
+          {% if why %}
+          <p class="auto-why{% if row.below_bar_while_auto %} flagged{% endif %}">{{ why }}</p>
+          {% endif %}
+        </div>
+      </li>
+    {% endfor %}
+    </ul>
+  </section>
+
+  <section class="kill-panel" aria-labelledby="kill-title">
+    <h2 class="kill-label" id="kill-title">Kill switch</h2>
+    {% if not status.kill.on %}
+    <p class="kill-head">Stop everything</p>
+    <p>Every action drops to shadow at once. Firstline keeps reading and proposing; nothing reaches Jira or Slack until someone types <span class="mono">resume</span>.</p>
+    <div class="kill-actions">
+      <form method="post" action="/kill" class="kill-panel-form">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="state" value="on">
+        <button type="submit" class="kill-btn">Stop everything</button>
+      </form>
+      <span class="kill-hold mono">or hold {{ keycap("⇧Esc") }} anywhere for 1s</span>
+    </div>
+    {% else %}
+    <p class="kill-head">Everything is stopped</p>
+    {% if status.kill.source == "settings" %}
+    <p class="kill-panel-state mono"><b>KILLED</b>{% if status.kill.at %} {{ status.kill.at|time }}{% endif %}{% if status.kill.by %} by {{ status.kill.by }}{% endif %} · nothing is being written</p>
+    <form method="post" action="/kill" class="kill-actions kill-panel-resume">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="state" value="off">
+      <label for="resume-confirm">Type resume to restart</label>
+      <input class="kill-input mono" id="resume-confirm" name="confirm" placeholder="resume" autocomplete="off" spellcheck="false">
+      <button type="submit" class="kill-btn">Resume</button>
+    </form>
+    {% elif status.kill.source == "config" %}
+    <p class="kill-panel-state mono"><b>KILLED</b> · set in firstline.yaml · nothing is being written</p>
+    <p>The kill switch is on in firstline.yaml (safety.kill_switch). Turn it off there.</p>
+    {% else %}
+    <p class="kill-panel-state mono"><b>KILLED</b> · nothing is being written</p>
+    <p>Settings are unreadable, so Firstline treats the kill switch as on.</p>
+    {% endif %}
+    {% endif %}
+  </section>
+</section>
+{% endblock %}

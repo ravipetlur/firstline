@@ -1,0 +1,73 @@
+{% extends "base.html" %}
+{% block title %}Spend{% endblock %}
+
+{#- One 28px table: a name, calls, tokens, then the line's share of the biggest line as a bar
+    beside its dollars. The three tables share one column template so their columns line up. -#}
+{% macro spend_table(heading, lines, first_col) %}
+{%- set top = lines|map(attribute="usd")|max -%}
+<section class="spend-group">
+  <h2 class="section-title">{{ heading }}</h2>
+  <table class="table spend-table">
+    <thead>
+      <tr>
+        <th scope="col">{{ first_col }}</th>
+        <th scope="col" class="num col-calls">Calls</th>
+        <th scope="col" class="num col-tokens">Input tokens</th>
+        <th scope="col" class="num col-tokens">Output tokens</th>
+        <th scope="col" class="col-bar"><span class="sr-only">Share of the largest line</span></th>
+        <th scope="col" class="num col-usd">Spend</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for line in lines %}
+      <tr>
+        <td class="mono">{{ line.name }}</td>
+        <td class="num mono">{{ line.calls }}</td>
+        <td class="num mono col-tokens">{{ "{:,}".format(line.input_tokens) }}</td>
+        <td class="num mono col-tokens">{{ "{:,}".format(line.output_tokens) }}</td>
+        <td class="spend-bar-cell"><span class="bar" aria-hidden="true"><span class="bar-fill" style="--fill: {{ ((line.usd / top)|float|round(3)) if top > 0 else 0 }}"></span></span></td>
+        <td class="num mono">{{ line.usd|usd }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endmacro %}
+
+{% macro cap_meter(label, spent, cap, ratio, unit) %}
+<div class="cap-meter{% if ratio > 1 %} over{% elif ratio >= 0.8 %} near{% endif %}">
+  <p class="cap-meter-label">{{ label }}</p>
+  <p class="cap-meter-figure mono">{{ spent|usd }} of {{ cap|usd }} {{ unit }}</p>
+  <div class="cap-meter-track" role="img" aria-label="{{ (ratio * 100)|int }}% of the {{ unit }} cap"><span class="cap-meter-fill" style="--fill: {{ [ratio, 1]|min|round(3) }}"></span></div>
+</div>
+{% endmacro %}
+
+{% block content %}
+{%- set MODE_COPY = {
+    "enforce": "enforce: past a day or month cap, optional model calls stop; essential ones keep going up to twice the day cap, never past the month cap",
+    "alert": "alert: day and month caps only raise an alert and calls continue; the per-run limit still stops a run",
+} -%}
+<section class="view spend">
+  <header class="view-head">
+    <h1 class="view-title">Spend</h1>
+    <p class="muted">UTC days. Open reservations count at their estimate, released ones not at all.</p>
+  </header>
+
+  {% if report.by_day or report.month > 0 or report.open_reservations %}
+  <div class="cap-meters">
+    {{ cap_meter("Today", report.today, report.per_day, report.day_ratio, "today") }}
+    {{ cap_meter("This month", report.month, report.per_month, report.month_ratio, "this month") }}
+  </div>
+  <p class="spend-caps">Per run: max <span class="mono">{{ report.per_run|usd }}</span> · {{ MODE_COPY.get(report.mode, "mode: " ~ report.mode) }}{% if report.open_reservations %} · <span class="mono">{{ report.open_reservations }}</span> open reservation{{ "" if report.open_reservations == 1 else "s" }}{% endif %}</p>
+
+  {% if report.by_day %}{{ spend_table("By day, last 30 days", report.by_day, "Day") }}{% endif %}
+  {% if report.by_lane %}{{ spend_table("By lane", report.by_lane, "Lane") }}{% endif %}
+  {% if report.by_model %}{{ spend_table("By model", report.by_model, "Model") }}{% endif %}
+  {% else %}
+  <div class="empty">
+    <p class="empty-title">No model calls yet.</p>
+    <p class="muted">Spend appears here after the first run calls a model.</p>
+  </div>
+  {% endif %}
+</section>
+{% endblock %}

@@ -1,0 +1,49 @@
+[project]
+name = "firstline-workspace"
+version = "0.0.0"
+description = "Workspace root for Firstline (not published)."
+requires-python = ">=3.12"
+dependencies = []
+
+[tool.uv.workspace]
+members = ["packages/*"]
+
+[tool.uv.sources]
+firstline = { workspace = true }
+
+[dependency-groups]
+dev = [
+    "firstline",
+    "pytest",
+    "pytest-socket",
+    "respx",
+    "hypothesis",
+    "ruff",
+    "pyright",
+    "import-linter",
+    "types-PyYAML",
+]
+
+[tool.pytest.ini_options]
+addopts = "--disable-socket --allow-unix-socket -m 'not live'"
+testpaths = ["tests"]
+markers = [
+    "live: calls a real vendor API and costs money; deselected unless run with -m live",
+    "canary: runs the real bundled Claude Code CLI against a localhost stub (FIRSTLINE_CANARY=1)",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.pyright]
+include = ["packages/firstline/src"]
+pythonVersion = "3.12"
+typeCheckingMode = "strict"
+reportMissingTypeStubs = false
+
+[tool.ruff.lint.isort]
+known-first-party = ["firstline"]

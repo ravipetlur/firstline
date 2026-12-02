@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% from "_macros.html" import keycap %}
+{% block title %}{{ code }}{% endblock %}
+{% block shell %}
+<main id="main" class="gate">
+  <section class="gate-card">
+    <p class="mark">Firstline</p>
+    <p class="error-code mono">{{ code }}</p>
+    <h1 class="view-title">{{ message }}</h1>
+    <p class="gate-actions"><a class="btn" href="{{ HOME }}">Back to the Review Inbox</a> <span class="muted">or press</span> {{ keycap("G") }} {{ keycap("I") }}</p>
+  </section>
+</main>
+{% endblock %}

@@ -1,0 +1,39 @@
+# USD per million tokens. Prices are kept as strings so they parse to Decimal without
+# float error. Operators override or add models under `llm.pricing` in the config.
+#
+# RE-CHECK BEFORE A RELEASE against the vendors' pricing pages: the Anthropic cache_write
+# rates, the Haiku cache_read rate, and both OpenAI rows.
+#
+# Gemini ships no rows: Gemini's published rates were inconsistent when this was written.
+# Operators add their model under `llm.pricing`.
+effective = "2026-12-01"
+
+[models."claude-opus-5-5"]
+input = "4.00"
+output = "20.00"
+cache_read = "0.20"
+cache_write = "5.00"
+
+[models."claude-sonnet-5-5"]
+input = "2.00"
+output = "10.00"
+cache_read = "0.10"
+cache_write = "2.50"
+
+[models."claude-haiku-5-5"]
+input = "0.10"
+output = "0.50"
+cache_read = "0.01"
+cache_write = "0.125"
+
+[models."gpt-5.5"]
+input = "5.00"
+output = "30.00"
+cache_read = "0.50"
+cache_write = "0"
+
+[models."gpt-5.4"]
+input = "2.50"
+output = "15.00"
+cache_read = "0.25"
+cache_write = "0"

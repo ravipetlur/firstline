@@ -1,0 +1,15 @@
+# Example team map: which team owns each route, and where to tell them.
+# Phase 0 does not read this file yet; it documents the shape a context pack carries.
+teams:
+  - name: support
+    routes: [support, duplicate]
+    slack_channel: "#support-eng"
+  - name: product-engineering
+    routes: [bug]
+    slack_channel: "#eng-triage"
+  - name: product
+    routes: [feature]
+    slack_channel: "#product-feedback"
+  - name: trust-and-safety
+    routes: [spam]
+    slack_channel: null          # spam is never announced

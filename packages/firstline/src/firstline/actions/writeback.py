@@ -1,0 +1,382 @@
+"""Writeback: the only code allowed to call write methods on connectors.
+
+Every submit re-checks, in order: scrub, autonomy mode (kill switch read now), the job's
+fencing token, and the ticket revision. A note (internal or investigation) for a source with
+no internal-note path (public comments only, such as GitHub) is refused right after the intent
+row. Every outcome lands in the outbox and the audit log. Anything unexpected fails closed.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import sqlite3
+from collections.abc import Callable
+from datetime import datetime
+from enum import StrEnum
+
+from firstline.actions.models import ActionProposal
+from firstline.autonomy import ActionKind, Mode, effective_mode
+from firstline.case import case_revision
+from firstline.clock import utcnow
+from firstline.connectors.base import (
+    SOURCES_WITHOUT_INTERNAL_NOTES,
+    NoteCapability,
+    NoteWriter,
+    Notifier,
+    TicketReader,
+    VisibilityNotConfirmedError,
+)
+from firstline.safety.scrub import scrub
+from firstline.store import Job, JobQueue, SettingsStore, audit
+from firstline.store.db import iso, transaction
+
+log = logging.getLogger(__name__)
+
+ACTOR = "writeback"
+
+
+class WriteOutcome(StrEnum):
+    OFF = "off"
+    SHADOWED = "shadowed"
+    SUGGESTED = "suggested"
+    WRITTEN = "written"
+    ALREADY_WRITTEN = "already_written"
+    SUPERSEDED = "superseded"
+    REFUSED_UNSUPPORTED = "refused_unsupported"
+    REFUSED_STALE_FENCE = "refused_stale_fence"
+    REFUSED_SCRUB = "refused_scrub"
+    UNCERTAIN = "uncertain"
+
+
+_NOTE_KINDS = frozenset({ActionKind.INTERNAL_NOTE, ActionKind.INVESTIGATION_NOTE})
+
+_MODE_OUTCOME = {
+    Mode.OFF: WriteOutcome.OFF,
+    Mode.SHADOW: WriteOutcome.SHADOWED,
+    Mode.SUGGEST: WriteOutcome.SUGGESTED,
+}
+
+
+def _render(proposal: ActionProposal) -> str:
+    """The exact text that would leave the system, for scrubbing."""
+    if proposal.kind in _NOTE_KINDS:
+        if proposal.note is None:
+            raise ValueError(f"{proposal.kind.name} proposal requires a note")
+        if proposal.note.run_id != proposal.run_id:
+            raise ValueError("note.run_id must equal proposal.run_id")
+        return proposal.note.to_plain()
+    if proposal.kind == ActionKind.SLACK_MESSAGE:
+        if proposal.slack is None:
+            raise ValueError("SLACK_MESSAGE proposal requires a slack message")
+        return "\n".join(
+            [proposal.slack.text, *([proposal.slack.link] if proposal.slack.link else [])]
+        )
+    return "\n".join(proposal.payload.values())
+
+
+def _short(exc: BaseException) -> str:
+    return f"{type(exc).__name__}: {str(exc)[:200]}"
+
+
+class Writeback:
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        settings: SettingsStore,
+        queue: JobQueue,
+        autonomy: dict[ActionKind, Mode],
+        readers: dict[str, TicketReader],
+        note_writers: dict[str, NoteWriter],
+        notifier: Notifier | None,
+        slack_channel: str | None,
+        bot_account_ids: frozenset[str],
+        originals: Callable[[str], frozenset[str]],
+        allowed_hosts: frozenset[str],
+        clock: Callable[[], datetime] = utcnow,
+        config_kill_switch: bool = False,
+    ) -> None:
+        # A source whose comments are public must never be given an internal-note writer.
+        for name in note_writers:
+            if name in SOURCES_WITHOUT_INTERNAL_NOTES:
+                raise ValueError(f"source {name!r} cannot have an internal-note writer")
+        self._conn = conn
+        self._settings = settings
+        self._queue = queue
+        self._autonomy = autonomy
+        self._readers = readers
+        self._note_writers = note_writers
+        self._notifier = notifier
+        self._slack_channel = slack_channel
+        self._bot_account_ids = bot_account_ids
+        self._originals = originals
+        self._allowed_hosts = allowed_hosts
+        self._clock = clock
+        self._config_kill_switch = config_kill_switch
+
+    # -- bookkeeping -------------------------------------------------------------------
+
+    def _insert(
+        self, proposal: ActionProposal, mode: Mode | None, outcome: str, payload: dict[str, object]
+    ) -> int:
+        now = iso(self._clock())
+        cur = self._conn.execute(
+            "INSERT INTO outbox (run_id, kind, source, key, stage, mode, outcome, payload_json,"
+            " created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                proposal.run_id,
+                proposal.kind.value,
+                proposal.source,
+                proposal.key,
+                proposal.stage,
+                mode.value if mode is not None else None,
+                outcome,
+                json.dumps(payload, sort_keys=True),
+                now,
+                now,
+            ),
+        )
+        assert cur.lastrowid is not None
+        return cur.lastrowid
+
+    def _finish(
+        self,
+        row_id: int,
+        proposal: ActionProposal,
+        outcome: str,
+        *,
+        external_id: str | None = None,
+        error: str | None = None,
+    ) -> None:
+        detail: dict[str, object] = {
+            "outbox_id": row_id,
+            "outcome": outcome,
+            "kind": proposal.kind.value,
+            "run_id": proposal.run_id,
+            "source": proposal.source,
+            "key": proposal.key,
+        }
+        if external_id is not None:
+            detail["external_id"] = external_id
+        if error is not None:
+            detail["error"] = error
+        try:
+            with transaction(self._conn):
+                self._update_outbox(row_id, outcome, external_id)
+                audit(
+                    self._conn,
+                    actor=ACTOR,
+                    event="writeback.outcome",
+                    detail=detail,
+                    clock=self._clock,
+                )
+        except Exception:
+            # The outbox is the source of truth: never lose the outcome (especially a
+            # successful post) because the audit trail failed.
+            log.exception("writeback audit failed for outbox row %s", row_id)
+            self._update_outbox(row_id, outcome, external_id)
+
+    def _row_outcome(self, row_id: int) -> str | None:
+        row = self._conn.execute("SELECT outcome FROM outbox WHERE id=?", (row_id,)).fetchone()
+        return None if row is None else str(row["outcome"])
+
+    def _update_outbox(self, row_id: int, outcome: str, external_id: str | None) -> None:
+        self._conn.execute(
+            "UPDATE outbox SET outcome=?, external_id=COALESCE(?, external_id), updated_at=?"
+            " WHERE id=?",
+            (outcome, external_id, iso(self._clock()), row_id),
+        )
+
+    def _done(
+        self,
+        row_id: int,
+        proposal: ActionProposal,
+        outcome: WriteOutcome,
+        external_id: str | None = None,
+    ) -> WriteOutcome:
+        self._finish(row_id, proposal, outcome.value, external_id=external_id)
+        return outcome
+
+    # -- the single guarded write path -------------------------------------------------
+
+    def _kill_switch(self) -> bool:
+        """Read the switch now; any failure reads as on (fail closed)."""
+        try:
+            return self._settings.kill_switch()
+        except Exception as exc:
+            log.exception("kill switch unreadable; treating as on")
+            try:
+                audit(
+                    self._conn,
+                    actor=ACTOR,
+                    event="writeback.kill_switch_unreadable",
+                    detail={"error": _short(exc)},
+                    clock=self._clock,
+                )
+            except Exception:
+                log.exception("could not audit kill switch failure")
+            return True
+
+    def submit(self, proposal: ActionProposal, *, job: Job) -> WriteOutcome:
+        if self._conn.in_transaction:
+            # The write-ahead row must be committed before anything is posted.
+            raise RuntimeError("Writeback.submit requires a connection with no open transaction")
+        text = _render(proposal)  # ValueError for a malformed proposal (programming error)
+
+        # (1) scrub. Violations are recorded; the offending text itself is not persisted.
+        result = scrub(
+            text, originals=self._originals(proposal.run_id), allowed_hosts=self._allowed_hosts
+        )
+        if not result.ok:
+            row_id = self._insert(proposal, None, "intent", {"violations": list(result.violations)})
+            return self._done(row_id, proposal, WriteOutcome.REFUSED_SCRUB)
+
+        # (2) mode, read right now: a settings override beats the config default (unreadable
+        # reads as shadow), then caps and both kill switches apply. Unconfigured kinds are OFF.
+        mode = effective_mode(
+            proposal.kind,
+            self._settings.autonomy_mode(
+                proposal.kind, self._autonomy.get(proposal.kind, Mode.OFF)
+            ),
+            kill_switch=self._config_kill_switch or self._kill_switch(),
+        )
+
+        # (3) intent
+        row_id = self._insert(proposal, mode, "intent", proposal.model_dump(mode="json"))
+
+        # (3b) a public-only source (GitHub) never receives a note of any kind (internal or
+        # investigation): every mode but off
+        if (
+            mode != Mode.OFF
+            and proposal.kind in _NOTE_KINDS
+            and proposal.source in SOURCES_WITHOUT_INTERNAL_NOTES
+        ):
+            return self._done(row_id, proposal, WriteOutcome.REFUSED_UNSUPPORTED)
+
+        # (4) nothing leaves the system below AUTO
+        if mode != Mode.AUTO:
+            return self._done(row_id, proposal, _MODE_OUTCOME[mode])
+
+        try:
+            return self._write(proposal, job, row_id)
+        except BaseException as exc:
+            try:
+                # A post-claim failure was already recorded as 'uncertain'; keep it.
+                if self._row_outcome(row_id) != WriteOutcome.UNCERTAIN.value:
+                    self._finish(row_id, proposal, "error", error=_short(exc))
+            except Exception:
+                log.exception("could not record writeback error for outbox row %s", row_id)
+            raise
+
+    def _write(self, proposal: ActionProposal, job: Job, row_id: int) -> WriteOutcome:
+        # (5) bind the proposal to the job, then fence
+        if (proposal.source, proposal.key, proposal.revision, proposal.stage) != (
+            job.source,
+            job.key,
+            job.revision,
+            job.stage,
+        ):
+            return self._done(row_id, proposal, WriteOutcome.REFUSED_STALE_FENCE)
+        if not self._queue.is_current(job):
+            return self._done(row_id, proposal, WriteOutcome.REFUSED_STALE_FENCE)
+
+        reader = self._readers.get(proposal.source)
+        if reader is None:
+            return self._done(row_id, proposal, WriteOutcome.REFUSED_UNSUPPORTED)
+
+        # (6) revision
+        case = reader.get_case(proposal.key)
+        if case_revision(case, bot_account_ids=self._bot_account_ids) != proposal.revision:
+            return self._done(row_id, proposal, WriteOutcome.SUPERSEDED)
+
+        # (7) capability, idempotency, post
+        writer: NoteWriter | None = None
+        if proposal.kind in _NOTE_KINDS:
+            writer = self._note_writers.get(proposal.source)
+            if writer is None or writer.capability(proposal.key) == NoteCapability.UNSUPPORTED:
+                return self._done(row_id, proposal, WriteOutcome.REFUSED_UNSUPPORTED)
+        elif proposal.kind == ActionKind.SLACK_MESSAGE:
+            if self._notifier is None or not self._slack_channel:
+                return self._done(row_id, proposal, WriteOutcome.REFUSED_UNSUPPORTED)
+        else:
+            return self._done(row_id, proposal, WriteOutcome.REFUSED_UNSUPPORTED)
+
+        prior = self._claim_posting(row_id, proposal)
+        if prior is not None:
+            return self._done(row_id, proposal, prior[0], prior[1])
+
+        if writer is not None:
+            assert proposal.note is not None
+            existing = writer.find_note_by_marker(proposal.key, proposal.note.marker)
+            if existing is not None:
+                return self._done(row_id, proposal, WriteOutcome.ALREADY_WRITTEN, existing)
+
+        # The lease may have lapsed during the calls above: re-check right before posting.
+        if not self._queue.is_current(job):
+            return self._done(row_id, proposal, WriteOutcome.REFUSED_STALE_FENCE)
+
+        try:
+            if writer is not None:
+                assert proposal.note is not None
+                external_id = writer.post_internal_note(proposal.key, proposal.note)
+            else:
+                assert self._notifier is not None and self._slack_channel
+                assert proposal.slack is not None
+                external_id = self._notifier.post_message(self._slack_channel, proposal.slack)
+        except BaseException as exc:
+            # The server may have accepted the write: never retry it blindly.
+            self._finish(row_id, proposal, WriteOutcome.UNCERTAIN.value, error=_short(exc))
+            if isinstance(exc, VisibilityNotConfirmedError):
+                self._trip_kill_switch(row_id, proposal, exc)
+            raise
+        return self._done(row_id, proposal, WriteOutcome.WRITTEN, external_id)
+
+    def _trip_kill_switch(self, row_id: int, proposal: ActionProposal, exc: BaseException) -> None:
+        """A note may have gone out public: stop every further write until an operator looks."""
+        log.error("kill switch tripped: %s", _short(exc))
+        try:
+            self._settings.set_kill_switch(True, actor=ACTOR)  # audited as settings.set
+            audit(
+                self._conn,
+                actor=ACTOR,
+                event="writeback.kill_switch_tripped",
+                detail={
+                    "outbox_id": row_id,
+                    "kind": proposal.kind.value,
+                    "source": proposal.source,
+                    "key": proposal.key,
+                    "error": _short(exc),
+                },
+                clock=self._clock,
+            )
+        except Exception:
+            log.exception("could not trip the kill switch after outbox row %s", row_id)
+
+    def _claim_posting(
+        self, row_id: int, proposal: ActionProposal
+    ) -> tuple[WriteOutcome, str | None] | None:
+        """Write-ahead: mark this row 'posting' (committed) and look for an earlier attempt
+        at the same (kind, source, key, revision, stage). Returns the outcome to report instead of
+        posting, or None when this row may post."""
+        with transaction(self._conn):
+            self._update_outbox(row_id, "posting", None)
+            rows = self._conn.execute(
+                "SELECT outcome, external_id FROM outbox WHERE id != ? AND kind=? AND source=?"
+                " AND key=? AND stage=? AND outcome IN ('written', 'posting', 'uncertain')"
+                " AND json_extract(payload_json, '$.revision')=? ORDER BY id",
+                (
+                    row_id,
+                    proposal.kind.value,
+                    proposal.source,
+                    proposal.key,
+                    proposal.stage,
+                    proposal.revision,
+                ),
+            ).fetchall()
+        for r in rows:
+            if r["outcome"] == "written":
+                return WriteOutcome.ALREADY_WRITTEN, r["external_id"]
+        if rows:
+            return WriteOutcome.UNCERTAIN, None
+        return None

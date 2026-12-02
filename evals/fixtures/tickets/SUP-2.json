@@ -1,0 +1,26 @@
+{
+  "source": "fake",
+  "key": "SUP-2",
+  "title": "How to export reports to CSV",
+  "body": "Our finance team wants to export monthly usage reports as CSV. Is there a built-in option or an API?",
+  "status": "Open",
+  "reporter_org": "globex.example",
+  "fields": {
+    "priority": "P4"
+  },
+  "comments": [
+    {
+      "id": "c1",
+      "author_id": "user-ana",
+      "body": "Following up, still need this by Friday.",
+      "created": "2026-11-30T08:30:00Z",
+      "internal": false
+    }
+  ],
+  "updated": "2026-11-30T08:17:00Z",
+  "url": null,
+  "expected": {
+    "route": "support",
+    "priority": "P4"
+  }
+}

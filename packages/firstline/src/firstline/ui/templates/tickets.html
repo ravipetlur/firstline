@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% block title %}Tickets{% endblock %}
+{% block content %}
+<section class="view">
+  <header class="view-head">
+    <h1 class="view-title">Tickets</h1>
+    {% if tickets %}
+    <p class="muted">Newest activity first.{% if tickets|length < total %} Showing {{ tickets|length }} of {{ total }}.{% endif %}</p>
+    {% endif %}
+  </header>
+  {% if tickets %}
+  <table class="table tickets">
+    <thead>
+      <tr>
+        <th scope="col">Ticket</th>
+        <th scope="col">Title</th>
+        <th scope="col">Last activity</th>
+        <th scope="col" class="num">Runs</th>
+        <th scope="col" class="num">Pending</th>
+        <th scope="col" class="num">Reviewed</th>
+        <th scope="col" class="num">Cost</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for t in tickets %}
+      <tr>
+        <td class="mono"><a href="/tickets/{{ t.source|urlencode }}/{{ t.key|urlencode }}">{{ t.key }}</a></td>
+        <td class="cell-title">{% if t.title %}{{ t.title }}{% else %}<span class="muted">—</span>{% endif %}</td>
+        <td class="muted">{{ t.last_at|ago(now) }}</td>
+        <td class="num mono">{{ t.runs }}</td>
+        <td class="num mono">{{ t.pending }}</td>
+        <td class="num mono">{{ t.reviewed }}</td>
+        <td class="num mono">{{ t.cost_usd|usd(places=4) }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <div class="empty">
+    <p class="empty-title">No tickets yet.</p>
+    <p class="muted">Tickets appear here after the engine's first poll.</p>
+  </div>
+  {% endif %}
+</section>
+{% endblock %}

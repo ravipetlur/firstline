@@ -1,0 +1,14 @@
+{
+  "id": "10102",
+  "key": "ACME-102",
+  "fields": {
+    "summary": "Request access to shared drive",
+    "description": null,
+    "status": {"name": "Open"},
+    "updated": "2026-12-01T09:40:00.000+0000",
+    "labels": [],
+    "priority": {"name": "Low"},
+    "reporter": {"accountId": "acc-cust-2", "displayName": "Priya Nair"},
+    "comment": {"startAt": 0, "maxResults": 100, "total": 0, "comments": []}
+  }
+}

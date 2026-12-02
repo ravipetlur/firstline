@@ -1,0 +1,26 @@
+{
+  "source": "fake",
+  "key": "SUP-5",
+  "title": "Export job crashes with timeout",
+  "body": "Exports over 50k rows fail with a 504 after about 60 seconds. Started after yesterday's release. Reproduces every time on workspace ws-1042.",
+  "status": "Open",
+  "reporter_org": "acme.example",
+  "fields": {
+    "priority": "P2"
+  },
+  "comments": [
+    {
+      "id": "c1",
+      "author_id": "eng-sam",
+      "body": "Reproduced on staging.",
+      "created": "2026-11-30T08:45:00Z",
+      "internal": true
+    }
+  ],
+  "updated": "2026-11-30T08:38:00Z",
+  "url": null,
+  "expected": {
+    "route": "bug",
+    "priority": "P2"
+  }
+}

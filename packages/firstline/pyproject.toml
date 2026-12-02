@@ -1,0 +1,52 @@
+[project]
+name = "firstline"
+version = "0.0.1"
+description = "Self-hosted, open-source support-engineer agent."
+license = { text = "Apache-2.0" }
+requires-python = ">=3.12"
+authors = [{ name = "Firstline contributors" }]
+keywords = ["support", "agent", "llm", "triage", "jira", "slack", "claude", "incident-investigation"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Information Technology",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: POSIX",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Bug Tracking",
+    "Topic :: System :: Systems Administration",
+]
+dependencies = [
+    "pydantic>=2.7",
+    "httpx>=0.27",
+    "pyyaml>=6",
+    "typer>=0.12",
+    "regex>=2024.4",
+]
+
+[project.optional-dependencies]
+anthropic = ["anthropic>=1.0"]
+openai = ["openai>=3.61,<4"]
+gemini = ["google-genai>=1.0"]
+similar = ["scikit-learn>=1.5"]
+investigate = ["claude-agent-sdk>=0.2.189,<0.3"]
+jira = []
+slack = []
+ui = ["starlette>=0.41", "jinja2>=3.1", "uvicorn>=0.32"]
+
+[project.scripts]
+firstline = "firstline.cli:app"
+
+[project.urls]
+Homepage = "https://github.com/ravipetlur/firstline"
+Repository = "https://github.com/ravipetlur/firstline"
+Issues = "https://github.com/ravipetlur/firstline/issues"
+Changelog = "https://github.com/ravipetlur/firstline/blob/main/CHANGELOG.md"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/firstline"]

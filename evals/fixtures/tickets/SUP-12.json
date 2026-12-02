@@ -1,0 +1,18 @@
+{
+  "source": "fake",
+  "key": "SUP-12",
+  "title": "Help",
+  "body": "",
+  "status": "Open",
+  "reporter_org": "initech.example",
+  "fields": {
+    "priority": "P4"
+  },
+  "comments": [],
+  "updated": "2026-11-30T09:27:00Z",
+  "url": null,
+  "expected": {
+    "route": "support",
+    "priority": "P4"
+  }
+}

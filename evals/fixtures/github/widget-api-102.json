@@ -1,0 +1,20 @@
+{
+  "source": "github",
+  "key": "example-org/widget-api#102",
+  "title": "Webhook payload is missing the `plan` field since v2.3",
+  "body": "After upgrading to v2.3 the `order.updated` webhook no longer includes the `plan` field. v2.2 sent it. Reproduced against two test endpoints.",
+  "status": "open",
+  "reporter_org": null,
+  "fields": {
+    "labels": "bug,webhooks",
+    "reporter": "100201",
+    "milestone": "v2.4"
+  },
+  "comments": [],
+  "updated": "2026-11-30T09:10:30Z",
+  "url": "https://github.com/example-org/widget-api/issues/102",
+  "expected": {
+    "route": "bug",
+    "priority": "p2"
+  }
+}

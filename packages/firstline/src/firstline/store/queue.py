@@ -1,0 +1,144 @@
+"""Durable job queue with leases and fencing tokens.
+
+Every claim bumps `fence`. `ack`/`fail` act only while the job's fence is still the row's
+fence, so a stale worker (lease expired, job reclaimed) can never move or finish a job
+another worker now holds.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+
+from firstline.clock import utcnow
+from firstline.store.db import iso, transaction
+
+
+@dataclass(frozen=True)
+class Job:
+    id: int
+    source: str
+    key: str
+    revision: str
+    stage: str
+    attempts: int
+    fence: int
+
+
+class JobQueue:
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        max_attempts: int = 5,
+        clock: Callable[[], datetime] = utcnow,
+    ) -> None:
+        self._conn = conn
+        self._max_attempts = max_attempts
+        self._clock = clock
+
+    def enqueue(self, source: str, key: str, revision: str, stage: str = "triage") -> bool:
+        """Add a job; returns False if (source, key, revision, stage) already exists."""
+        cur = self._conn.execute(
+            "INSERT INTO jobs (source, key, revision, stage, created_at) VALUES (?, ?, ?, ?, ?)"
+            " ON CONFLICT(source, key, revision, stage) DO NOTHING",
+            (source, key, revision, stage, iso(self._clock())),
+        )
+        return cur.rowcount == 1
+
+    def claim(
+        self,
+        worker_id: str,
+        lease_seconds: int = 300,
+        *,
+        stage_limits: Mapping[str, int] | None = None,
+    ) -> Job | None:
+        """Lease the oldest queued (or lease-expired) job, or return None.
+
+        `stage_limits` caps concurrency per stage: a stage already holding that many live
+        (unexpired) leases is skipped, so later jobs of other stages can still be claimed.
+        """
+        with transaction(self._conn):
+            now = self._clock()
+            now_s = iso(now)
+            expires = iso(now + timedelta(seconds=lease_seconds))
+            # A job whose lease expired after exhausting its attempts is dead-lettered
+            # rather than reclaimed forever (e.g. a poison job that crashes its worker).
+            self._conn.execute(
+                "UPDATE jobs SET state='dead', lease_owner=NULL,"
+                " last_error='lease expired after max attempts'"
+                " WHERE state='leased' AND lease_expires_at < ? AND attempts >= ?",
+                (now_s, self._max_attempts),
+            )
+            capped = ""
+            capped_args: list[object] = []
+            for stage, limit in (stage_limits or {}).items():
+                capped += (
+                    " AND NOT (stage = ? AND (SELECT COUNT(*) FROM jobs WHERE state='leased'"
+                    " AND stage = ? AND lease_expires_at > ?) >= ?)"
+                )
+                capped_args += [stage, stage, now_s, limit]
+            row = self._conn.execute(
+                "UPDATE jobs SET state='leased', attempts=attempts+1, fence=fence+1,"
+                " lease_owner=?, lease_expires_at=?"
+                " WHERE id = (SELECT id FROM jobs WHERE (state='queued'"
+                " OR (state='leased' AND lease_expires_at < ?))" + capped + " ORDER BY id LIMIT 1)"
+                " RETURNING id, source, key, revision, stage, attempts, fence",
+                (worker_id, expires, now_s, *capped_args),
+            ).fetchone()
+        if row is None:
+            return None
+        return Job(
+            id=row["id"],
+            source=row["source"],
+            key=row["key"],
+            revision=row["revision"],
+            stage=row["stage"],
+            attempts=row["attempts"],
+            fence=row["fence"],
+        )
+
+    def ack(self, job: Job) -> bool:
+        """Mark done. No-op (False) unless the job's fence is still current in the row."""
+        cur = self._conn.execute(
+            "UPDATE jobs SET state='done', lease_owner=NULL, lease_expires_at=NULL"
+            " WHERE id=? AND fence=? AND state='leased'",
+            (job.id, job.fence),
+        )
+        return cur.rowcount == 1
+
+    def fail(self, job: Job, error: str, *, retryable: bool) -> bool:
+        """Release a failed job. No-op (False) unless the fence is still current."""
+        cur = self._conn.execute(
+            "UPDATE jobs SET state = CASE WHEN ? AND attempts < ? THEN 'queued' ELSE 'dead' END,"
+            " last_error=?, lease_owner=NULL, lease_expires_at=NULL"
+            " WHERE id=? AND fence=? AND state='leased'",
+            (1 if retryable else 0, self._max_attempts, error, job.id, job.fence),
+        )
+        return cur.rowcount == 1
+
+    def renew(self, job: Job, lease_seconds: int = 300) -> bool:
+        """Extend the lease from now. No-op (False) unless the job is still leased with this
+        fence; a lapsed lease nobody reclaimed can still be renewed."""
+        cur = self._conn.execute(
+            "UPDATE jobs SET lease_expires_at=? WHERE id=? AND fence=? AND state='leased'",
+            (iso(self._clock() + timedelta(seconds=lease_seconds)), job.id, job.fence),
+        )
+        return cur.rowcount == 1
+
+    def is_current(self, job: Job) -> bool:
+        """True only while the job is leased with this fence and the lease has not expired."""
+        row = self._conn.execute(
+            "SELECT 1 FROM jobs WHERE id=? AND state='leased' AND fence=? AND lease_expires_at > ?",
+            (job.id, job.fence, iso(self._clock())),
+        ).fetchone()
+        return row is not None
+
+    def requeue_dead(self) -> int:
+        """Return every dead job to the queue with a fresh attempt budget."""
+        cur = self._conn.execute(
+            "UPDATE jobs SET state='queued', attempts=0, last_error=NULL WHERE state='dead'"
+        )
+        return cur.rowcount

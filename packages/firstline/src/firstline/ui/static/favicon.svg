@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
+  <!-- The shadow stage mark: a dashed accent outline over light 45-degree hatching. -->
+  <defs>
+    <pattern id="hatch" width="3" height="3" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <rect width="1" height="3" fill="#D61F69" fill-opacity="0.3"/>
+    </pattern>
+  </defs>
+  <rect x="1" y="1" width="14" height="14" rx="2" fill="#FFFFFF"/>
+  <rect x="1" y="1" width="14" height="14" rx="2" fill="url(#hatch)" stroke="#D61F69" stroke-width="2" stroke-dasharray="3 2"/>
+</svg>

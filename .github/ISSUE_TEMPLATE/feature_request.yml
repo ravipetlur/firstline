@@ -1,0 +1,25 @@
+name: Feature or connector request
+description: Suggest a feature, or a ticket source, log backend or notifier Firstline should support.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What does your support or engineering team do today, and where would Firstline help?
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What you'd like
+      description: The feature or connector, and how you'd expect it to behave.
+    validations:
+      required: true
+  - type: textarea
+    id: safety
+    attributes:
+      label: Safety
+      description: >-
+        Would this write anything, read new data, or change what the model sees? Firstline
+        writes internal notes only and reads through named, read-only queries.

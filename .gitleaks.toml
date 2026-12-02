@@ -1,0 +1,18 @@
+title = "Firstline gitleaks config"
+
+[extend]
+useDefault = true
+
+# Firstline's redaction and log-masking tests need realistic-looking secrets. Every value
+# below is made up and appears only in tests, synthetic fixtures and design docs.
+# Allowlist the exact values, never whole folders, so a real secret added to a test still
+# fails CI.
+[allowlist]
+description = "Synthetic test secrets (exact values only)"
+regexes = [
+  '''AKIAABCDEFGHIJKLMNOP''',
+  '''tok1A9f8e7d6c5''',
+  '''sess_A1b2C3d4E5f6G7h8''',
+  '''Zm9vQmFy/YmF6\+cXV4MTIzNDU2Nzg5MA==''',
+  '''eyJhbGciOiJIUzI1NiJ9\.eyJzdWIiOiJ4In0\.c2lnbmF0dXJl''',
+]

@@ -1,0 +1,27 @@
+{
+  "source": "github",
+  "key": "example-org/widget-api#101",
+  "title": "How do I rotate an API key without downtime?",
+  "body": "We want to rotate the API key our service uses for widget-api. Is there a way to have two keys valid at the same time so deployments do not fail during the switch?",
+  "status": "open",
+  "reporter_org": null,
+  "fields": {
+    "labels": "question",
+    "reporter": "100201"
+  },
+  "comments": [
+    {
+      "id": "10010",
+      "author_id": "100305",
+      "body": "You can create a second key in the dashboard; I am not sure how long the old one stays valid.",
+      "created": "2026-11-30T09:00:10Z",
+      "internal": false
+    }
+  ],
+  "updated": "2026-11-30T09:00:30Z",
+  "url": "https://github.com/example-org/widget-api/issues/101",
+  "expected": {
+    "route": "support",
+    "priority": "p3"
+  }
+}

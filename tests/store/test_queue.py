@@ -1,0 +1,175 @@
+import threading
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+from firstline.store import JobQueue, open_db
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = datetime(2026, 1, 1, tzinfo=UTC)
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def advance(self, seconds: int) -> None:
+        self.now += timedelta(seconds=seconds)
+
+
+def make(max_attempts: int = 5) -> tuple[JobQueue, FakeClock]:
+    clock = FakeClock()
+    return JobQueue(open_db(":memory:"), max_attempts=max_attempts, clock=clock), clock
+
+
+def test_enqueue_dedupes_same_revision() -> None:
+    q, _ = make()
+    assert q.enqueue("jira", "ACME-1", "r1") is True
+    assert q.enqueue("jira", "ACME-1", "r1") is False
+    assert q.enqueue("jira", "ACME-1", "r2") is True
+
+
+def test_claim_increments_fence_and_attempts() -> None:
+    q, _ = make()
+    q.enqueue("jira", "ACME-1", "r1")
+    job = q.claim("w1")
+    assert job is not None
+    assert (job.attempts, job.fence, job.key) == (1, 1, "ACME-1")
+    assert q.is_current(job)
+    assert q.claim("w2") is None
+
+
+def test_expired_lease_is_reclaimed_and_old_fence_not_current() -> None:
+    q, clock = make()
+    q.enqueue("jira", "ACME-1", "r1")
+    old = q.claim("w1", lease_seconds=60)
+    assert old is not None
+    clock.advance(61)
+    assert not q.is_current(old)
+    new = q.claim("w2")
+    assert new is not None and new.id == old.id and new.fence == old.fence + 1
+    assert q.is_current(new) and not q.is_current(old)
+    # stale worker cannot ack or fail the job the new worker holds
+    assert q.ack(old) is False
+    assert q.fail(old, "boom", retryable=False) is False
+    assert q.is_current(new)
+    assert q.ack(new) is True
+    assert q.claim("w3") is None
+
+
+def test_fail_retryable_requeues_then_dead_letters_after_max() -> None:
+    q, _ = make(max_attempts=2)
+    q.enqueue("jira", "ACME-1", "r1")
+    job = q.claim("w")
+    assert job is not None and q.fail(job, "e1", retryable=True) is True
+    job = q.claim("w")
+    assert job is not None and job.attempts == 2
+    assert q.fail(job, "e2", retryable=True) is True
+    assert q.claim("w") is None  # dead
+
+
+def test_fail_permanent_dead_letters_immediately() -> None:
+    q, _ = make()
+    q.enqueue("jira", "ACME-1", "r1")
+    job = q.claim("w")
+    assert job is not None
+    assert q.fail(job, "bad", retryable=False) is True
+    assert q.claim("w") is None
+
+
+def test_requeue_dead() -> None:
+    q, _ = make()
+    q.enqueue("jira", "ACME-1", "r1")
+    job = q.claim("w")
+    assert job is not None
+    q.fail(job, "bad", retryable=False)
+    assert q.requeue_dead() == 1
+    again = q.claim("w")
+    assert again is not None and again.attempts == 1 and again.fence == 2
+    assert q.requeue_dead() == 0
+
+
+def test_poison_job_dead_letters_after_max_lease_expiries() -> None:
+    q, clock = make(max_attempts=2)
+    q.enqueue("jira", "ACME-1", "r1")
+    for _ in range(2):
+        assert q.claim("w", lease_seconds=10) is not None
+        clock.advance(11)
+    assert q.claim("w") is None
+
+
+def test_concurrent_claims_never_double_lease(tmp_path: Path) -> None:
+    db = tmp_path / "q.db"
+    setup = open_db(db)
+    q0 = JobQueue(setup)
+    for i in range(50):
+        q0.enqueue("jira", f"ACME-{i}", "r1")
+    claimed: list[int] = []
+    lock = threading.Lock()
+
+    def worker(n: int) -> None:
+        # one connection per thread; sqlite3 connections are not shared across threads
+        q = JobQueue(open_db(db))
+        while (job := q.claim(f"w{n}")) is not None:
+            with lock:
+                claimed.append(job.id)
+
+    threads = [threading.Thread(target=worker, args=(n,)) for n in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(claimed) == sorted(set(claimed))
+    assert len(claimed) == 50
+
+
+def test_enqueue_raises_on_non_dedupe_constraint_violation() -> None:
+    import sqlite3
+
+    import pytest
+
+    q, _ = make()
+    with pytest.raises(sqlite3.IntegrityError):
+        q.enqueue("jira", "ACME-1", None)  # type: ignore[arg-type]  # NOT NULL, not a dedupe hit
+
+
+def test_claim_reads_clock_inside_transaction() -> None:
+    q, clock = make()
+    q.enqueue("jira", "ACME-1", "r1")
+    seen: list[bool] = []
+    conn = q._conn  # noqa: SLF001
+    orig = q._clock  # noqa: SLF001
+
+    def probe() -> datetime:
+        seen.append(conn.in_transaction)
+        return orig()
+
+    q._clock = probe  # noqa: SLF001
+    assert q.claim("w") is not None
+    assert seen and all(seen)
+
+
+def test_renew_extends_lease_while_fence_current() -> None:
+    q, clock = make()
+    q.enqueue("jira", "ACME-1", "r1")
+    job = q.claim("w1", lease_seconds=60)
+    assert job is not None
+    clock.advance(90)  # lease lapsed, but nobody reclaimed it
+    assert not q.is_current(job)
+    assert q.renew(job, lease_seconds=300) is True
+    assert q.is_current(job)
+    clock.advance(299)
+    assert q.is_current(job)
+
+
+def test_renew_refused_after_reclaim_or_finish() -> None:
+    q, clock = make()
+    q.enqueue("jira", "ACME-1", "r1")
+    job = q.claim("w1", lease_seconds=60)
+    assert job is not None
+    clock.advance(90)
+    newer = q.claim("w2")
+    assert newer is not None
+    assert q.renew(job) is False
+    assert q.is_current(newer)
+    assert q.ack(newer)
+    assert q.renew(newer) is False

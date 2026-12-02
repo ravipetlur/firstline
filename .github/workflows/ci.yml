@@ -1,0 +1,43 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with:
+          enable-cache: true
+          python-version: "3.12"
+      - run: uv python install 3.12
+      - run: uv sync --python 3.12 --all-packages --all-extras
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run pyright
+      - run: uv run lint-imports
+      - run: uv run pytest -q
+      - name: Replay (Jira fixtures)
+        run: uv run firstline replay evals/fixtures/tickets --config firstline.example.yaml --script evals/fixtures/fake_responses.yaml
+      - name: Replay (GitHub Issues fixtures)
+        run: uv run firstline replay evals/fixtures/github --config firstline.example.yaml --script evals/fixtures/github_responses.yaml
+      - name: Replay (investigate lane)
+        run: uv run firstline replay evals/fixtures/tickets --config evals/fixtures/replay-investigate.yaml --script evals/fixtures/fake_responses.yaml
+
+  gitleaks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2.3.9
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_CONFIG: .gitleaks.toml

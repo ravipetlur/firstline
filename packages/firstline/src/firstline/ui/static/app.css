@@ -1,0 +1,2700 @@
+/* Firstline admin UI. Source of truth: DESIGN.md (tokens, type, spacing, layout, motion).
+   Precision instrument: graphite neutrals, ink on paper, one accent, data in mono.
+   Hazard yellow belongs to the kill switch alone. No shadows except on overlays. */
+
+/* ---- Fonts (vendored, OFL; see fonts/README.md). No third-party requests. ---- */
+
+@font-face {
+  font-family: "Bricolage Grotesque";
+  font-style: normal;
+  font-weight: 500 700;
+  font-stretch: 100%;
+  font-display: swap;
+  src: url("fonts/bricolage-grotesque-latin-ext.woff2") format("woff2");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: "Bricolage Grotesque";
+  font-style: normal;
+  font-weight: 500 700;
+  font-stretch: 100%;
+  font-display: swap;
+  src: url("fonts/bricolage-grotesque-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "Schibsted Grotesk";
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+  src: url("fonts/schibsted-grotesk-latin-ext.woff2") format("woff2");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: "Schibsted Grotesk";
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+  src: url("fonts/schibsted-grotesk-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "Geist Mono";
+  font-style: normal;
+  font-weight: 400 600;
+  font-display: swap;
+  src: url("fonts/geist-mono-symbols2.woff2") format("woff2");
+  unicode-range: U+2000-2001, U+2004-2008, U+200A, U+23B8-23BD, U+2500-259F;
+}
+@font-face {
+  font-family: "Geist Mono";
+  font-style: normal;
+  font-weight: 400 600;
+  font-display: swap;
+  src: url("fonts/geist-mono-latin-ext.woff2") format("woff2");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: "Geist Mono";
+  font-style: normal;
+  font-weight: 400 600;
+  font-display: swap;
+  src: url("fonts/geist-mono-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+/* ---- Tokens: light (default) ---- */
+
+:root {
+  color-scheme: light;
+  --bg: #F6F7F9;
+  --surface: #FFFFFF;
+  --surface-2: #EEF0F3;
+  --ink: #101318;
+  --muted: #5D6470;
+  --rule: #E1E4E9;
+  --accent: #D61F69;
+  --useful: #0B8F78;
+  --wrong: #D93D2B;
+  --warn: #B26B00;
+  --hazard: #FFD400;
+  --hazard-ink: #111111;
+
+  /* Derived: shadow-mode hatching (6% ink), overlay scrim and the one overlay shadow. */
+  --hatch: rgba(16, 19, 24, 0.06);
+  --scrim: rgba(16, 19, 24, 0.28);
+  --overlay-shadow: 0 16px 40px rgba(16, 19, 24, 0.14);
+  --on-accent: #FFFFFF;
+
+  --font-display: "Bricolage Grotesque", ui-sans-serif, system-ui, sans-serif;
+  --font-ui: "Schibsted Grotesk", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Spacing: 4px base. */
+  --space-2xs: 2px;
+  --space-xs: 4px;
+  --space-sm: 8px;
+  --space-md: 12px;
+  --space-lg: 16px;
+  --space-xl: 24px;
+  --space-2xl: 32px;
+  --space-3xl: 48px;
+
+  /* Radii: chips and keycaps, inputs and buttons, panes and overlays. */
+  --radius-chip: 2px;
+  --radius-control: 4px;
+  --radius-pane: 6px;
+
+  /* Density. */
+  --topbar-h: 44px;
+  --strip-h: 28px;
+  --inbox-row-h: 32px;
+  --table-row-h: 28px;
+  --tape: 6px;
+
+  /* Motion: micro, short, medium. Nothing longer. */
+  --dur-micro: 80ms;
+  --dur-short: 140ms;
+  --dur-medium: 240ms;
+  --ease-enter: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-exit: cubic-bezier(0.7, 0, 0.84, 0);
+  --ease-move: cubic-bezier(0.65, 0, 0.35, 1);
+}
+
+/* ---- Tokens: dark, following the OS unless a theme is chosen ---- */
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #0C0E11;
+    --surface: #14171C;
+    --surface-2: #1B1F25;
+    --ink: #E8EBF0;
+    --muted: #8B93A1;
+    --rule: #262B33;
+    --accent: #FF5C9A;
+    --useful: #33D1B0;
+    --wrong: #FF6B57;
+    --warn: #F0A73A;
+    --hazard: #FFD84D;
+    --hazard-ink: #111111;
+    --hatch: rgba(232, 235, 240, 0.06);
+    --scrim: rgba(0, 0, 0, 0.5);
+    --overlay-shadow: 0 16px 40px rgba(0, 0, 0, 0.5);
+    --on-accent: #0C0E11;
+  }
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0C0E11;
+  --surface: #14171C;
+  --surface-2: #1B1F25;
+  --ink: #E8EBF0;
+  --muted: #8B93A1;
+  --rule: #262B33;
+  --accent: #FF5C9A;
+  --useful: #33D1B0;
+  --wrong: #FF6B57;
+  --warn: #F0A73A;
+  --hazard: #FFD84D;
+  --hazard-ink: #111111;
+  --hatch: rgba(232, 235, 240, 0.06);
+  --scrim: rgba(0, 0, 0, 0.5);
+  --overlay-shadow: 0 16px 40px rgba(0, 0, 0, 0.5);
+  --on-accent: #0C0E11;
+}
+
+/* Light chosen in the command bar on a dark OS: the light tokens above apply; scrollbars and
+   form controls follow too. */
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+/* ---- Base ---- */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+  background: var(--bg);
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  padding-bottom: var(--strip-h);
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 400;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+h1,
+h2,
+h3,
+p,
+dl,
+dd,
+ul,
+ol {
+  margin: 0;
+}
+
+ul,
+ol {
+  padding: 0;
+  list-style: none;
+}
+
+a {
+  color: inherit;
+  text-decoration-color: var(--rule);
+  text-underline-offset: 3px;
+}
+
+a:hover {
+  text-decoration-color: currentColor;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+::selection {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+/* ---- Type scale ---- */
+
+.mono,
+.num,
+kbd,
+code,
+time {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.caption {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.label {
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.emphasis {
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 500;
+}
+
+.section-title {
+  font-size: 16px;
+  line-height: 24px;
+  font-weight: 600;
+}
+
+.view-title {
+  font-family: var(--font-display);
+  font-size: 20px;
+  line-height: 28px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+}
+
+.stat {
+  font-family: var(--font-display);
+  font-size: 32px;
+  line-height: 36px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+}
+
+.counter {
+  font-family: var(--font-display);
+  font-size: 56px;
+  line-height: 56px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+}
+
+.muted {
+  color: var(--muted);
+}
+
+.useful {
+  color: var(--useful);
+}
+
+.wrong {
+  color: var(--wrong);
+}
+
+.warn {
+  color: var(--warn);
+}
+
+.skip-link {
+  position: absolute;
+  left: var(--space-sm);
+  top: -48px;
+  z-index: 60;
+  padding: var(--space-xs) var(--space-sm);
+  border-radius: var(--radius-control);
+  background: var(--ink);
+  color: var(--bg);
+}
+
+.skip-link:focus {
+  top: var(--space-sm);
+}
+
+/* ---- Keycaps: every action shows its key ---- */
+
+.key {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 var(--space-xs);
+  border: 1px solid var(--rule);
+  border-bottom-color: color-mix(in srgb, var(--rule), var(--ink) 18%);
+  border-radius: var(--radius-chip);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1;
+  font-weight: 500;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+
+.key + .key {
+  margin-left: var(--space-2xs);
+}
+
+/* ---- Controls ---- */
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-sm);
+  height: 28px;
+  padding: 0 var(--space-md);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  color: var(--ink);
+  font-weight: 500;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background-color var(--dur-micro) var(--ease-move),
+    border-color var(--dur-micro) var(--ease-move);
+}
+
+.btn:hover {
+  background: var(--surface-2);
+}
+
+.btn:active {
+  transform: translateY(1px);
+}
+
+.btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  transform: none;
+}
+
+.btn-primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.btn-primary:hover {
+  background: var(--accent);
+  border-color: var(--ink);
+}
+
+.btn-primary .key {
+  border-color: transparent;
+  background: rgba(255, 255, 255, 0.2);
+  color: inherit;
+}
+
+.field {
+  display: grid;
+  gap: var(--space-xs);
+}
+
+.input {
+  width: 100%;
+  height: 32px;
+  padding: 0 var(--space-sm);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.input:focus {
+  border-color: var(--accent);
+  outline: none;
+}
+
+.input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.hint {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+/* Messages: a plain 1px rule in the semantic colour and a small uppercase label.
+   (The 3px side tab belongs to the `suggest` stage alone.) */
+.banner {
+  padding: var(--space-sm) var(--space-md);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+}
+
+.banner-label,
+.toast-label {
+  margin-right: var(--space-sm);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.banner-wrong {
+  border-color: var(--wrong);
+}
+
+.banner-wrong .banner-label {
+  color: var(--wrong);
+}
+
+.banner-warn {
+  border-color: var(--warn);
+}
+
+.banner-warn .banner-label {
+  color: var(--warn);
+}
+
+/* ---- Top bar: product mark, current view, command bar. No sidebar. ---- */
+
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+  height: var(--topbar-h);
+  padding: 0 var(--space-lg);
+  border-bottom: 1px solid var(--rule);
+  background: var(--bg);
+}
+
+.mark {
+  font-family: var(--font-display);
+  font-size: 16px;
+  line-height: 24px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  text-decoration: none;
+}
+
+.topbar-sep {
+  color: var(--rule);
+}
+
+.topbar-view {
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.topbar-end {
+  display: flex;
+  align-items: center;
+  gap: var(--space-md);
+  margin-left: auto;
+}
+
+.whoami {
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.whoami::before {
+  content: "reviewer ";
+  font-family: var(--font-ui);
+}
+
+.cmdk {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-sm);
+  height: 28px;
+  padding: 0 var(--space-xs) 0 var(--space-sm);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.cmdk:hover {
+  color: var(--ink);
+}
+
+/* ---- Main and views ---- */
+
+.main {
+  min-height: calc(100vh - var(--topbar-h) - var(--strip-h));
+}
+
+.view {
+  padding: var(--space-xl);
+}
+
+.view-head {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-md);
+  margin-bottom: var(--space-lg);
+}
+
+.page {
+  max-width: 880px;
+  margin: 0 auto;
+  padding: var(--space-xl);
+}
+
+.empty {
+  display: grid;
+  gap: var(--space-xs);
+  max-width: 520px;
+  padding: var(--space-2xl) 0;
+}
+
+.empty-title {
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.pane {
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-pane);
+  background: var(--surface);
+}
+
+/* Square tables, 28px rows, mono numbers. */
+.table {
+  width: 100%;
+  border-collapse: collapse;
+  background: var(--surface);
+}
+
+.table th,
+.table td {
+  height: var(--table-row-h);
+  padding: 0 var(--space-sm);
+  border-bottom: 1px solid var(--rule);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.table th {
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.table td.num,
+.table th.num {
+  text-align: right;
+}
+
+.table tbody tr:hover {
+  background: var(--surface-2);
+}
+
+/* Two panes at >= 1100px (list 380-440px + detail); the detail becomes an overlay at
+   720-1099px; one column under 720px. */
+.panes {
+  display: grid;
+  grid-template-columns: clamp(380px, 32vw, 440px) minmax(0, 1fr);
+  min-height: calc(100vh - var(--topbar-h) - var(--strip-h));
+}
+
+.pane-list {
+  border-right: 1px solid var(--rule);
+  overflow-y: auto;
+}
+
+.pane-detail {
+  min-width: 0;
+  overflow-y: auto;
+  background: var(--surface);
+}
+
+@media (max-width: 1099px) {
+  .panes {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .pane-list {
+    border-right: 0;
+  }
+
+  .pane-detail {
+    position: fixed;
+    top: var(--topbar-h);
+    right: 0;
+    bottom: var(--strip-h);
+    z-index: 30;
+    width: min(680px, 100vw - var(--space-2xl));
+    border-left: 1px solid var(--rule);
+    box-shadow: var(--overlay-shadow);
+    transform: translateX(100%);
+    visibility: hidden;
+    transition: transform var(--dur-medium) var(--ease-exit),
+      visibility 0s linear var(--dur-medium);
+  }
+
+  .panes.detail-open .pane-detail {
+    transform: none;
+    visibility: visible;
+    transition: transform var(--dur-medium) var(--ease-enter), visibility 0s;
+  }
+}
+
+@media (max-width: 719px) {
+  .view,
+  .page {
+    padding: var(--space-lg);
+  }
+
+  .pane-detail {
+    position: static;
+    width: auto;
+    border-left: 0;
+    box-shadow: none;
+    transform: none;
+    visibility: visible;
+    transition: none;
+  }
+}
+
+/* ---- Autonomy as print stages (DESIGN.md table) ---- */
+
+.stage {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 var(--space-xs);
+  border: 1px solid transparent;
+  border-radius: var(--radius-chip);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
+}
+
+/* off: not drawn as a stage; a faint struck-through name. */
+.stage-off {
+  color: var(--muted);
+  text-decoration: line-through;
+  opacity: 0.7;
+}
+
+/* shadow: dashed 1px outline, 45deg hatching at 6% ink, content at 60% opacity. */
+.stage-shadow,
+.shadow-look {
+  border: 1px dashed color-mix(in srgb, var(--ink) 45%, transparent);
+  background-image: repeating-linear-gradient(
+    45deg,
+    var(--hatch) 0 2px,
+    transparent 2px 6px
+  );
+  color: color-mix(in srgb, var(--ink) 60%, transparent);
+}
+
+/* suggest: solid 1px ink outline, 3px accent tab on the left edge. */
+.stage-suggest {
+  border-color: var(--ink);
+  border-left: 3px solid var(--accent);
+  padding-left: 5px;
+  color: var(--ink);
+}
+
+/* auto: solid ink fill, text reversed to the background colour. */
+.stage-auto {
+  border-color: var(--ink);
+  background: var(--ink);
+  color: var(--bg);
+}
+
+/* Kill switch engaged: every proposal is drawn with the shadow look. */
+body.killed .stage-suggest,
+body.killed .stage-auto {
+  border: 1px dashed color-mix(in srgb, var(--ink) 45%, transparent);
+  padding-left: 6px;
+  background: repeating-linear-gradient(45deg, var(--hatch) 0 2px, transparent 2px 6px);
+  color: color-mix(in srgb, var(--ink) 60%, transparent);
+}
+
+/* The four-square ladder: off -> shadow -> suggest -> auto. Reached squares take the
+   current mode's stage look; the rest are empty; squares above the kind's cap are dotted.
+   The suggest tab is an inset shadow, so the left-edge border stays the chip's alone. */
+.ladder {
+  display: inline-flex;
+  gap: var(--space-xs);
+  vertical-align: middle;
+}
+
+.rung {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-chip);
+}
+
+.rung-shadow {
+  border: 1px dashed color-mix(in srgb, var(--ink) 45%, transparent);
+  background-image: repeating-linear-gradient(45deg, var(--hatch) 0 2px, transparent 2px 6px);
+}
+
+.rung-suggest {
+  border-color: var(--ink);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.rung-auto {
+  border-color: var(--ink);
+  background: var(--ink);
+}
+
+.rung.capped {
+  border: 1px dotted var(--rule);
+  background: none;
+  box-shadow: none;
+}
+
+/* ---- Status strip: 28px, fixed to the bottom, square ---- */
+
+.strip {
+  position: fixed;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 40;
+  display: flex;
+  align-items: stretch;
+  height: var(--strip-h);
+  border-top: 1px solid var(--rule);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.strip b,
+.strip .num {
+  color: var(--ink);
+  font-weight: 500;
+}
+
+/* The mode chips give way first when the strip is narrow: whole chips wrap onto a hidden
+   second line, so no number is ever cut in half. */
+.strip-modes {
+  display: flex;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  column-gap: var(--space-md);
+  min-width: 0;
+  height: 100%;
+  padding: 0 var(--space-md);
+  border-right: 1px solid var(--rule);
+  overflow: hidden;
+}
+
+.strip-mode {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-xs);
+  height: 100%;
+}
+
+.strip-item {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-xs);
+  padding: 0 var(--space-md);
+  border-right: 1px solid var(--rule);
+  text-decoration: none;
+}
+
+a.strip-item:hover {
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.meter {
+  position: relative;
+  width: 44px;
+  height: 4px;
+  background: var(--rule);
+}
+
+.meter-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: calc(var(--fill, 0) * 100%);
+  background: var(--ink);
+}
+
+.strip-spend.near .meter-fill {
+  background: var(--warn);
+}
+
+.strip-spend.near .num {
+  color: var(--warn);
+}
+
+.strip-spend.over .meter-fill {
+  background: var(--wrong);
+}
+
+.strip-spend.over .num {
+  color: var(--wrong);
+}
+
+/* The kill switch never shrinks: everything to its left gives way first. */
+.strip-kill {
+  display: flex;
+  flex: none;
+  align-items: stretch;
+  margin-left: auto;
+}
+
+.kill-form {
+  display: flex;
+  margin: 0;
+}
+
+/* Hazard yellow appears here and on the hazard tape, nowhere else. */
+.kill,
+.killed-note,
+.resume {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-sm);
+  padding: 0 var(--space-md);
+  border: 0;
+  background: var(--hazard);
+  color: var(--hazard-ink);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 600;
+}
+
+.kill {
+  position: relative;
+  cursor: pointer;
+  isolation: isolate;
+}
+
+.kill .key,
+.resume .key,
+.kill-panel .key {
+  border-color: rgba(17, 17, 17, 0.35);
+  background: transparent;
+  color: var(--hazard-ink);
+}
+
+.kill:hover {
+  background: color-mix(in srgb, var(--hazard), var(--hazard-ink) 8%);
+}
+
+.kill:focus-visible,
+.resume:focus-visible {
+  outline: 2px solid var(--hazard-ink);
+  outline-offset: -4px;
+}
+
+/* Holding Shift+Esc fills the switch over one second. */
+.kill::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: var(--hazard-ink);
+  opacity: 0.18;
+  transform: scaleX(0);
+  transform-origin: left;
+}
+
+.kill.arming::before {
+  transform: scaleX(1);
+  transition: transform 1000ms linear;
+}
+
+.strip .killed-note b {
+  color: var(--hazard-ink);
+  font-weight: 700;
+  letter-spacing: 0.06em;
+}
+
+.killed-note time {
+  font-weight: 500;
+}
+
+.resume {
+  border-left: 1px solid rgba(17, 17, 17, 0.35);
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+/* Hazard tape: a 6px black-and-yellow border around the viewport while killed. */
+body.killed {
+  padding: var(--tape) var(--tape) calc(var(--strip-h) + var(--tape));
+}
+
+body.killed::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  border: var(--tape) solid var(--hazard);
+  border-image: repeating-linear-gradient(
+      -45deg,
+      var(--hazard-ink) 0 8px,
+      var(--hazard) 8px 16px
+    )
+    6;
+  pointer-events: none;
+}
+
+body.killed .topbar {
+  top: var(--tape);
+}
+
+body.killed .main {
+  min-height: calc(100vh - var(--topbar-h) - var(--strip-h) - 2 * var(--tape));
+}
+
+body.killed .strip {
+  right: var(--tape);
+  bottom: var(--tape);
+  left: var(--tape);
+}
+
+@media (max-width: 1099px) {
+  .strip-intake,
+  .strip-unit {
+    display: none;
+  }
+}
+
+@media (max-width: 719px) {
+  .strip-modes,
+  .strip-queue,
+  .strip-spend .meter,
+  .killed-detail,
+  .killed-tail,
+  .kill .key {
+    display: none;
+  }
+
+  .topbar-sep,
+  .whoami {
+    display: none;
+  }
+}
+
+@media (max-width: 419px) {
+  .strip-review {
+    display: none;
+  }
+}
+
+/* ---- Overlays: command bar, key help, dialogs. One soft shadow and a 1px rule. ---- */
+
+.overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 14vh var(--space-lg) var(--space-lg);
+  background: var(--scrim);
+  animation: fade-in var(--dur-medium) var(--ease-enter);
+}
+
+.palette,
+.sheet,
+.dialog {
+  width: min(640px, 100%);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-pane);
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--overlay-shadow);
+  animation: rise-in var(--dur-medium) var(--ease-enter);
+}
+
+.palette-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+  height: 48px;
+  padding: 0 var(--space-lg);
+  border-bottom: 1px solid var(--rule);
+}
+
+.palette-prompt {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.palette-input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  background: transparent;
+  font-size: 14px;
+  outline: none;
+}
+
+.palette-input:focus-visible {
+  outline: none;
+}
+
+.palette-list {
+  max-height: min(360px, 50vh);
+  padding: var(--space-xs);
+  overflow-y: auto;
+}
+
+.palette-item {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+  height: var(--inbox-row-h);
+  padding: 0 var(--space-sm) 0 var(--space-md);
+  border-radius: var(--radius-control);
+  cursor: pointer;
+}
+
+.palette-item[aria-selected="true"] {
+  background: var(--surface-2);
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.palette-item .keys-hint {
+  margin-left: auto;
+}
+
+.palette-item.danger .palette-label::before {
+  content: "";
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: var(--space-sm);
+  background: repeating-linear-gradient(-45deg, var(--hazard-ink) 0 2px, var(--hazard) 2px 4px);
+  vertical-align: 0;
+}
+
+.palette-empty {
+  padding: var(--space-md);
+  color: var(--muted);
+}
+
+.palette-foot,
+.sheet-foot {
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
+  padding: var(--space-sm) var(--space-lg);
+  border-top: 1px solid var(--rule);
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.palette-foot .sep {
+  width: var(--space-sm);
+}
+
+.sheet {
+  width: min(520px, 100%);
+}
+
+.sheet-title {
+  padding: var(--space-lg) var(--space-lg) var(--space-sm);
+  font-size: 16px;
+  line-height: 24px;
+  font-weight: 600;
+}
+
+.keys {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: var(--space-sm) var(--space-lg);
+  padding: var(--space-sm) var(--space-lg) var(--space-lg);
+}
+
+.keys dt {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.dialog {
+  width: min(440px, calc(100vw - var(--space-2xl)));
+  padding: 0;
+}
+
+.dialog::backdrop {
+  background: var(--scrim);
+}
+
+.dialog-body {
+  display: grid;
+  gap: var(--space-md);
+  padding: var(--space-lg);
+}
+
+/* The dialog supplies the inset; its title adds none of its own. */
+.dialog-body .sheet-title {
+  padding: 0;
+}
+
+.dialog-error {
+  color: var(--wrong);
+}
+
+.dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-sm);
+}
+
+.toast-label {
+  color: var(--wrong);
+}
+
+.toast {
+  position: fixed;
+  right: var(--space-lg);
+  bottom: calc(var(--strip-h) + var(--space-md));
+  z-index: 85;
+  max-width: min(420px, calc(100vw - var(--space-2xl)));
+  padding: var(--space-sm) var(--space-md);
+  border: 1px solid var(--wrong);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  box-shadow: var(--overlay-shadow);
+  animation: rise-in var(--dur-short) var(--ease-enter);
+}
+
+/* A confirmation ("Copied.") rather than an error: no label, a plain rule. */
+.toast.toast-ok {
+  border-color: var(--rule);
+}
+
+.toast.toast-ok .toast-label {
+  display: none;
+}
+
+/* ---- Login and error pages ---- */
+
+/* No status strip on these pages, so they give back the room the body keeps for it. */
+.gate {
+  display: grid;
+  place-items: center;
+  min-height: calc(100vh - var(--strip-h));
+  padding: var(--space-lg);
+}
+
+.gate-card {
+  display: grid;
+  gap: var(--space-md);
+  width: min(400px, 100%);
+  padding: var(--space-xl);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-pane);
+  background: var(--surface);
+}
+
+.gate-card .btn-primary {
+  justify-self: start;
+}
+
+.gate-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-sm);
+}
+
+.error-code {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+/* ---- Review Inbox: speedrun HUD, queue, detail, stamp, receipt ---- */
+
+/* The inbox fills the screen between the top bar and the strip; each pane scrolls itself. */
+.inbox {
+  display: flex;
+  flex-direction: column;
+  height: calc(100vh - var(--topbar-h) - var(--strip-h));
+}
+
+body.killed .inbox {
+  height: calc(100vh - var(--topbar-h) - var(--strip-h) - 2 * var(--tape));
+}
+
+.inbox-head {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: var(--space-md) var(--space-xl);
+  padding: var(--space-lg) var(--space-xl);
+  border-bottom: 1px solid var(--rule);
+}
+
+.inbox-heading {
+  display: grid;
+  gap: var(--space-2xs);
+}
+
+.inbox-banner {
+  flex: none;
+  margin: var(--space-md) var(--space-xl) 0;
+}
+
+.inbox .empty {
+  padding: var(--space-2xl) var(--space-xl);
+}
+
+/* Speedrun HUD: `37 / 40 · 4:51` in 56px Bricolage, then the pace line. */
+.hud {
+  display: grid;
+  justify-items: end;
+  gap: var(--space-sm);
+}
+
+.hud-count {
+  white-space: nowrap;
+}
+
+.hud-of,
+.hud-sep {
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.pace {
+  display: grid;
+  justify-items: end;
+  gap: var(--space-xs);
+  width: 220px;
+}
+
+.pace-track {
+  position: relative;
+  width: 100%;
+  height: 3px;
+  background: var(--rule);
+}
+
+.pace-fill {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  background: var(--accent);
+  transform: scaleX(var(--fill, 0));
+  transform-origin: left center;
+  transition: transform var(--dur-medium) var(--ease-move);
+}
+
+/* Where the last run's pace would be by now. Placed, never animated: it steps with the
+   timer, and under reduced motion it moves only at load and after a label. */
+.pace-ghost {
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  left: calc(var(--at, 0) * 100%);
+  width: 1px;
+  background: var(--ink);
+}
+
+.pace-text {
+  color: var(--muted);
+}
+
+.pace-text.ahead {
+  color: var(--useful);
+}
+
+.inbox .panes {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.inbox .pane-list {
+  background: var(--surface);
+}
+
+.inbox .pane-detail {
+  background: var(--bg);
+}
+
+/* Queue rows: 32px; the current row opens a second line with stage, lane and proposal. */
+.q-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: var(--inbox-row-h);
+  padding: 0 var(--space-md);
+  border-bottom: 1px solid var(--rule);
+  background: var(--surface);
+}
+
+.inbox .hint {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-xs);
+}
+
+.queue:focus-visible {
+  outline-offset: -2px;
+}
+
+.queue {
+  position: relative; /* a folding row is placed against the list */
+}
+
+.q-row {
+  display: grid;
+  grid-template-columns: 72px minmax(0, 1fr) auto 52px;
+  grid-template-rows: calc(var(--inbox-row-h) - 1px);
+  column-gap: var(--space-sm);
+  align-items: center;
+  padding: 0 var(--space-md);
+  border-bottom: 1px solid var(--rule);
+  cursor: pointer;
+}
+
+.q-row:hover {
+  background: var(--surface-2);
+}
+
+.q-row.current {
+  grid-template-rows: calc(var(--inbox-row-h) - 1px) auto;
+  background: var(--surface-2);
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.q-key,
+.q-title,
+.q-headline {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.q-key {
+  font-size: 12px;
+}
+
+.q-row.current .q-key,
+.q-row.current .q-title {
+  font-weight: 600;
+}
+
+.q-kind,
+.q-lane {
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.q-age {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 16px;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.q-meta {
+  display: none;
+  grid-column: 2 / -1;
+  align-items: center;
+  gap: var(--space-sm);
+  min-width: 0;
+  padding-bottom: var(--space-sm);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.q-row.current .q-meta {
+  display: flex;
+}
+
+.q-meta .stage {
+  flex: none;
+}
+
+/* A marked row leaves the flow where it stands and fades out (exit, ease-in, 120ms) while
+   the rows below slide up into its place (transform, 120ms). No height is animated. */
+.q-row.leaving {
+  position: absolute;
+  left: 0;
+  z-index: 1;
+  pointer-events: none;
+  transition: opacity 120ms var(--ease-exit), transform 120ms var(--ease-exit);
+}
+
+.q-row.leaving.gone {
+  opacity: 0;
+  transform: translateX(-12px);
+}
+
+.q-row.sliding {
+  transition: transform 120ms var(--ease-move);
+}
+
+/* The detail: redacted ticket, the proposal as it would be written, evidence, actions. */
+.detail {
+  position: relative;
+  display: grid;
+  gap: var(--space-xl);
+  max-width: 880px;
+  padding: var(--space-xl) var(--space-2xl) 0;
+}
+
+.detail.slide-up {
+  animation: slide-up 120ms var(--ease-move);
+}
+
+.d-head {
+  display: grid;
+  gap: var(--space-xs);
+}
+
+.d-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2xs) var(--space-sm);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.d-meta > span + span::before {
+  content: "·";
+  margin-right: var(--space-sm);
+}
+
+.d-key {
+  color: var(--ink);
+}
+
+.d-title {
+  font-family: var(--font-display);
+  font-size: 20px;
+  line-height: 28px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  overflow-wrap: anywhere;
+}
+
+.d-stage {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-sm);
+  margin-top: var(--space-xs);
+}
+
+.d-note {
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.d-killed {
+  font-weight: 600;
+}
+
+/* Close button for the overlay at 720-1099px only. */
+.d-close {
+  display: none;
+  justify-self: start;
+  margin-left: calc(-1 * var(--space-md));
+}
+
+.d-block {
+  display: grid;
+  gap: var(--space-sm);
+}
+
+.excerpt {
+  padding: var(--space-md) var(--space-lg);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-pane);
+  background: var(--surface);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* The proposal card is drawn in its print stage: suggest is a solid ink outline, shadow
+   (and everything while the kill switch is on) is dashed with 45deg hatching. The text stays
+   at full ink: it is what the reviewer is reading. */
+.proposal {
+  position: relative;
+  display: grid;
+  gap: var(--space-lg);
+  padding: var(--space-lg);
+  border: 1px solid var(--ink);
+  border-radius: var(--radius-pane);
+  background-color: var(--surface);
+}
+
+.proposal-shadow,
+body.killed .proposal {
+  border: 1px dashed color-mix(in srgb, var(--ink) 45%, transparent);
+  background-image: repeating-linear-gradient(45deg, var(--hatch) 0 2px, transparent 2px 6px);
+}
+
+.p-section {
+  display: grid;
+  gap: var(--space-2xs);
+}
+
+.p-heading {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.p-lines {
+  display: grid;
+  gap: var(--space-2xs);
+  padding-left: var(--space-lg);
+  list-style: disc;
+}
+
+.proposal p,
+.p-lines li {
+  overflow-wrap: anywhere;
+}
+
+.d-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-xl) var(--space-2xl);
+}
+
+.d-similar {
+  display: grid;
+  flex: 1 1 320px;
+  max-width: 560px;
+  align-content: start;
+  gap: var(--space-sm);
+}
+
+.d-cost {
+  display: grid;
+  flex: 0 0 auto;
+  align-content: start;
+  gap: var(--space-sm);
+}
+
+.similar {
+  display: grid;
+  gap: var(--space-xs);
+}
+
+.similar li {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr) max-content;
+  align-items: baseline;
+  gap: var(--space-sm);
+}
+
+.s-title {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* The action bar stays in view at the bottom of the detail pane. */
+.d-actions {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  display: grid;
+  gap: var(--space-sm);
+  margin: 0 calc(-1 * var(--space-2xl));
+  padding: var(--space-md) var(--space-2xl);
+  border-top: 1px solid var(--rule);
+  background: var(--bg);
+}
+
+.action-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-sm);
+}
+
+.action-keys {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-md);
+  margin-left: auto;
+}
+
+.btn-useful {
+  border-color: var(--useful);
+}
+
+.btn-wrong {
+  border-color: var(--wrong);
+}
+
+.btn-quiet {
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+}
+
+.btn-quiet:hover,
+.btn-quiet[aria-pressed="true"] {
+  color: var(--ink);
+}
+
+.reason {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-sm) var(--space-md);
+}
+
+.reason .input {
+  flex: 1 1 240px;
+  width: auto;
+}
+
+/* Without the script the reason field is always shown and the key-only buttons are not. */
+.reason .hint,
+.inbox.js .reason:not(.open),
+.inbox:not(.js) .js-only {
+  display: none;
+}
+
+.inbox.js .reason.open[data-for="wrong"] .hint-wrong,
+.inbox.js .reason.open[data-for="note"] .hint-note {
+  display: inline-flex;
+}
+
+/* The stamp: USEFUL in teal or WRONG in vermilion prints for 160ms, then the next item
+   slides up. Reduced motion drops the rotation (see the Motion section). */
+.stamp {
+  position: absolute;
+  top: calc(-1 * var(--space-md));
+  right: var(--space-xl);
+  z-index: 2;
+  padding: var(--space-2xs) var(--space-md);
+  border: 2px solid currentColor;
+  border-radius: var(--radius-chip);
+  background: var(--surface);
+  font-family: var(--font-mono);
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  transform: rotate(-8deg);
+  pointer-events: none;
+  animation: stamp-in 160ms var(--ease-enter) both;
+}
+
+.stamp-useful {
+  color: var(--useful);
+}
+
+.stamp-wrong {
+  color: var(--wrong);
+}
+
+/* The receipt: the queue is clear. */
+.receipt {
+  display: grid;
+  gap: var(--space-lg);
+  width: min(440px, calc(100% - 2 * var(--space-lg)));
+  margin: var(--space-3xl) auto;
+  padding: var(--space-xl);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-pane);
+  background: var(--surface);
+}
+
+.receipt-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-md);
+}
+
+.receipt-big {
+  font-family: var(--font-display);
+  font-size: 56px;
+  line-height: 56px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+}
+
+.receipt-text {
+  padding: var(--space-md) 0;
+  border-top: 1px dashed var(--rule);
+  border-bottom: 1px dashed var(--rule);
+  font-size: 12px;
+  line-height: 16px;
+  overflow-wrap: anywhere;
+}
+
+.receipt-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-md);
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* F: focus mode, one proposal at a time, full width. */
+body.focus-mode .inbox .panes {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+body.focus-mode .inbox .pane-list {
+  display: none;
+}
+
+body.focus-mode .inbox .detail {
+  margin: 0 auto;
+}
+
+/* 720-1099px: the list, with the detail as an overlay (Enter or a click opens it). */
+@media (max-width: 1099px) {
+  .d-close {
+    display: inline-flex;
+  }
+
+  /* The overlay covers the queue, not the HUD above it. */
+  .inbox .pane-detail {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+  }
+
+  body.focus-mode .inbox .pane-detail {
+    position: static;
+    width: auto;
+    border-left: 0;
+    box-shadow: none;
+    transform: none;
+    visibility: visible;
+    transition: none;
+  }
+
+  body.focus-mode .d-close {
+    display: none;
+  }
+}
+
+/* Under 720px: one column to read and mark, no queue list. */
+@media (max-width: 719px) {
+  .inbox {
+    height: auto;
+  }
+
+  body.killed .inbox {
+    height: auto;
+  }
+
+  .inbox-head {
+    padding: var(--space-md) var(--space-lg);
+  }
+
+  .hud,
+  .pace {
+    justify-items: start;
+  }
+
+  .hud-count {
+    font-size: 32px;
+    line-height: 36px;
+  }
+
+  .inbox-banner {
+    margin: var(--space-md) var(--space-lg) 0;
+  }
+
+  .inbox .pane-list,
+  .d-close,
+  .action-keys {
+    display: none;
+  }
+
+  .inbox .pane-detail {
+    position: static;
+    overflow: visible;
+  }
+
+  .detail {
+    padding: var(--space-lg) var(--space-lg) 0;
+  }
+
+  .d-actions {
+    bottom: var(--strip-h);
+    margin: 0 calc(-1 * var(--space-lg));
+    padding: var(--space-md) var(--space-lg);
+  }
+
+  .stamp {
+    right: var(--space-md);
+  }
+
+  .receipt-big {
+    font-size: 32px;
+    line-height: 36px;
+  }
+}
+
+@keyframes stamp-in {
+  from {
+    opacity: 0;
+    transform: rotate(-8deg) scale(1.5);
+  }
+}
+
+@keyframes slide-up {
+  from {
+    opacity: 0.4;
+    transform: translateY(12px);
+  }
+}
+
+/* ---- Motion ---- */
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes rise-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 1ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 1ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .stamp {
+    transform: none !important;
+  }
+}
+
+/* ---- Tickets list and ticket timeline ---- */
+
+.tickets .cell-title {
+  max-width: 420px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Breadcrumb in the top bar: Tickets / SUP-5. */
+.topbar-crumb {
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 20px;
+  text-decoration: none;
+}
+
+.topbar-crumb:hover {
+  color: var(--ink);
+}
+
+.crumb-sep {
+  color: var(--rule);
+}
+
+/* The head: source and revision, the ticket's title, then route, priority, total and calls. */
+.tl-head {
+  display: grid;
+  gap: var(--space-xs);
+  margin-bottom: var(--space-xl);
+}
+
+.tl-meta {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.tl-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-xs) var(--space-lg);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.tl-rev {
+  margin-bottom: var(--space-2xl);
+}
+
+.tl-rev-head {
+  margin-bottom: var(--space-sm);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+}
+
+.tl-rows {
+  border-top: 1px solid var(--rule);
+}
+
+/* Time | body | cost. Every cost (a step's and each model call's) sits in the last column. */
+.tl-row {
+  display: grid;
+  grid-template-columns: 72px minmax(0, 1fr) 72px;
+  column-gap: var(--space-md);
+  padding: var(--space-sm) 0;
+  border-bottom: 1px solid var(--rule);
+}
+
+.tl-time,
+.tl-cost {
+  font-size: 11px;
+  line-height: 20px;
+  color: var(--muted);
+}
+
+.tl-cost {
+  text-align: right;
+}
+
+.tl-body {
+  display: grid;
+  gap: var(--space-xs);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.tl-name {
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 500;
+}
+
+.tl-status {
+  font-weight: 400;
+  font-size: 12px;
+}
+
+.tl-title {
+  font-weight: 500;
+}
+
+.tl-facts {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  column-gap: var(--space-md);
+}
+
+.tl-facts dt {
+  color: var(--muted);
+}
+
+.tl-ledger {
+  display: grid;
+  grid-column: 2 / -1;
+  grid-template-columns: subgrid;
+  margin-top: var(--space-xs);
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--muted);
+}
+
+.tl-ledger li {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+}
+
+.tl-call {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 var(--space-md);
+  min-width: 0;
+}
+
+.tl-ledger .tl-cost {
+  line-height: 16px;
+}
+
+/* A proposed action is one box in its print stage: shadow is dashed and hatched with its
+   text at 60% ink, suggest a solid ink outline with the accent tab (an inset shadow; the
+   left border belongs to the chip), auto a solid ink fill with reversed text. */
+.tl-proposal {
+  --box-muted: var(--muted);
+  display: grid;
+  gap: var(--space-xs);
+  padding: var(--space-md) 14px;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-pane);
+  background: var(--surface);
+}
+
+.tl-proposal-suggest {
+  border-color: var(--ink);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.tl-proposal-auto {
+  --box-muted: color-mix(in srgb, var(--bg) 70%, transparent);
+  border-color: var(--ink);
+  background: var(--ink);
+  color: var(--bg);
+}
+
+.tl-proposal-auto .stage-auto {
+  border-color: var(--bg);
+}
+
+/* Shadow, and every box while the kill switch is on (as in the inbox). */
+.tl-proposal-shadow,
+body.killed .tl-proposal {
+  --box-muted: var(--muted);
+  border: 1px dashed color-mix(in srgb, var(--ink) 45%, transparent);
+  background: repeating-linear-gradient(45deg, var(--hatch) 0 2px, transparent 2px 6px)
+    var(--surface);
+  color: color-mix(in srgb, var(--ink) 60%, transparent);
+  box-shadow: none;
+}
+
+.tl-proposal-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-xs) var(--space-md);
+}
+
+.tl-proposal .label,
+.tl-outcome {
+  color: var(--box-muted);
+}
+
+.tl-outcome {
+  margin-top: var(--space-xs);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.tl-outcome-label {
+  font-weight: 600;
+}
+
+.tl-outcome-time {
+  margin-left: var(--space-xs);
+  font-size: 11px;
+}
+
+.tl-reason {
+  color: var(--muted);
+}
+
+.review-useful {
+  color: var(--useful);
+}
+
+.review-wrong {
+  color: var(--wrong);
+}
+
+@media (max-width: 719px) {
+  .tl-row {
+    grid-template-columns: 48px minmax(0, 1fr) 64px;
+    column-gap: var(--space-sm);
+  }
+
+  .crumb-sep {
+    display: inline;
+  }
+}
+
+/* ---- Autonomy: one section of action rows, then the kill switch panel ---- */
+
+.autonomy {
+  max-width: 1280px;
+}
+
+.auto-head {
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: var(--space-md) var(--space-xl);
+  margin-bottom: var(--space-xl);
+}
+
+.auto-intro {
+  display: grid;
+  flex: 1 1 420px;
+  gap: var(--space-xs);
+  max-width: 560px;
+}
+
+.auto-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-xs) var(--space-lg);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.auto-legend li {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-sm);
+}
+
+.autonomy .banner,
+.autonomy-killnote {
+  margin-bottom: var(--space-lg);
+}
+
+/* One column template for the header and every row (each row is a subgrid of the section),
+   so the labels sit over their columns. */
+.auto-table {
+  display: grid;
+  grid-template-columns: minmax(160px, 1fr) auto minmax(200px, 2fr) auto;
+  column-gap: var(--space-xl);
+  margin-bottom: var(--space-2xl);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-pane);
+  background: var(--surface);
+}
+
+.auto-rows {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+}
+
+.auto-row {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  row-gap: var(--space-md);
+  align-items: center;
+  padding: var(--space-lg) 20px;
+  border-bottom: 1px solid var(--rule);
+}
+
+.auto-rows .auto-row:last-child {
+  border-bottom: 0;
+}
+
+.auto-row-head {
+  padding-block: 10px;
+}
+
+.auto-name,
+.auto-ev {
+  display: grid;
+  gap: var(--space-2xs);
+  min-width: 0;
+}
+
+.auto-title {
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+}
+
+.auto-desc,
+.auto-source,
+.auto-evidence,
+.auto-why,
+.kill-panel-state,
+.kill-hold,
+.kill-panel-resume label {
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.auto-evidence {
+  overflow-wrap: anywhere;
+}
+
+/* Wide screens: the evidence line stays on one line; its column takes the room it needs
+   from the name column first. */
+@media (min-width: 1280px) {
+  .auto-table {
+    grid-template-columns: minmax(160px, 1fr) auto minmax(max-content, 2fr) auto;
+  }
+
+  .auto-evidence {
+    white-space: nowrap;
+  }
+}
+
+.auto-state {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-sm);
+}
+
+/* Agreement as a fill (teal once the gate clears, amber until then) with the bar as a tick.
+   Both positions come from the server as custom properties; the fill is scaled, not sized. */
+.ev-bar {
+  position: relative;
+  display: block;
+  height: 6px;
+  margin-top: var(--space-xs);
+  background: var(--surface-2);
+}
+
+.ev-fill {
+  position: absolute;
+  inset: 0;
+  background: var(--warn);
+  transform: scaleX(var(--fill, 0));
+  transform-origin: left center;
+}
+
+.ev-bar.clears .ev-fill {
+  background: var(--useful);
+}
+
+.ev-tick {
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  left: calc(var(--bar, 0) * 100%);
+  width: 2px;
+  margin-left: -1px;
+  background: var(--ink);
+}
+
+/* The four modes as one segmented group: each form is `display: contents`, so the buttons
+   sit in one row and share their 1px borders. */
+.auto-modes {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-xs);
+}
+
+.seg {
+  display: flex;
+}
+
+.seg-form {
+  display: contents;
+}
+
+.seg-btn {
+  height: 28px;
+  margin: 0 0 0 -1px;
+  padding: 0 var(--space-md);
+  border: 1px solid var(--rule);
+  border-radius: 0;
+  background: var(--surface);
+  color: var(--ink);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.seg-form:first-child .seg-btn {
+  margin-left: 0;
+  border-radius: var(--radius-control) 0 0 var(--radius-control);
+}
+
+.seg-form:last-child .seg-btn {
+  border-radius: 0 var(--radius-control) var(--radius-control) 0;
+}
+
+.seg-btn:hover:not(:disabled) {
+  background: var(--surface-2);
+}
+
+.seg-btn:focus-visible {
+  position: relative;
+  z-index: 1;
+}
+
+.seg-btn:disabled {
+  color: color-mix(in srgb, var(--muted) 70%, transparent);
+  cursor: not-allowed;
+}
+
+.seg-btn[aria-pressed="true"] {
+  position: relative;
+  border-color: var(--ink);
+  background: var(--ink);
+  color: var(--bg);
+  cursor: default;
+}
+
+/* The one reason under the group wraps to the group's width rather than widening it. */
+.auto-why {
+  contain: inline-size;
+  justify-self: stretch;
+  color: var(--muted);
+}
+
+.auto-why.flagged {
+  color: var(--warn);
+}
+
+/* The kill switch panel: a solid hazard card. Hazard yellow lives here and in the strip only. */
+.kill-panel {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-sm);
+  max-width: 560px;
+  padding: 18px 20px;
+  border-radius: var(--radius-pane);
+  background: var(--hazard);
+  color: var(--hazard-ink);
+}
+
+.kill-label {
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.kill-head {
+  font-family: var(--font-display);
+  font-size: 20px;
+  line-height: 28px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+
+.kill-panel-state b {
+  font-weight: 600;
+  letter-spacing: 0.06em;
+}
+
+.kill-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-sm) var(--space-md);
+  margin: var(--space-xs) 0 0;
+}
+
+.kill-panel-form {
+  display: flex;
+  margin: 0;
+}
+
+.kill-btn {
+  height: 32px;
+  padding: 0 var(--space-lg);
+  border: 0;
+  border-radius: var(--radius-control);
+  background: var(--hazard-ink);
+  color: var(--hazard);
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.kill-btn:active {
+  transform: translateY(1px);
+}
+
+.kill-panel-resume label {
+  font-weight: 600;
+}
+
+.kill-input {
+  width: 120px;
+  height: 32px;
+  padding: 0 var(--space-sm);
+  border: 1px solid var(--hazard-ink);
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--hazard-ink);
+}
+
+.kill-input::placeholder {
+  color: color-mix(in srgb, var(--hazard-ink) 50%, transparent);
+}
+
+.kill-btn:focus-visible,
+.kill-input:focus-visible {
+  outline: 2px solid var(--hazard-ink);
+  outline-offset: 2px;
+}
+
+/* Two rows per action under 1100px: name and ladder, then evidence and modes. */
+@media (max-width: 1099px) {
+  .auto-table,
+  .auto-rows {
+    display: block;
+  }
+
+  .auto-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    column-gap: var(--space-xl);
+  }
+
+  .auto-row-head {
+    display: none;
+  }
+
+  .auto-state {
+    justify-items: end;
+  }
+}
+
+/* One column on phones: the four columns stack. */
+@media (max-width: 719px) {
+  .auto-row {
+    grid-template-columns: minmax(0, 1fr);
+    padding: var(--space-md);
+  }
+
+  .auto-state {
+    grid-auto-flow: column;
+    align-items: center;
+    justify-content: start;
+  }
+
+  .seg-btn {
+    padding: 0 var(--space-sm);
+  }
+}
+
+/* ---- Metrics and Spend ---- */
+
+.metrics-group,
+.spend-group {
+  margin-bottom: var(--space-xl);
+}
+
+.metrics-group .section-title,
+.spend-group .section-title {
+  margin-bottom: var(--space-sm);
+}
+
+.metrics-table .below-bar {
+  color: var(--warn);
+}
+
+.metrics-table .cell-reason {
+  max-width: 420px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Spend meters: a 4px track whose fill is scaled from the left, never resized. */
+.cap-meters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: var(--space-xl);
+  margin-bottom: var(--space-md);
+}
+
+.cap-meter-label {
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.cap-meter-figure {
+  margin: var(--space-xs) 0 var(--space-sm);
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.cap-meter-track {
+  height: 4px;
+  overflow: hidden;
+  background: var(--rule);
+}
+
+.cap-meter-fill {
+  display: block;
+  height: 100%;
+  background: var(--ink);
+  transform: scaleX(var(--fill, 0));
+  transform-origin: left center;
+}
+
+.cap-meter.near .cap-meter-fill {
+  background: var(--warn);
+}
+
+.cap-meter.near .cap-meter-figure {
+  color: var(--warn);
+}
+
+.cap-meter.over .cap-meter-fill {
+  background: var(--wrong);
+}
+
+.cap-meter.over .cap-meter-figure {
+  color: var(--wrong);
+}
+
+.spend-caps {
+  margin-bottom: var(--space-xl);
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--muted);
+}
+
+/* One column template for the three tables (fixed layout, widths on the header cells): the
+   name takes the rest, the bar sits beside the dollars. Phones drop the token columns. */
+.spend-table {
+  table-layout: fixed;
+}
+
+.spend-table td:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.spend-table .col-calls {
+  width: 80px;
+}
+
+.spend-table .col-tokens {
+  width: 136px;
+}
+
+.spend-table .col-bar {
+  width: 176px;
+}
+
+.spend-table .col-usd {
+  width: 96px;
+}
+
+.spend-table .bar {
+  display: block;
+  height: 4px;
+  overflow: hidden;
+  background: var(--rule);
+}
+
+.spend-table .bar-fill {
+  display: block;
+  height: 100%;
+  background: var(--ink);
+  transform: scaleX(var(--fill, 0));
+  transform-origin: left center;
+}
+
+@media (max-width: 719px) {
+  .spend-table .col-tokens {
+    display: none;
+  }
+
+  .spend-table .col-calls {
+    width: 56px;
+  }
+
+  .spend-table .col-bar {
+    width: 56px;
+  }
+
+  .spend-table .col-usd {
+    width: 72px;
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "id": "10207",
+  "key": "PLAIN-7",
+  "fields": {
+    "summary": "Dashboard widget shows stale totals",
+    "description": {"type": "doc", "version": 1, "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Totals stop at Friday."}]}]},
+    "status": {"name": "In Progress"},
+    "updated": "2026-11-29T22:15:00.000+0000",
+    "labels": ["dashboard"],
+    "priority": {"name": "Medium"},
+    "reporter": {"accountId": "acc-cust-3", "displayName": "Lee Wong"},
+    "comment": {
+      "startAt": 0, "maxResults": 100, "total": 2,
+      "comments": [
+        {"id": "30001", "author": {"accountId": "acc-cust-3", "displayName": "Lee Wong"},
+         "body": {"type": "doc", "version": 1, "content": [{"type": "paragraph", "content": [{"type": "text", "text": "firstline:run=run-plainpub"}]}]},
+         "created": "2026-11-29T20:00:00.000+0000"},
+        {"id": "30002", "author": {"accountId": "acc-agent-2", "displayName": "Jo Park"},
+         "body": {"type": "doc", "version": 1, "content": [{"type": "paragraph", "content": [{"type": "text", "text": "firstline:run=run-plain"}]}]},
+         "created": "2026-11-29T21:00:00.000+0000",
+         "visibility": {"type": "role", "value": "Service Desk Team"}}
+      ]
+    }
+  }
+}

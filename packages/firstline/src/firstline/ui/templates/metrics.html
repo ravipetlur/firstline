@@ -1,0 +1,94 @@
+{% extends "base.html" %}
+{% from "_macros.html" import evidence_line %}
+{% block title %}Metrics{% endblock %}
+{% block content %}
+<section class="view metrics">
+  <header class="view-head">
+    <h1 class="view-title">Metrics</h1>
+    <p class="muted">What reviewers said about each kind of proposal. Agreement counts the latest label on each.</p>
+  </header>
+
+  {% if m.total_reviews %}
+  <section class="metrics-group">
+    <h2 class="section-title">Agreement by action</h2>
+    <table class="table metrics-table">
+      <thead>
+        <tr>
+          <th scope="col">Action</th>
+          <th scope="col">Evidence</th>
+          <th scope="col">Note</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for ev in m.evidence %}
+        <tr>
+          <td>{{ m.label(ev.kind) }}</td>
+          <td class="mono">{{ evidence_line(ev) }}</td>
+          <td>{% if ev.kind in m.below_bar %}<span class="below-bar">At auto but below the bar now</span>{% elif ev.clears_bar %}<span class="muted">Clears the bar</span>{% elif ev.reviews %}<span class="muted">Below the bar</span>{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </section>
+
+  <section class="metrics-group">
+    <h2 class="section-title">Reviewers</h2>
+    <table class="table metrics-table">
+      <thead>
+        <tr>
+          <th scope="col">Reviewer</th>
+          <th scope="col" class="num">Useful</th>
+          <th scope="col" class="num">Wrong</th>
+          <th scope="col">Last label</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for r in m.reviewers %}
+        <tr>
+          <td class="mono">{{ r.reviewer }}</td>
+          <td class="num mono">{{ r.useful }}</td>
+          <td class="num mono">{{ r.wrong }}</td>
+          <td class="muted">{{ r.last_at|ago(now) }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </section>
+
+  <section class="metrics-group">
+    <h2 class="section-title">Why proposals were wrong</h2>
+    {% if m.recent_wrong %}
+    <table class="table metrics-table">
+      <thead>
+        <tr>
+          <th scope="col">When</th>
+          <th scope="col">Ticket</th>
+          <th scope="col">Action</th>
+          <th scope="col">Reviewer</th>
+          <th scope="col">Reason</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for w in m.recent_wrong %}
+        <tr>
+          <td class="muted">{{ w.at|ago(now) }}</td>
+          <td class="mono"><a href="/tickets/{{ w.source|urlencode }}/{{ w.key|urlencode }}">{{ w.key }}</a></td>
+          <td>{{ w.kind_label }}</td>
+          <td class="mono">{{ w.reviewer }}</td>
+          <td class="cell-reason">{{ w.reason }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <p class="muted">No wrong labels with a reason yet.</p>
+    {% endif %}
+  </section>
+  {% else %}
+  <div class="empty">
+    <p class="empty-title">No reviews yet.</p>
+    <p class="muted">Agreement shows here once you label proposals in the inbox.</p>
+  </div>
+  {% endif %}
+</section>
+{% endblock %}

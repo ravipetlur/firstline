@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% from "_macros.html" import keycap %}
+{% block title %}Sign in{% endblock %}
+{% block shell %}
+<main id="main" class="gate">
+  <form class="gate-card" method="post" action="/login">
+    <p class="mark">Firstline</p>
+    <h1 class="view-title">Sign in</h1>
+    <p class="muted">This admin UI is reachable beyond this machine, so it asks for the token that <span class="mono">ui.auth_token</span> names in firstline.yaml.</p>
+    {% if error %}
+    <p class="banner banner-wrong" role="alert"><span class="banner-label">Error</span>{{ error }}</p>
+    {% endif %}
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="next" value="{{ next }}">
+    <label class="field">
+      <span class="label">Token</span>
+      <input class="input mono" type="password" name="token" autocomplete="current-password" required autofocus>
+    </label>
+    <label class="field">
+      <span class="label">Your name</span>
+      <input class="input" type="text" name="name" value="{{ name }}" maxlength="32" pattern="[A-Za-z0-9._\-]{1,32}" autocomplete="username" spellcheck="false" required>
+      <span class="hint">Letters, digits, '.', '_' or '-'. It goes on every label you make.</span>
+    </label>
+    <button type="submit" class="btn btn-primary">Sign in {{ keycap("↵") }}</button>
+  </form>
+</main>
+{% endblock %}

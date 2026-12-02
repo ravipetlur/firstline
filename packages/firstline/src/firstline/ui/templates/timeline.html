@@ -1,0 +1,124 @@
+{% extends "base.html" %}
+{% from "_macros.html" import stage %}
+{% block title %}{{ tl.key }}{% endblock %}
+{% block crumbs %}<a class="topbar-crumb" href="/tickets">Tickets</a><span class="topbar-sep crumb-sep" aria-hidden="true">/</span><span class="topbar-view mono">{{ tl.key }}</span>{% endblock %}
+{% block content %}
+{%- set OUTCOMES = {
+    "shadowed": "Shadow: computed, nothing written.",
+    "suggested": "Suggest: waiting for a person.",
+    "refused_scrub": "Refused by the output scrub.",
+} -%}
+{%- set STAGED = ("shadow", "suggest", "auto") -%}
+{%- set single = tl.revisions|length == 1 -%}
+{%- set triage = tl.triage -%}
+{%- set route = [triage.get("route"), triage.get("priority")]|select|join(" · ") if triage else "" -%}
+{#- A revision's jobs, one per stage: "done", or "triage done · investigate leased". -#}
+{%- macro job_states(rev) -%}
+  {%- for j in rev.jobs -%}
+    {% if not loop.first %} · {% endif %}{% if rev.jobs|length > 1 %}{{ j.stage }} {% endif %}{{ j.state }}{% if j.attempts > 1 %} · {{ j.attempts }} attempts{% endif %}
+  {%- endfor -%}
+{%- endmacro -%}
+<section class="page timeline">
+  <header class="tl-head">
+    <p class="tl-meta"><span class="mono">{{ tl.key }}</span> · {{ tl.source }} ·
+      {%- if single %}{% set only = tl.revisions[0] %} revision <span class="mono" title="{{ only.revision }}">{{ only.revision|rev }}</span> · {{ job_states(only) }}
+      {%- else %} {{ tl.revisions|length }} revisions{% endif -%}
+    </p>
+    <h1 class="view-title">{{ tl.title or tl.key }}</h1>
+    <p class="tl-summary mono">{% if route %}<span>{{ route }}</span> {% endif %}<span class="muted">total {{ tl.cost_usd|usd(places=4) }} · {{ tl.calls }} call{{ "" if tl.calls == 1 else "s" }}</span></p>
+  </header>
+
+  {% for rev in tl.revisions %}
+  <section class="tl-rev" aria-label="Revision {{ rev.revision|rev }}">
+    {% if not single %}
+    <h2 class="tl-rev-head">revision <span class="mono" title="{{ rev.revision }}">{{ rev.revision|rev }}</span> · {{ job_states(rev) }}</h2>
+    {% endif %}
+    <ol class="tl-rows">
+      <li class="tl-row">
+        <span class="tl-time mono">{{ rev.received_at|time }}</span>
+        <div class="tl-body"><p class="tl-name">Received</p></div>
+        <span class="tl-cost mono"></span>
+      </li>
+      <li class="tl-row">
+        <span class="tl-time mono">{% if rev.snapshot_at %}{{ rev.snapshot_at|time }}{% endif %}</span>
+        <div class="tl-body">
+          <p class="tl-name">Redacted</p>
+          {% if rev.snapshot_withheld %}
+          <p class="muted">Case text withheld by the leak check.</p>
+          {% elif rev.snapshot_title is not none %}
+          <p class="tl-title">{{ rev.snapshot_title }}</p>
+          {% if rev.snapshot_excerpt %}<p class="tl-excerpt muted">{{ rev.snapshot_excerpt }}</p>{% endif %}
+          {% else %}
+          <p class="muted">No redacted copy stored.</p>
+          {% endif %}
+        </div>
+        <span class="tl-cost mono"></span>
+      </li>
+
+      {% for run in rev.runs %}
+      <li class="tl-row">
+        <span class="tl-time mono">{{ run.started_at|time }}</span>
+        <div class="tl-body">
+          <p class="tl-name">{{ run.lane|capitalize }}{% if rev.jobs|length > 1 and run.stage != run.lane %} <span class="muted tl-stage">· {{ run.stage }} stage</span>{% endif %}{% if run.status != "done" %} <span class="muted tl-status">{{ run.status }}</span>{% endif %}</p>
+          {% if run.withheld %}
+          <p class="muted">Output withheld by the leak check ({{ run.withheld|join(", ") }}).</p>
+          {% elif run.error %}
+          <p class="muted tl-error">{{ run.error }}</p>
+          {% elif run.lane == "triage" and run.output %}
+          {%- set o = run.output -%}
+          <dl class="tl-facts">
+            <dt>Route</dt><dd class="mono">{{ o.get("route", "—") }}</dd>
+            <dt>Priority</dt><dd class="mono">{{ o.get("priority", "—") }}</dd>
+            <dt>Labels</dt><dd class="mono">{{ (o.get("labels") or [])|join(", ") or "none" }}</dd>
+            <dt>Confidence</dt><dd class="mono">{{ o.get("confidence", "—") }}</dd>
+            <dt>Source</dt><dd class="mono">{{ o.get("source", "—") }}</dd>
+            {% if o.get("duplicate_of") %}<dt>Duplicate of</dt><dd class="mono">{{ o.get("duplicate_of") }}</dd>{% endif %}
+            {% if o.get("similar") %}<dt>Similar</dt><dd class="mono">{% for s in o.get("similar") %}{{ s.get("key", "") }}{% if not loop.last %}, {% endif %}{% endfor %}</dd>{% endif %}
+          </dl>
+          {% if o.get("rationale") %}<p class="tl-rationale">{{ o.get("rationale") }}</p>{% endif %}
+          {% endif %}
+        </div>
+        <span class="tl-cost mono">{% if run.ledger %}{{ run.cost_usd|usd(places=4) }}{% endif %}</span>
+        {% if run.ledger %}
+        {#- Each model call on its own line; its cost lands in the same right-hand column. -#}
+        <ul class="tl-ledger">
+          {% for l in run.ledger %}
+          <li><span class="tl-call mono"><span>{{ l.created_at|time }}</span> <span>{{ l.model }}</span> <span>{{ l.prompt_tag }}</span> <span>{{ l.input_tokens }} in / {{ l.output_tokens }} out</span> <span>{{ l.status }}</span>{% if l.fallback %} <span>fallback: {{ l.fallback }}</span>{% endif %}</span><span class="tl-cost mono">{{ l.spend_usd|usd(places=4) }}</span></li>
+          {% endfor %}
+        </ul>
+        {% endif %}
+      </li>
+
+      {% for a in run.actions %}
+      <li class="tl-row">
+        <span class="tl-time mono">{{ a.created_at|time }}</span>
+        <div class="tl-body">
+          <article class="tl-proposal{% if a.mode in STAGED %} tl-proposal-{{ a.mode }}{% endif %}">
+            <p class="tl-proposal-top"><span class="tl-name">{{ kind_label(a.kind) }}</span>{% if a.mode %}{{ stage(a.mode) }}{% endif %}</p>
+            {% if a.lead %}<p class="tl-lead">{{ a.lead }}</p>{% endif %}
+            {% for heading, lines in a.proposal.sections %}
+            <div class="tl-section">
+              {% if heading != kind_label(a.kind) %}<h3 class="label">{{ heading }}</h3>{% endif %}
+              {% for line in lines %}<p>{{ line }}</p>{% endfor %}
+            </div>
+            {% endfor %}
+            <p class="tl-outcome"><span class="tl-outcome-label">Writeback</span>
+              {%- if a.outcome == "written" or a.outcome == "already_written" %} Written{% if a.external_id %} <span class="mono">{{ a.external_id }}</span>{% endif %}
+              {%- elif a.outcome in OUTCOMES %} {{ OUTCOMES[a.outcome] }}
+              {%- else %} <span class="mono">{{ a.outcome }}</span>{% endif %}
+              <span class="tl-outcome-time mono">{{ a.updated_at|time }}</span>
+            </p>
+          </article>
+          {% for v in a.reviews %}
+          <p class="tl-review"><span class="mono review-{{ v.label }}">{{ v.label }}</span> by {{ v.reviewer }} <span class="muted">{{ v.created_at|time }}</span>{% if v.reason %} <span class="tl-reason">“{{ v.reason }}”</span>{% endif %}</p>
+          {% endfor %}
+        </div>
+        <span class="tl-cost mono"></span>
+      </li>
+      {% endfor %}
+      {% endfor %}
+    </ol>
+  </section>
+  {% endfor %}
+</section>
+{% endblock %}

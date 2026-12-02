@@ -1,0 +1,123 @@
+{% from "_macros.html" import keycap, stage %}
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="csrf-token" content="{{ csrf }}">
+<title>{% block title %}{{ VIEWS.get(view, "Firstline") }}{% endblock %} · Firstline</title>
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<script src="/static/theme.js"></script>
+<link rel="preload" href="/static/fonts/schibsted-grotesk-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/static/fonts/geist-mono-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/static/app.css">
+<script src="/static/app.js" defer></script>
+</head>
+<body{% if killed %} class="killed"{% endif %} data-view="{{ view }}">
+{% block shell %}
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="topbar">
+  <a class="mark" href="{{ HOME }}">Firstline</a>
+  <span class="topbar-sep" aria-hidden="true">/</span>
+  {% block crumbs %}<span class="topbar-view">{{ VIEWS.get(view, "") }}</span>{% endblock %}
+  <div class="topbar-end">
+    <span class="whoami" data-reviewer="{{ reviewer }}" title="Your reviewer name. Change it from the command bar.">{{ reviewer }}</span>
+    <button type="button" class="cmdk" data-open-palette aria-keyshortcuts="Meta+K Control+K">Jump to {{ keycap("⌘K") }}</button>
+  </div>
+</header>
+
+<main id="main" class="main">
+{% block content %}{% endblock %}
+</main>
+
+<footer class="strip" data-testid="status-strip" aria-label="Status">
+  <ul class="strip-modes" aria-label="Effective mode per action">
+  {% for row in status.modes %}
+    <li class="strip-mode" title="{{ row.kind.value }}: {{ row.effective|string }}{% if row.effective != row.configured %} (set to {{ row.configured|string }}, capped){% endif %}{% if row.overridden %}, set in the UI{% else %}, from firstline.yaml{% endif %}">
+      <span class="strip-kind">{{ kind_short(row.kind) }}</span>{{ stage(row.effective, short=true) }}
+    </li>
+  {% endfor %}
+  </ul>
+  <div class="strip-item strip-spend{% if status.spend_ratio >= 1 %} over{% elif status.spend_ratio >= 0.8 %} near{% endif %}" title="LLM spend today (UTC), settled plus open reservations, against llm.budget.per_day_usd">
+    <span class="meter" style="--fill: {{ [status.spend_ratio, 1]|min }}" aria-hidden="true"><span class="meter-fill"></span></span>
+    <span class="num">{{ status.spend_today|usd }} / {{ status.cap_today|usd }}</span>
+    <span class="strip-unit">today</span>
+  </div>
+  <div class="strip-item strip-queue" title="Ticket revisions waiting for the engine">queue <b class="num">{{ status.queue_depth }}</b></div>
+  <a class="strip-item strip-review" href="{{ HOME }}" title="Proposals waiting for a review label">review <b class="num">{{ status.review_depth }}</b></a>
+  <div class="strip-item strip-intake" title="When intake last moved a ticket cursor">intake {% if status.last_intake %}{{ status.last_intake|ago(now) }}{% else %}<span class="muted">never</span>{% endif %}</div>
+  <div class="strip-kill">
+  {% if status.kill.on %}
+    <span class="killed-note" role="status">
+      <b>KILLED</b>
+      {%- if status.kill.source == "config" %} · set in firstline.yaml
+      {%- elif status.kill.source == "unreadable" %} · settings unreadable
+      {%- else %}<span class="killed-detail">{% if status.kill.at %} {{ status.kill.at|time }}{% endif %}{% if status.kill.by %} by {{ status.kill.by }}{% endif %}</span>{% endif %}
+      <span class="killed-tail"> · nothing is being written</span>
+    </span>
+    {% if status.kill.source == "settings" %}
+    <button type="button" class="resume" data-resume>Resume…</button>
+    {% endif %}
+  {% else %}
+    <form method="post" action="/kill" class="kill-form" data-kill-form>
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="state" value="on">
+      <button type="submit" class="kill" data-kill title="Stop every write: proposals are still computed, nothing is written. Or hold Shift+Esc for one second.">Stop everything {{ keycap("⇧Esc") }}</button>
+    </form>
+  {% endif %}
+  </div>
+</footer>
+
+<div class="overlay" data-palette hidden>
+  <div class="palette" role="dialog" aria-modal="true" aria-label="Command bar">
+    <label class="palette-head">
+      <span class="palette-prompt" data-palette-prompt>Jump to</span>
+      <input class="palette-input" type="text" autocomplete="off" spellcheck="false" placeholder="Type a command or a ticket key like SUP-12" aria-controls="palette-list" data-palette-input>
+    </label>
+    <ul class="palette-list" id="palette-list" role="listbox" aria-label="Commands" data-palette-list></ul>
+    <div class="palette-foot">{{ keycap("↑") }}{{ keycap("↓") }} move <span class="sep"></span>{{ keycap("↵") }} run <span class="sep"></span>{{ keycap("Esc") }} close</div>
+  </div>
+</div>
+
+<div class="overlay" data-help hidden>
+  <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="help-title">
+    <h2 class="sheet-title" id="help-title">Keys</h2>
+    <dl class="keys">
+      <dt>{{ keycap("⌘K") }}</dt><dd>Command bar: views, tickets, theme, reviewer name</dd>
+      <dt>{{ keycap("G") }} {{ keycap("I") }}</dt><dd>Go to Review Inbox</dd>
+      <dt>{{ keycap("G") }} {{ keycap("T") }}</dt><dd>Go to Tickets</dd>
+      <dt>{{ keycap("G") }} {{ keycap("A") }}</dt><dd>Go to Autonomy</dd>
+      <dt>{{ keycap("G") }} {{ keycap("M") }}</dt><dd>Go to Metrics</dd>
+      <dt>{{ keycap("G") }} {{ keycap("S") }}</dt><dd>Go to Spend</dd>
+      {% block keyhelp %}{% endblock %}
+      <dt>hold {{ keycap("⇧Esc") }}</dt><dd>Stop everything (one second)</dd>
+      <dt>{{ keycap("?") }}</dt><dd>Show or hide this list</dd>
+    </dl>
+    <p class="sheet-foot">{{ keycap("Esc") }} close</p>
+  </div>
+</div>
+
+{% if status.kill.on and status.kill.source == "settings" %}
+<dialog class="dialog" id="resume-dialog" aria-labelledby="resume-title">
+  <form method="post" action="/kill" class="dialog-body" data-resume-form>
+    <h2 class="sheet-title" id="resume-title">Resume writing?</h2>
+    <p>Writeback starts again at each action's mode. Type <b class="mono">resume</b> to confirm.</p>
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="state" value="off">
+    <label class="field">
+      <span class="label">Confirm</span>
+      <input class="input mono" name="confirm" autocomplete="off" spellcheck="false" data-resume-input>
+    </label>
+    <p class="dialog-error" data-resume-error hidden></p>
+    <div class="dialog-actions">
+      <button type="button" class="btn" data-dialog-close>Cancel {{ keycap("Esc") }}</button>
+      <button type="submit" class="btn btn-primary" data-resume-submit disabled>Resume writing</button>
+    </div>
+  </form>
+</dialog>
+{% endif %}
+<div class="toast" role="alert" data-toast hidden><span class="toast-label">Error</span><span data-toast-text></span></div>
+{% endblock %}
+</body>
+</html>

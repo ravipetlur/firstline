@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% from "_macros.html" import keycap %}
+{#- Temporary body for a view a later build step replaces. -#}
+{% block content %}
+<section class="view">
+  <header class="view-head">
+    <h1 class="view-title">{{ VIEWS[view] }}</h1>
+  </header>
+  <div class="empty">
+    <p class="empty-title">This view is not built yet.</p>
+    <p class="muted">Jump to another view with {{ keycap("⌘K") }}, or press {{ keycap("?") }} for every key.</p>
+  </div>
+</section>
+{% endblock %}

@@ -1,0 +1,125 @@
+# Firstline example configuration (Phase 0). Secrets are env references: env:NAME.
+# Copy to firstline.yaml and adjust. Every action starts in `shadow`.
+
+llm:
+  provider: anthropic          # anthropic | openai | gemini
+  model: claude-opus-5-5
+  # api_key: env:ANTHROPIC_API_KEY   # default per provider
+  # base_url: https://llm.example.com/v1   # openai provider only (OpenAI-compatible endpoints)
+  effort: { triage: low, assist: medium }
+  budget:
+    per_run_usd: 8
+    per_day_usd: 40
+    per_month_usd: 1000
+    mode: enforce              # enforce | alert
+    # per_run_usd always blocks. alert: day/month caps only raise an audited alert.
+    # enforce: non-essential calls stop at the day/month cap; essential calls keep running
+    # past the day cap (alert) but stop once the day would exceed 2 x per_day_usd or the
+    # month would exceed per_month_usd.
+
+sources:
+  - type: jira
+    site: https://example-support.atlassian.net
+    email: bot@example.com
+    token: env:JIRA_TOKEN
+    projects: [SUP]
+    poll_every_seconds: 300
+    initial_lookback_hours: 24   # first poll (no cursor yet) only looks back this far; 0 = from now.
+                                 # Older tickets: run the offline `firstline replay`, not the poller.
+    # The Firstline bot's own Jira account id (the account Firstline posts as), never a
+    # person's: comments by these ids are ignored, so a person listed here would go unheard.
+    bot_account_ids: ["firstline-bot"]
+    # restricted_visibility: { type: role, value: Support Engineers }  # for plain (non-JSM) projects
+  # GitHub Issues (read-only). Comments on GitHub are public, so this source never gets
+  # notes: internal_note and investigation_note are refused for it in every mode. Slack
+  # still works.
+  # Token: fine-grained, Issues read-only + Metadata read-only.
+  # Adding a repo later does not backfill it: older issues need `firstline replay`.
+  # - type: github
+  #   token: env:GITHUB_TOKEN
+  #   repos: [example-org/widget-api]
+  #   poll_every_seconds: 300
+  #   initial_lookback_hours: 24
+  #   # Numeric user ids (GET /users/<login> shows `id`) of bots whose comments are ignored.
+  #   bot_account_ids: []
+  #   # api_url: https://github.example.com/api/v3   # GitHub Enterprise Server
+  #   # web_url: https://github.example.com
+
+notify:
+  - type: slack
+    token: env:SLACK_TOKEN
+    channel: "#support-eng"
+
+context_pack: ./context-packs/example-saas
+store_path: firstline.db
+
+# Optional code reading (needs repos.yaml in the context pack; run `firstline code sync`).
+# code:
+#   mirror_dir: ./code-mirrors     # default: <store_path dir>/code-mirrors
+#   fetch_timeout_seconds: 300
+#   search_timeout_seconds: 5
+#   credentials:                   # https hosts only; ssh urls use the operator's ssh agent
+#     - { host: git.example.com, username: x-access-token, token: env:GIT_TOKEN }
+
+lanes:
+  triage: { enabled: true }
+  assist: { enabled: true }
+  # investigate:               # opt in; needs an Anthropic key and the [investigate] extra
+  #   enabled: false
+  #   # api_key: env:FIRSTLINE_INVESTIGATE_KEY   # default: llm.api_key (anthropic), else
+  #   #   env:ANTHROPIC_API_KEY. Its organization must not use server-managed Claude Code settings.
+  #   on_routes: [bug]
+  #   model: claude-opus-5-5
+  #   effort: high
+  #   max_usd_per_run: 2
+  #   max_turns: 40
+  #   max_tool_calls: 60
+  #   max_repos: 2
+  #   max_per_day: 50
+  #   max_concurrent: 1
+  #   slack_when: needs_engineering   # or never
+
+autonomy:                      # off | shadow | suggest | auto
+  internal_note: shadow
+  investigation_note: shadow
+  field_suggestion: shadow     # capped at suggest
+  slack_message: shadow
+  draft_pr: shadow             # capped at shadow
+
+safety:
+  kill_switch: false
+  internal_only: true          # must stay true
+
+promotion:                     # an action may go to `auto` only when the 95% Wilson lower bound
+  bars:                        # of its review agreement (useful / reviewed) clears its bar
+    internal_note: 0.80
+    investigation_note: 0.95   # the strictest bar, as when unset: findings cite code
+    slack_message: 0.85
+    field_suggestion: 0.90     # capped at suggest: never auto
+    draft_pr: 0.95             # capped at shadow: never auto
+
+ui:
+  # auth_token: env:FIRSTLINE_UI_TOKEN   # required to bind `firstline ui` beyond localhost
+
+# Read-only log summaries (optional). The model picks only a query name and typed args; it never
+# writes a query, a host or a tenant. Uncomment and adapt.
+# logs:
+#   max_window_hours: 24         # longest window one summary may cover
+#   max_records: 1000            # most records fetched per query
+#   tenants:                     # reporter org -> tenant value; never taken from model output
+#     "Acme Example": acme
+#   backends:
+#     main:
+#       type: loki
+#       url: https://loki.example.com
+#       token: env:LOKI_TOKEN
+#     # datadog: { type: datadog, api_key: env:DD_API_KEY, app_key: env:DD_APP_KEY }
+#     # search: { type: elasticsearch, url: "https://search.example.com:9200", api_key: env:ES_API_KEY }
+#   queries:
+#     checkout_errors:
+#       backend: main
+#       description: Checkout service logs for one tenant matching some text
+#       template: '{app="checkout", tenant="${tenant}"} |= "${text}"'
+#       params:
+#         text: { type: string, max_length: 64 }
+#       samples: 0               # sample lines are off by default; 0 sends counts only

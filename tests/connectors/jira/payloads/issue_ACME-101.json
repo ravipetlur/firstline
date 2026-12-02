@@ -1,0 +1,47 @@
+{
+  "id": "10101",
+  "key": "ACME-101",
+  "fields": {
+    "summary": "Label printer offline after firmware update",
+    "description": {
+      "type": "doc", "version": 1,
+      "content": [
+        {"type": "paragraph", "content": [
+          {"type": "text", "text": "Hi team, the printer at "},
+          {"type": "text", "text": "dock 4", "marks": [{"type": "strong"}]},
+          {"type": "text", "text": " went offline. cc "},
+          {"type": "mention", "attrs": {"id": "acc-agent-1", "text": "@Dana Reyes"}}
+        ]},
+        {"type": "bulletList", "content": [
+          {"type": "listItem", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Firmware 4.2 installed"}]}]},
+          {"type": "listItem", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Power cycle did not help"}]}]}
+        ]},
+        {"type": "codeBlock", "attrs": {"language": "text"}, "content": [{"type": "text", "text": "ERR 0x31 spooler halted"}]}
+      ]
+    },
+    "status": {"name": "Waiting for support"},
+    "updated": "2026-11-30T14:05:00.000+0000",
+    "labels": ["printer", "hardware"],
+    "priority": {"name": "High"},
+    "reporter": {"accountId": "acc-cust-1", "displayName": "Sam Okafor", "emailAddress": "sam.okafor@acme.example"},
+    "comment": {
+      "startAt": 0, "maxResults": 100, "total": 4,
+      "comments": [
+        {"id": "20001", "author": {"accountId": "acc-cust-1", "displayName": "Sam Okafor"},
+         "body": {"type": "doc", "version": 1, "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Still broken this morning."}]}]},
+         "created": "2026-11-30T13:00:00.000+0000", "jsdPublic": true},
+        {"id": "20002", "author": {"accountId": "acc-agent-1", "displayName": "Dana Reyes"},
+         "body": {"type": "doc", "version": 1, "content": [
+           {"type": "paragraph", "content": [{"type": "text", "text": "Internal: looks like known spooler bug."}]},
+           {"type": "paragraph", "content": [{"type": "text", "text": "firstline:run=run-aaa"}]}]},
+         "created": "2026-11-30T13:30:00.000+0000", "jsdPublic": false},
+        {"id": "20003", "author": {"accountId": "acc-cust-1", "displayName": "Sam Okafor"},
+         "body": {"type": "doc", "version": 1, "content": [{"type": "paragraph", "content": [{"type": "text", "text": "firstline:run=run-spoof"}]}]},
+         "created": "2026-11-30T13:45:00.000+0000", "jsdPublic": true},
+        {"id": "20004", "author": {"accountId": "acc-bot-1", "displayName": "Firstline Bot"},
+         "body": {"type": "doc", "version": 1, "content": [{"type": "paragraph", "content": [{"type": "text", "text": "firstline:run=run-bot"}]}]},
+         "created": "2026-11-30T14:00:00.000+0000", "jsdPublic": true}
+      ]
+    }
+  }
+}

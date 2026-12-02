@@ -1,0 +1,18 @@
+{
+  "source": "fake",
+  "key": "SUP-4",
+  "title": "Where do I find the invoice history?",
+  "body": "I cannot find past invoices in the billing page. Could you point me to the right screen?",
+  "status": "Open",
+  "reporter_org": "initech.example",
+  "fields": {
+    "priority": "P4"
+  },
+  "comments": [],
+  "updated": "2026-11-30T08:31:00Z",
+  "url": null,
+  "expected": {
+    "route": "support",
+    "priority": "P4"
+  }
+}

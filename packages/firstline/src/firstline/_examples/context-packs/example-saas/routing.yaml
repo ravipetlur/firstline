@@ -1,0 +1,31 @@
+# Example routing rules. Rules run in order; every condition in `when` must match
+# (regexes are case-insensitive searches). Matching rules are merged: the first rule to
+# set a route or priority wins, labels accumulate. A `final: true` rule stops evaluation
+# and skips the model call.
+rules:
+  - name: spam-keywords
+    when:
+      title_regex: "free prize|crypto giveaway|click here to claim"
+    then:
+      route: spam
+      priority: p4
+    final: true
+
+  - name: outage
+    when:
+      title_regex: "outage|down for everyone"
+    then:
+      priority: p1
+      labels: [incident]
+
+  - name: feature-request
+    when:
+      body_regex: "feature request"
+    then:
+      route: feature
+
+  - name: vip-reporter
+    when:
+      reporter_org: "vip.example"
+    then:
+      labels: [vip]

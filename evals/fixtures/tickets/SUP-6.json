@@ -1,0 +1,18 @@
+{
+  "source": "fake",
+  "key": "SUP-6",
+  "title": "Webhook signatures rejected",
+  "body": "Since this morning our webhook receiver rejects all signatures from your service. Nothing changed on our side. Stack trace attached in the thread.",
+  "status": "Open",
+  "reporter_org": "globex.example",
+  "fields": {
+    "priority": "P1"
+  },
+  "comments": [],
+  "updated": "2026-11-30T08:45:00Z",
+  "url": null,
+  "expected": {
+    "route": "bug",
+    "priority": "P1"
+  }
+}

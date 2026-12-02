@@ -1,0 +1,18 @@
+{
+  "source": "fake",
+  "key": "SUP-1",
+  "title": "How do I reset my dashboard password?",
+  "body": "Hi, I forgot the password for our team dashboard and the reset email never arrives. What should I do?",
+  "status": "Open",
+  "reporter_org": "acme.example",
+  "fields": {
+    "priority": "P3"
+  },
+  "comments": [],
+  "updated": "2026-11-30T08:10:00Z",
+  "url": null,
+  "expected": {
+    "route": "support",
+    "priority": "P3"
+  }
+}

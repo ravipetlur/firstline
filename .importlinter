@@ -1,0 +1,93 @@
+[importlinter]
+root_packages =
+    firstline
+    anthropic
+    openai
+    google
+    claude_agent_sdk
+include_external_packages = True
+
+[importlinter:contract:writeback-boundary]
+name = Only actions.writeback may reach connectors and write paths
+type = forbidden
+source_modules =
+    firstline.lanes
+    firstline.tools
+    firstline.safety
+    firstline.llm
+    firstline.ports
+    firstline.agents
+forbidden_modules =
+    firstline.actions.writeback
+    firstline.connectors
+
+[importlinter:contract:vendor-sdks]
+name = Only llm.providers may import vendor SDKs
+type = forbidden
+source_modules =
+    firstline
+forbidden_modules =
+    anthropic
+    openai
+    google.genai
+allow_indirect_imports = True
+ignore_imports =
+    firstline.llm.providers.** -> anthropic
+    firstline.llm.providers.** -> openai
+    firstline.llm.providers.** -> openai.lib._pydantic
+    firstline.llm.providers.** -> google.genai
+    firstline.llm.providers.** -> google.genai.errors
+    firstline.llm.providers.** -> google.genai.types
+
+[importlinter:contract:agent-sdk]
+name = Only agents.claude_sdk may import claude_agent_sdk
+type = forbidden
+source_modules =
+    firstline
+forbidden_modules =
+    claude_agent_sdk
+allow_indirect_imports = True
+ignore_imports =
+    firstline.agents.claude_sdk -> claude_agent_sdk
+
+[importlinter:contract:agent-adapter-boundary]
+name = Lanes and tools never import the Claude SDK adapter
+type = forbidden
+source_modules =
+    firstline.lanes
+    firstline.tools
+forbidden_modules =
+    firstline.agents.claude_sdk
+
+[importlinter:contract:ui-boundary]
+name = The admin UI reads the store; it never reaches connectors, the LLM, the engine or Writeback
+type = forbidden
+source_modules =
+    firstline.ui
+forbidden_modules =
+    firstline.connectors
+    firstline.llm
+    firstline.actions.writeback
+    firstline.app
+    firstline.engine
+    firstline.lanes
+    firstline.replay
+    firstline.tools
+    firstline.cli
+    firstline.agents
+    claude_agent_sdk
+
+[importlinter:contract:web-framework]
+name = Only firstline.ui may import the web framework
+type = forbidden
+source_modules =
+    firstline
+forbidden_modules =
+    starlette
+    jinja2
+    uvicorn
+allow_indirect_imports = True
+ignore_imports =
+    firstline.ui.** -> starlette
+    firstline.ui.** -> jinja2
+    firstline.ui.** -> uvicorn

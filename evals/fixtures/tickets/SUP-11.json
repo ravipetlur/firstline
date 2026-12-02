@@ -1,0 +1,18 @@
+{
+  "source": "fake",
+  "key": "SUP-11",
+  "title": "Cannot reset password for dashboard",
+  "body": "Forgot our dashboard password and the reset email is not arriving. Please help.",
+  "status": "Open",
+  "reporter_org": "acme.example",
+  "fields": {
+    "priority": "P3"
+  },
+  "comments": [],
+  "updated": "2026-11-30T09:20:00Z",
+  "url": null,
+  "expected": {
+    "route": "duplicate",
+    "priority": "P3"
+  }
+}
