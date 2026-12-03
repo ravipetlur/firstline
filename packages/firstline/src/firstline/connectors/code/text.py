@@ -17,6 +17,9 @@ from collections.abc import Callable
 import regex
 
 from firstline.safety.redact import RedactionError
+from firstline.safety.textfile import decode, is_binary, split_lines
+
+__all__ = ["decode", "is_binary", "split_lines"]  # re-exported from safety.textfile
 
 MARK_PRIVATE_KEY = "<REDACTED_PRIVATE_KEY>"
 MARK_CREDENTIAL = "<REDACTED_CREDENTIAL>"
@@ -188,24 +191,6 @@ def prescrub(text: str, path: str, *, timeout_s: float | None = None) -> str:
     except TimeoutError as exc:
         raise RedactionError("code pre-scrub timed out") from exc
     return _sweep(out, found, deadline)
-
-
-def is_binary(data: bytes) -> bool:
-    return b"\0" in data[:8000]
-
-
-def decode(data: bytes) -> str:
-    text = data.decode("utf-8", errors="replace")
-    return text.removeprefix("\ufeff")
-
-
-def split_lines(text: str) -> list[str]:
-    if not text:
-        return []
-    lines = text.split("\n")
-    if text.endswith("\n"):
-        lines.pop()
-    return [line.removesuffix("\r") for line in lines]
 
 
 def line_starts(text: str) -> list[int]:
