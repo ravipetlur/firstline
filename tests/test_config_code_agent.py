@@ -20,6 +20,7 @@ from firstline.config import (
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "firstline.example.yaml"
 BASE_URL = "https://llm.example.com/v1"
+COMPAT_URL = "https://compat.example.com/v1"
 
 
 def _raw(**over: Any) -> dict[str, Any]:
@@ -98,8 +99,8 @@ def test_code_agent_backend_is_one_of_two(tmp_path: Path) -> None:
 def test_claude_sdk_refuses_local_fields(tmp_path: Path, field: str, value: str) -> None:
     with pytest.raises(ConfigError, match=rf"code_agent\.{field} .*code_agent\.backend local"):
         _load(tmp_path, code_agent={"backend": "claude_sdk", field: value})
-    # The same field is fine on the local backend (openai: base_url needs it).
-    local = {"provider": "openai", field: value} if field != "provider" else {field: value}
+    # The same field is fine on the local backend (openai, with the key and base URL together).
+    local = {"provider": "openai", "api_key": "env:FL_TEST_AGENT_KEY", "base_url": BASE_URL}
     _load(tmp_path, code_agent={"backend": "local", **local})
 
 
@@ -122,13 +123,45 @@ def test_local_refuses_lane_api_keys_with_move_hint(tmp_path: Path, lane: str) -
     assert "move it to code_agent.api_key" in message
     assert "code_agent.backend: claude_sdk" in message
     assert "FL_TEST_LANE_KEY" not in message  # the setting is named, not its value
+    assert "code_agent.provider: anthropic" not in message  # already anthropic
+
+
+@pytest.mark.parametrize("lane", ["investigate", "fix"])
+def test_move_hint_keeps_an_anthropic_key_on_anthropic(tmp_path: Path, lane: str) -> None:
+    """With another provider, moving the lane's Anthropic key to code_agent.api_key alone would
+    send it to that vendor: the hint names code_agent.provider: anthropic with it."""
+    openai_llm = {"provider": "openai", "model": "gpt-5.4", "base_url": BASE_URL}
+    with pytest.raises(ConfigError) as err:
+        _load(tmp_path, llm=openai_llm, lanes={lane: {"api_key": "env:FL_TEST_LANE_KEY"}})
+    message = str(err.value)
+    assert (
+        f"lanes.{lane}.api_key is the claude_sdk backend's Anthropic key: move it to"
+        " code_agent.api_key with code_agent.provider: anthropic, or set"
+        " code_agent.backend: claude_sdk"
+    ) in message
+    assert "FL_TEST_LANE_KEY" not in message
+    # Following the hint: the key goes to Anthropic's own API, never to llm.base_url.
+    cfg = _load(
+        tmp_path,
+        llm=openai_llm,
+        code_agent={"provider": "anthropic", "api_key": "env:FL_TEST_LANE_KEY"},
+        lanes={lane: {"enabled": lane == "investigate"}},
+    )
+    assert code_agent_provider(cfg) == "anthropic"
+    assert code_agent_key_ref(cfg) == "env:FL_TEST_LANE_KEY"
+    assert code_agent_base_url(cfg) is None
 
 
 def test_non_anthropic_needs_explicit_lane_models(tmp_path: Path) -> None:
     openai_llm = {"provider": "openai", "model": "gpt-5.4"}
-    # An enabled investigate lane on the default (Claude) model: refused.
-    with pytest.raises(ConfigError, match=r"lanes\.investigate\.model must be set"):
+    # An enabled investigate lane on the default (Claude) model: refused, and the message
+    # names the way to keep Claude.
+    with pytest.raises(ConfigError) as err:
         _load(tmp_path, llm=openai_llm, lanes={"investigate": {"enabled": True}})
+    assert (
+        "lanes.investigate.model must be set for code_agent provider openai (the default is a"
+        " Claude model; to keep Claude, set code_agent.provider: anthropic)"
+    ) in str(err.value)
     # Explicit is what counts, even when it names the default.
     for model in ("gpt-5.4", "claude-opus-5-5"):
         _load(tmp_path, llm=openai_llm, lanes={"investigate": {"enabled": True, "model": model}})
@@ -167,10 +200,9 @@ def test_base_url_needs_openai(tmp_path: Path) -> None:
         _load(tmp_path, code_agent={"base_url": BASE_URL})  # llm.provider anthropic
     with pytest.raises(ConfigError, match=r"code_agent\.base_url .*openai"):
         _load(tmp_path, code_agent={"provider": "gemini", "base_url": BASE_URL})
-    _load(tmp_path, code_agent={"provider": "openai", "base_url": BASE_URL})
-    _load(
-        tmp_path, llm={"provider": "openai", "model": "gpt-5.4"}, code_agent={"base_url": BASE_URL}
-    )
+    both = {"api_key": "env:FL_TEST_AGENT_KEY", "base_url": BASE_URL}
+    _load(tmp_path, code_agent={"provider": "openai", **both})
+    _load(tmp_path, llm={"provider": "openai", "model": "gpt-5.4"}, code_agent=both)
 
 
 @pytest.mark.parametrize(
@@ -198,12 +230,43 @@ def test_base_url_needs_openai(tmp_path: Path) -> None:
             "env:OAI",
             BASE_URL,
         ),
+        # code_agent sets both: its own pair.
         (
-            {"provider": "openai", "base_url": BASE_URL},
-            {"base_url": "https://compat.example.com/v1"},
+            {"provider": "openai", "api_key": "env:OAI", "base_url": BASE_URL},
+            {"api_key": "env:COMPAT", "base_url": COMPAT_URL},
             "openai",
-            "env:OPENAI_API_KEY",
-            "https://compat.example.com/v1",
+            "env:COMPAT",
+            COMPAT_URL,
+        ),
+        (
+            {},
+            {"provider": "openai", "api_key": "env:K", "base_url": COMPAT_URL},
+            "openai",
+            "env:K",
+            COMPAT_URL,
+        ),
+        # Only base_url, the llm block's own server for the same provider: its key with it.
+        (
+            {"provider": "openai", "api_key": "env:OAI", "base_url": BASE_URL},
+            {"base_url": BASE_URL},
+            "openai",
+            "env:OAI",
+            BASE_URL,
+        ),
+        # Only api_key: the vendor's own API when the llm block sets no base URL for it.
+        (
+            {"provider": "openai", "api_key": "env:OAI"},
+            {"api_key": "env:AGENT"},
+            "openai",
+            "env:AGENT",
+            None,
+        ),
+        (
+            {"provider": "openai", "api_key": "env:OAI", "base_url": BASE_URL},
+            {"provider": "anthropic", "api_key": "env:ANTH"},
+            "anthropic",
+            "env:ANTH",
+            None,
         ),
         (
             {"provider": "openai", "api_key": "env:OAI", "base_url": BASE_URL},
@@ -225,3 +288,39 @@ def test_key_and_base_url_resolution(
     assert code_agent_provider(cfg) == provider
     assert code_agent_key_ref(cfg) == key
     assert code_agent_base_url(cfg) == base_url
+
+
+@pytest.mark.parametrize(
+    ("llm", "code_agent", "needle"),
+    [
+        # Only base_url, with the llm key set for another server: that key must not go there.
+        (
+            {"provider": "openai", "api_key": "env:FL_TEST_COMPAT_X_KEY", "base_url": BASE_URL},
+            {"base_url": COMPAT_URL},
+            "code_agent.base_url needs code_agent.api_key too",
+        ),
+        # Only base_url, with no llm base URL: neither llm.api_key nor the env-var default
+        # (both for OpenAI itself) goes to another server.
+        ({"provider": "openai"}, {"base_url": COMPAT_URL}, "needs code_agent.api_key too"),
+        (
+            {"api_key": "env:FL_TEST_MAIN"},
+            {"provider": "openai", "base_url": COMPAT_URL},
+            "needs code_agent.api_key too",
+        ),
+        # Only api_key, with llm.base_url set for the same provider: which endpoint is it for?
+        (
+            {"provider": "openai", "api_key": "env:FL_TEST_COMPAT_X_KEY", "base_url": BASE_URL},
+            {"api_key": "env:FL_TEST_REAL_OPENAI"},
+            "code_agent.api_key needs code_agent.base_url too",
+        ),
+    ],
+)
+def test_key_and_base_url_travel_together(
+    tmp_path: Path, llm: dict[str, Any], code_agent: dict[str, Any], needle: str
+) -> None:
+    with pytest.raises(ConfigError) as err:
+        _load(tmp_path, llm={"model": "gpt-5.4", **llm}, code_agent=code_agent)
+    message = str(err.value)
+    assert needle in message
+    assert "FL_TEST_" not in message  # settings are named, never a key's reference
+    assert COMPAT_URL not in message and BASE_URL not in message

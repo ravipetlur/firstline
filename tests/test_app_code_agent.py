@@ -21,6 +21,7 @@ from firstline.llm.pricing import Pricing
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE_URL = "https://llm.example.com/v1"
+COMPAT_URL = "https://compat.example.com/v1"
 REPOS_YAML = """repos:
   - name: acme-api
     url: {url}
@@ -99,12 +100,13 @@ def test_build_code_agent_local_and_sdk(tmp_path: Path, monkeypatch: pytest.Monk
     calls = _fake_registry(monkeypatch)
     pricing = Pricing.load()
 
-    # local: the provider the code_agent settings resolve to, built by the registry.
+    # local: the provider the code_agent settings resolve to, built by the registry, with the
+    # llm block's key and base URL together (the same provider, nothing set in code_agent).
     monkeypatch.setenv("FL_TEST_OAI_KEY", "oai-key")
+    openai_llm = {"provider": "openai", "model": "gpt-5.4", "api_key": "env:FL_TEST_OAI_KEY"}
     cfg = _cfg(
         tmp_path / "local",
-        llm={"provider": "openai", "model": "gpt-5.4", "api_key": "env:FL_TEST_OAI_KEY"},
-        code_agent={"base_url": BASE_URL},
+        llm={**openai_llm, "base_url": BASE_URL},
         investigate={"model": "gpt-5.4"},
         fix={"model": "gpt-5.4"},
     )
@@ -112,6 +114,20 @@ def test_build_code_agent_local_and_sdk(tmp_path: Path, monkeypatch: pytest.Monk
     assert isinstance(agent, LocalAgent)
     assert agent.backend == "local" and agent.provider == "fake"
     assert calls == [("openai", "oai-key", BASE_URL)]
+
+    # code_agent's own key and base URL travel together to the registry.
+    monkeypatch.setenv("FL_TEST_COMPAT_KEY", "compat-key")
+    own = {"api_key": "env:FL_TEST_COMPAT_KEY", "base_url": COMPAT_URL}
+    cfg = _cfg(
+        tmp_path / "local-own",
+        llm={**openai_llm, "base_url": BASE_URL},
+        code_agent=own,
+        investigate={"model": "gpt-5.4"},
+        fix={"model": "gpt-5.4"},
+    )
+    build_code_agent(cfg, pricing, lane="fix")
+    assert calls[-1] == ("openai", "compat-key", COMPAT_URL)
+    calls.clear()
 
     # claude_sdk: the lane's own Anthropic key.
     monkeypatch.setenv("FL_TEST_FIX_KEY", "fix-key")
@@ -124,7 +140,7 @@ def test_build_code_agent_local_and_sdk(tmp_path: Path, monkeypatch: pytest.Monk
     assert isinstance(sdk, ClaudeSdkAgent)
     assert sdk._api_key == "fix-key"
     assert sdk_key_ref(sdk_cfg, "fix") == "env:FL_TEST_FIX_KEY"
-    assert len(calls) == 1  # the SDK backend never builds a tool provider
+    assert calls == []  # the SDK backend never builds a tool provider
 
     # The app: with local, one instance shared by the investigate and fix stages.
     calls.clear()

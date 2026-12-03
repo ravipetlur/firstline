@@ -116,7 +116,8 @@ lanes:
 #   #                          #   anthropic: set each enabled lane's model (defaults: Claude)
 #   # api_key: env:OPENAI_API_KEY   # default: llm.api_key (same provider), else the provider's
 #   #                               #   env var (ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY)
-#   # base_url: https://llm.example.com/v1   # openai only (OpenAI-compatible endpoints)
+#   # base_url: https://llm.example.com/v1   # openai only; set api_key with it: a key only goes
+#   #                               #   to the endpoint it is set for (llm.api_key: llm.base_url)
 
 autonomy:                      # off | shadow | suggest | auto
   internal_note: shadow
