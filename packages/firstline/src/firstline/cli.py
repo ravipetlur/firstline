@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import secrets
 import sqlite3
 import tempfile
 import time
@@ -11,25 +12,42 @@ from datetime import UTC, datetime, timedelta
 from importlib import resources
 from importlib.resources.abc import Traversable
 from pathlib import Path
-from typing import Annotated, Protocol, cast
+from typing import TYPE_CHECKING, Annotated, Protocol, cast
+from urllib.parse import urlsplit
 
 import typer
 
 from firstline import prompts
 from firstline.app import (
     build_app,
+    fix_api_key_ref,
+    fix_repo_specs,
+    fix_test_runner,
     investigate_api_key_ref,
     load_redaction_secret,
+    polls_intake,
     resolve_paths,
 )
 from firstline.autonomy import ActionKind, Mode, effective_mode
-from firstline.config import ConfigError, FirstlineConfig, GitHubSourceConfig, load_config
+from firstline.config import (
+    ConfigError,
+    FirstlineConfig,
+    GitHubSourceConfig,
+    SecretRef,
+    load_config,
+)
 from firstline.connectors.base import SOURCES_WITHOUT_INTERNAL_NOTES
+from firstline.engine.worker import FIX_STAGES, STAGES
+from firstline.eval.agreement import Evidence, bar_for, bar_mode, gather_evidence, pct, pct1_floor
 from firstline.lanes.base import ContextPack
 from firstline.lanes.rules import RuleSet
 from firstline.llm.pricing import Pricing
 from firstline.llm.types import UnknownModelError
 from firstline.store import JobQueue, SettingsStore, open_db
+
+if TYPE_CHECKING:
+    from firstline.connectors.code.catalog import FixRepoSpec
+    from firstline.connectors.github.code import GitHubCodeHost
 
 # Locals in tracebacks could print ticket text, originals or secrets: never show them.
 app = typer.Typer(
@@ -128,6 +146,8 @@ def doctor(
     stuck: list[str] = []
     overrides: dict[ActionKind, Mode] = {}
     invalid_overrides: set[ActionKind] = set()
+    bars = cfg.promotion.bars
+    pr_evidence = Evidence(ActionKind.DRAFT_PR, 0, 0, bar_for(bars, ActionKind.DRAFT_PR))
     if not cfg.store_path.exists():
         typer.echo(f"database: {cfg.store_path} (not created yet)")
     else:
@@ -137,6 +157,7 @@ def doctor(
                 version = conn.execute("SELECT MAX(version) AS v FROM schema_version").fetchone()
                 typer.echo(f"database: {cfg.store_path} (schema version {version['v']})")
                 db_kill = SettingsStore(conn).kill_switch()
+                pr_evidence = gather_evidence(conn, bars)[ActionKind.DRAFT_PR]
                 for k in ActionKind:
                     try:
                         found = SettingsStore(conn).autonomy_override(k)
@@ -172,6 +193,7 @@ def doctor(
 
     typer.echo("autonomy:")
     typer.echo(f"  {'action':<20}{'configured':<12}{'settings':<10}effective")
+    effective: dict[ActionKind, Mode] = {}
     for kind in ActionKind:
         configured = cfg.autonomy[kind]
         shown, base = "-", configured
@@ -180,6 +202,16 @@ def doctor(
         elif kind in overrides:
             shown, base = overrides[kind].value, overrides[kind]
         eff = effective_mode(kind, base, kill_switch=kill)
+        if kind is ActionKind.DRAFT_PR and eff is Mode.AUTO and not pr_evidence.clears_bar:
+            # Writeback acts at auto only while the bar clears: below it, as suggest.
+            ev = pr_evidence
+            errors.append(
+                f"fix: draft_pr is auto but below the agreement bar ({ev.reviews} reviews,"
+                f" lower bound {pct1_floor(ev.lower_bound)}, bar {pct(ev.bar)}):"
+                " it will act as suggest"
+            )
+            eff = bar_mode(kind, eff, ev)
+        effective[kind] = eff
         typer.echo(f"  {kind.value:<20}{configured.value:<12}{shown:<10}{eff.value}")
 
     llm = cfg.llm
@@ -231,6 +263,7 @@ def doctor(
             errors.append(str(exc))
 
     _doctor_investigate(cfg, offline, errors, warnings)
+    _doctor_fix(cfg, offline, effective[ActionKind.DRAFT_PR], errors, warnings)
 
     refs = [("llm.api_key", llm.api_key)]
     refs += [(f"code.credentials.{c.host}.token", c.token) for c in cfg.code.credentials]
@@ -370,20 +403,7 @@ def _doctor_investigate(
                 " is refused and there is no Slack path: notify is empty or slack_when is"
                 " never)"
             )
-    key_ref = investigate_api_key_ref(cfg)
-    try:
-        key_ref.resolve("investigate")
-        typer.echo(f"investigate: Anthropic key set ({key_ref.env_name})")
-    except ConfigError:
-        errors.append(
-            f"investigate: needs an Anthropic key (set {key_ref.env_name}; the lane uses Claude"
-            f" even when llm.provider is {cfg.llm.provider})"
-        )
-    try:
-        Pricing.load(cfg.llm.pricing).rates(inv.model)
-        typer.echo(f"investigate: pricing present for {inv.model}")
-    except UnknownModelError as exc:
-        errors.append(f"investigate: pricing: {exc}")
+    _doctor_key_and_pricing("investigate", investigate_api_key_ref(cfg), inv.model, cfg, errors)
     typer.echo(f"investigate: {_investigate_repos(cfg)}")
     queries = ", ".join(cfg.logs.queries) if cfg.logs is not None else ""
     typer.echo(
@@ -414,6 +434,184 @@ def _doctor_investigate(
                 errors.append("investigate: canary self-test failed (lane disabled)")
     except AttributeError as exc:
         errors.append(f"investigate: installed adapter is incomplete ({exc.name})")
+
+
+def _doctor_key_and_pricing(
+    lane: str, key_ref: SecretRef, model: str, cfg: FirstlineConfig, errors: list[str]
+) -> None:
+    """The checks every Claude-agent lane shares: its Anthropic key resolves and its model is
+    priced."""
+    try:
+        key_ref.resolve(lane)
+        typer.echo(f"{lane}: Anthropic key set ({key_ref.env_name})")
+    except ConfigError:
+        errors.append(
+            f"{lane}: needs an Anthropic key (set {key_ref.env_name}; the lane uses Claude"
+            f" even when llm.provider is {cfg.llm.provider})"
+        )
+    try:
+        Pricing.load(cfg.llm.pricing).rates(model)
+        typer.echo(f"{lane}: pricing present for {model}")
+    except UnknownModelError as exc:
+        errors.append(f"{lane}: pricing: {exc}")
+
+
+_DRAFT_PR_MEANING = {
+    Mode.SHADOW: "built changes are recorded; no pull request is opened",
+    Mode.SUGGEST: "an approver opens each draft pull request with a click",
+    Mode.AUTO: "draft pull requests open without a click",
+}
+
+
+def _doctor_fix(
+    cfg: FirstlineConfig,
+    offline: bool,
+    draft_pr: Mode,
+    errors: list[str],
+    warnings: list[str],
+) -> None:
+    """The fix lane's checks: the agent's key and pricing (as investigate's; the SDK checks
+    are investigate's, which the lane needs), the `draft_pr` mode, every approver's login
+    token, the fix repos, the container runtime (before any image: an image check against a
+    runtime that is down says nothing) and each fix repo's test image, then the GitHub tokens
+    and, online, each fix repo's fork and upstream. GitHub tokens are needed only once
+    `draft_pr` is above shadow: before that a missing one is a warning."""
+    fix = cfg.lanes.fix
+    if not fix.enabled:
+        typer.echo("fix: off")
+        return
+    typer.echo(
+        f"fix: on (model={fix.model} effort={fix.effort}"
+        f" max_usd_per_spec=${fix.max_usd_per_spec} max_usd_per_build=${fix.max_usd_per_build};"
+        " code and the approved spec reach an Anthropic model)"
+    )
+    key_ref = fix_api_key_ref(cfg)
+    _doctor_key_and_pricing("fix", key_ref, fix.model, cfg, errors)
+    if cfg.lanes.investigate.api_key is not None and fix.api_key is None:
+        warnings.append(
+            "fix: lanes.investigate.api_key is set but lanes.fix.api_key is not: the fix lane"
+            f" uses {key_ref.env_name}, which may belong to another organization"
+            " (set lanes.fix.api_key)"
+        )
+    if draft_pr == Mode.OFF:
+        typer.echo("fix: draft_pr is off")
+        warnings.append("fix: draft_pr is off: the lane drafts no fix specs")
+    else:
+        typer.echo(f"fix: draft_pr is {draft_pr.value} ({_DRAFT_PR_MEANING[draft_pr]})")
+    for name in fix.approvers:
+        ref = cfg.ui.users[name]  # the config refuses an approver who is not a ui.users key
+        try:
+            token = ref.resolve(f"ui.users.{name}")
+        except ConfigError:
+            errors.append(
+                f"fix: approver {name} has no login token (set {ref.env_name}; ui.users.{name})"
+            )
+            continue
+        if token.strip():
+            typer.echo(f"fix: approver {name}: login token set ({ref.env_name})")
+        else:
+            errors.append(f"fix: approver {name}: login token {ref.env_name} is empty")
+
+    from firstline.connectors.code.admin import catalog_path
+    from firstline.connectors.code.catalog import RepoCatalog
+
+    path = catalog_path(cfg)
+    if not path.is_file():
+        errors.append(
+            "fix: no repos.yaml in the context pack (the lane fixes repos with a fix: block)"
+        )
+        return
+    try:
+        catalog = RepoCatalog.load(path)
+    except ConfigError:
+        typer.echo("fix: repo catalog invalid (see the repos.yaml error)")
+        return
+    fix_repos = fix_repo_specs(catalog)
+    if not fix_repos:
+        warnings.append("fix: no repo in repos.yaml has a fix: block; the lane drafts no fix specs")
+        return
+    typer.echo(f"fix: {len(fix_repos)} fix repo(s): {', '.join(fix_repos)}")
+    for repo in catalog.repos:
+        if repo.fix is not None:
+            _doctor_mirror_url(repo.name, repo.url, repo.fix.github, errors)
+
+    runner = fix_test_runner(cfg, fix_repos)
+    problem = runner.runtime_problem()
+    if problem is not None:
+        errors.append(f"fix: container runtime: {problem}")
+    else:
+        typer.echo(f"fix: container runtime {fix.container.runtime} answers")
+        for name, spec in fix_repos.items():
+            if runner.missing_image(name):
+                errors.append(
+                    f"fix: repo {name}: test image {spec.image} is not present"
+                    " (build or load it; Firstline never pulls)"
+                )
+            else:
+                typer.echo(f"fix: repo {name}: test image {spec.image} present")
+
+    live = draft_pr in (Mode.SUGGEST, Mode.AUTO)
+    host = None
+    try:
+        host = _fix_code_host(cfg, fix_repos)
+    except ConfigError as exc:
+        if live:
+            errors.append(f"fix: github: {exc}")
+        else:
+            warnings.append(f"fix: github: {exc} (needed once draft_pr leaves shadow)")
+    if offline:
+        typer.echo("fix: github checks skipped (--offline)")
+        return
+    if host is None:
+        return
+    for name, spec in fix_repos.items():
+        for status, message in host.doctor(spec.github, spec.fork, private_check=True):
+            line = f"fix: repo {name}: github: {message}"
+            if status == "error":
+                errors.append(line)
+            elif status == "warn":
+                warnings.append(line)
+            else:
+                typer.echo(line)
+
+
+def _repo_slug(url: str) -> str | None:
+    """`owner/name` of an https, ssh or scp-style remote (lowercase, no `.git`); None for a
+    local path (`file://`) or anything without two path parts."""
+    if url.startswith("file:"):
+        return None
+    if "://" in url:
+        path = urlsplit(url).path
+    else:  # scp-style: user@host:owner/name.git
+        path = url.split(":", 1)[1] if ":" in url else ""
+    parts = [p for p in path.strip("/").removesuffix(".git").split("/") if p]
+    return "/".join(parts[-2:]).casefold() if len(parts) >= 2 else None
+
+
+def _doctor_mirror_url(name: str, url: str, github: str, errors: list[str]) -> None:
+    """The mirror is what the agent reads and where the PR's parent commit comes from: it
+    must be the repo the PR opens on (`fix.github`)."""
+    slug = _repo_slug(url)
+    if slug is None:
+        typer.echo(f"fix: repo {name}: mirror url is a local path; check it is a copy of {github}")
+    elif slug == github.casefold():
+        typer.echo(f"fix: repo {name}: mirror url matches fix.github {github}")
+    else:
+        errors.append(f"fix: repo {name}: mirror url {url} does not match fix.github {github}")
+
+
+def _fix_code_host(cfg: FirstlineConfig, fix_repos: dict[str, FixRepoSpec]) -> GitHubCodeHost:
+    """The GitHub code host for doctor's checks (its tokens resolve here: ConfigError)."""
+    from firstline.connectors.code import open_code_reader
+    from firstline.connectors.github.code import GitHubCodeHost
+
+    github = cfg.lanes.fix.github
+    if github is None:  # the config refuses an enabled lane without it
+        raise ConfigError("lanes.fix needs lanes.fix.github")
+    # The host needs a real-tree reader only to open a PR; doctor never reads code.
+    real = open_code_reader(cfg, redaction_secret=secrets.token_bytes(32))
+    assert real is not None  # the catalog file exists (checked by the caller)
+    return GitHubCodeHost.from_config(github, real, fix_repos=fix_repos)
 
 
 def _investigate_repos(cfg: FirstlineConfig) -> str:
@@ -473,18 +671,59 @@ def _capability(src: object) -> str:
 # -- run -------------------------------------------------------------------------------
 
 
+def _parse_stages(value: str | None) -> frozenset[str] | None:
+    """`--stages`: a comma list of job stage names (None: every stage); exits 2 otherwise."""
+    if value is None:
+        return None
+    names = [part.strip() for part in value.split(",") if part.strip()]
+    unknown = [name for name in names if name not in STAGES]
+    known = ", ".join(STAGES)
+    if not names:
+        typer.echo(f"error: --stages needs at least one stage name (stages: {known})")
+        raise typer.Exit(2)
+    if unknown:
+        typer.echo(f"error: --stages: unknown stage {', '.join(unknown)} (stages: {known})")
+        raise typer.Exit(2)
+    return frozenset(names)
+
+
 @app.command()
 def run(
     config: Annotated[Path, typer.Option("--config", "-c")] = Path("firstline.yaml"),
     once: Annotated[bool, typer.Option(help="Poll and drain once, then exit.")] = False,
+    stages: Annotated[
+        str | None,
+        typer.Option(
+            "--stages",
+            help=(
+                "Comma list of the job stages this process works: triage, investigate,"
+                " fix_spec, fix_build, fix_pr (default: all). Without triage it does not"
+                " poll the sources. A second process with --stages fix_spec,fix_build,fix_pr"
+                " keeps long builds from holding up triage."
+            ),
+        ),
+    ] = None,
 ) -> None:
     """Poll the sources and work the queue (forever, or until idle with --once)."""
+    only = _parse_stages(stages)
     cfg = _load_or_exit(config)
     try:
-        application = build_app(cfg, redaction_secret=load_redaction_secret(warn=_err))
+        application = build_app(cfg, redaction_secret=load_redaction_secret(warn=_err), stages=only)
     except ConfigError as exc:
         typer.echo(f"error: {exc}")
         raise typer.Exit(1) from None
+    poll = polls_intake(only)
+    if only is not None:
+        shown = ",".join(name for name in STAGES if name in only)
+        typer.echo(
+            f"run: stages {shown}"
+            + ("" if poll else " (no intake polling: triage is not among them)")
+        )
+        if only <= FIX_STAGES and not cfg.lanes.fix.enabled:
+            typer.echo(
+                "run: notice: lanes.fix is off: this process runs no fix job (fix_build and"
+                " fix_pr jobs wait in the queue until the lane is on)"
+            )
     interval = min((s.poll_every_seconds for s in cfg.sources), default=300)
     try:
         if once:
@@ -492,7 +731,7 @@ def run(
             typer.echo(f"run: {n} job(s) processed")
             return
         while True:
-            for intake in application.intake:
+            for intake in application.intake if poll else []:
                 try:
                     intake.poll_once()
                 except Exception as exc:  # a source outage must not stop the loop
@@ -639,7 +878,7 @@ def ui(
     """Serve the admin UI (needs the ui extra)."""
     import getpass
 
-    from firstline.ui.net import is_loopback, sanitize_reviewer
+    from firstline.ui.net import check_ui_tokens, is_loopback, sanitize_reviewer
 
     cfg = _load_or_exit(config)
     token: str | None = None
@@ -655,6 +894,18 @@ def ui(
     if token is None and not is_loopback(host):
         typer.echo(f"error: binding {host} needs ui.auth_token: env:NAME in the config")
         raise typer.Exit(2)
+    users: dict[str, str] = {}
+    for user_name, ref in cfg.ui.users.items():
+        try:
+            users[user_name] = ref.resolve(f"ui.users.{user_name}").strip()
+        except ConfigError as exc:
+            typer.echo(f"error: {exc}")
+            raise typer.Exit(1) from None
+    try:
+        check_ui_tokens(token, users)
+    except ValueError as exc:
+        typer.echo(f"error: {exc}")
+        raise typer.Exit(1) from None
     if db is not None and not db.exists():
         typer.echo(
             f"error: no database at {db} (create one with firstline replay --db {db}"
@@ -672,6 +923,7 @@ def ui(
         db_path=db_path,
         default_reviewer=sanitize_reviewer(reviewer or getpass.getuser()),
         token=token,
+        users=users,
     )
     typer.echo(f"Firstline UI: http://{host}:{port}  (database {db_path})")
     serve(web, host=host, port=port)

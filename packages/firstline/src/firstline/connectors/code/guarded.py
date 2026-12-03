@@ -56,6 +56,7 @@ from firstline.ports.code import (
     PathNotAllowedError,
     PathNotFoundError,
     QueryTimeoutError,
+    RealFile,
     RepoInfo,
     RepoUnavailableError,
     SkippedPath,
@@ -97,6 +98,7 @@ class Entry:
     kind: Literal["file", "symlink", "other"]
     size: int
     oid: str
+    executable: bool = False
 
 
 @dataclass(frozen=True)
@@ -116,6 +118,10 @@ class RawCommit:
 class CodeBackend(Protocol):
     def snapshot(self, spec: RepoSpec) -> Snapshot:
         """Every entry at the default branch's commit; `RepoUnavailableError` if unreadable."""
+        ...
+
+    def tree_at(self, spec: RepoSpec, commit: str) -> Snapshot:
+        """Every entry at `commit` (a full sha); `RepoUnavailableError` if it is not held."""
         ...
 
     def blob(self, spec: RepoSpec, oid: str) -> bytes: ...
@@ -208,6 +214,11 @@ class GuardedCodeReader:
     def catalog(self) -> RepoCatalog:
         """The repo catalog this reader serves (read once, when the reader was built)."""
         return self._catalog
+
+    @property
+    def limits(self) -> CodeLimits:
+        """The limits this reader applies (the fix lane's test trees reuse `max_file_bytes`)."""
+        return self._limits
 
     # -- rules -------------------------------------------------------------------------
 
@@ -558,6 +569,35 @@ class GuardedCodeReader:
             files_total=len(files),
         )
 
+    # -- RealCodeReader ----------------------------------------------------------------
+
+    def real_file(
+        self, repo: str, commit: str, path: str, *, max_bytes: int | None = None
+    ) -> RealFile | None:
+        """The real bytes of `path` at `commit`; None when it is not a regular file there.
+
+        Only for the fix lane's own checks (never shown to a model). The deny-list and the
+        catalog's include/exclude still apply: such a path raises `PathNotAllowedError`.
+        A file over `max_bytes` (when given) is not read: None.
+        """
+        spec = self._catalog.get(repo)
+        _check_commit(commit)
+        norm = normalize_path(path)
+        if is_denied(norm) or not is_included(norm, spec.include, spec.exclude):
+            raise PathNotAllowedError(f"{norm!r} is not readable (denied or excluded path)")
+        entry = self._backend.tree_at(spec, commit).entries.get(norm)
+        if entry is None or entry.kind != "file":
+            return None
+        if max_bytes is not None and entry.size > max_bytes:
+            return None  # the tree's size, checked before the blob is read
+        return RealFile(data=self._backend.blob(spec, entry.oid), executable=entry.executable)
+
+    def real_paths(self, repo: str, commit: str) -> frozenset[str]:
+        """Every tree entry at `commit`, skipped and denied ones included."""
+        spec = self._catalog.get(repo)
+        _check_commit(commit)
+        return frozenset(self._backend.tree_at(spec, commit).entries)
+
     # -- SnapshotExporter --------------------------------------------------------------
 
     def export_snapshot(
@@ -691,6 +731,11 @@ class GuardedCodeReader:
             log.warning("code export skipped %s in repo %s: not safely redactable", path, spec.name)
             return "redaction_failed"
         return text.encode("utf-8")
+
+
+def _check_commit(commit: str) -> None:
+    if not _COMMIT_SHA_RE.fullmatch(commit):
+        raise InvalidRequestError("commit must be a full lowercase commit sha")
 
 
 def _clamp(value: int, cap: int) -> int:

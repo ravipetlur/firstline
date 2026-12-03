@@ -25,6 +25,7 @@ __all__ = [
     "CheckedFinding",
     "RepoEntry",
     "RepoMatch",
+    "code_ref_repo",
     "proposals",
     "render_note",
     "select_repos",
@@ -174,6 +175,13 @@ def _check_code(ref: str, snapshots: Mapping[str, Path]) -> tuple[str | None, st
     if end > len(lines):
         return None, f"line range in {shown!r} is past the end of the file ({len(lines)} lines)"
     return "\n".join(lines[start - 1 : end]), None
+
+
+def code_ref_repo(ref: str) -> str | None:
+    """The repo a `repo:path:Lstart-Lend` code ref points into; None when the ref is malformed
+    (parsed exactly as `validate_finding` parses it)."""
+    m = None if _CONTROL.search(ref) else _CODE_REF.fullmatch(ref.strip())
+    return None if m is None else m["repo"]
 
 
 def _is_safe_ref(kind: str, ref: str) -> bool:

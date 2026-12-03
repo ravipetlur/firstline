@@ -64,13 +64,22 @@ class Ledger:
             Decimal(0),
         )
 
-    def runs_reserved(self, *, lane: str, scope: Literal["day", "month"] = "day") -> int:
+    def runs_reserved(
+        self,
+        *,
+        lane: str,
+        scope: Literal["day", "month"] = "day",
+        include_released: bool = True,
+    ) -> int:
         """Distinct runs of `lane` with a ledger row created in the window, whatever became of
-        it (reserved, settled or released): every run that reached a reservation counts."""
+        it (reserved, settled or released): every run that reached a reservation counts.
+        `include_released=False` counts only settled and open reservations: a run that was
+        deferred and released its reservation (nothing spent) uses no slot."""
         lo, hi = self._window(scope)
         row = self._conn.execute(
             "SELECT COUNT(DISTINCT l.run_id) AS n FROM ledger l JOIN runs r ON r.run_id = l.run_id"
-            " WHERE r.lane = ? AND l.created_at >= ? AND l.created_at < ?",
+            " WHERE r.lane = ? AND l.created_at >= ? AND l.created_at < ?"
+            + ("" if include_released else " AND l.status != 'released'"),
             (lane, lo, hi),
         ).fetchone()
         return int(row["n"])

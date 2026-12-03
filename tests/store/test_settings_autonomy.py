@@ -26,8 +26,6 @@ def test_override_roundtrip_and_key_format() -> None:
 def test_set_autonomy_refuses_above_cap() -> None:
     conn, s = _store()
     with pytest.raises(ValueError):
-        s.set_autonomy(ActionKind.DRAFT_PR, Mode.SUGGEST, actor="ui:maya")
-    with pytest.raises(ValueError):
         s.set_autonomy(ActionKind.FIELD_SUGGESTION, Mode.AUTO, actor="ui:maya")
     assert conn.execute("SELECT COUNT(*) FROM settings").fetchone()[0] == 0
     assert conn.execute("SELECT COUNT(*) FROM audit").fetchone()[0] == 0

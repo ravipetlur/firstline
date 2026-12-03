@@ -48,7 +48,9 @@
       {%- set rank = MODES.index(row.configured) -%}
       {%- set up = MODES[rank + 1] if rank + 1 < MODES|length else none -%}
       {%- set top = MODES[-1] -%}
-      {%- if row.below_bar_while_auto -%}
+      {%- if row.below_bar_while_auto and row.effective != row.configured -%}
+        {%- set why = "At auto but below the bar now: it acts as suggest until the bar clears." -%}
+      {%- elif row.below_bar_while_auto -%}
         {%- set why = "At auto but below the bar now. Consider demoting." -%}
       {%- elif up is not none and row.blockers[up] -%}
         {%- set why = row.blockers[up] -%}

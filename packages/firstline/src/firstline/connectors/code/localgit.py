@@ -50,7 +50,8 @@ _SINCE_AS_FILTER_VERSION = (2, 39)
 # One byte in 0x80-0xff: argv is fs-encoded with surrogateescape (U+DC80 -> b"\x80"), and
 # git runs with LC_ALL=C, so the bracket range is bytewise.
 _NON_ASCII_BYTE = "[\udc80-\udcff]"
-_FILE_MODES = (b"100644", b"100755")
+_EXECUTABLE_MODE = b"100755"
+_FILE_MODES = (b"100644", _EXECUTABLE_MODE)
 _SYMLINK_MODE = b"120000"
 # git's date parser reads 1970-2099 only; a later `--since` is silently ignored.
 _GIT_MAX_TIMESTAMP = 4_102_444_799  # 2099-12-31T23:59:59Z
@@ -123,10 +124,35 @@ class LocalGitBackend:
         cached = self._snapshots.get(spec.name)
         if cached is not None and cached.commit == commit:
             return cached
-        out = self._git(spec, ["ls-tree", "-r", "-l", "-z", "--full-tree", commit])
-        snap = Snapshot(commit=commit, entries=_parse_tree(spec, out))
+        snap = self._tree(spec, commit)
         self._snapshots[spec.name] = snap
         return snap
+
+    def tree_at(self, spec: RepoSpec, commit: str) -> Snapshot:
+        """Every entry at `commit`; `RepoUnavailableError` if the mirror does not hold it.
+
+        The last tree read per repo is kept, so reading many files at one commit lists the
+        tree once.
+        """
+        cached = self._snapshots.get(spec.name)
+        if cached is not None and cached.commit == commit:
+            return cached
+        try:
+            _check_oid(commit)
+        except ValueError:
+            raise RepoUnavailableError(f"repo {spec.name!r} does not hold that commit") from None
+        found = self._git(
+            spec, ["rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}"], ok_codes=(0, 1)
+        )
+        if found.decode("ascii", errors="replace").strip() != commit:
+            raise RepoUnavailableError(f"repo {spec.name!r} does not hold that commit")
+        snap = self._tree(spec, commit)
+        self._snapshots[spec.name] = snap
+        return snap
+
+    def _tree(self, spec: RepoSpec, commit: str) -> Snapshot:
+        out = self._git(spec, ["ls-tree", "-r", "-l", "-z", "--full-tree", commit])
+        return Snapshot(commit=commit, entries=_parse_tree(spec, out))
 
     def blob(self, spec: RepoSpec, oid: str) -> bytes:
         return self._git(spec, ["cat-file", "blob", _check_oid(oid)])
@@ -329,6 +355,7 @@ def _parse_tree(spec: RepoSpec, out: bytes) -> dict[str, Entry]:
             kind=kind,
             size=0 if size == b"-" else int(size),
             oid=oid.decode("ascii", errors="replace"),
+            executable=mode == _EXECUTABLE_MODE,
         )
     return entries
 

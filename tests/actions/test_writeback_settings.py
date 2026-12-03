@@ -81,19 +81,18 @@ def test_settings_override_demotes() -> None:
 
 def test_settings_override_still_capped() -> None:
     env = Env(Mode.SHADOW)
-    env.settings.set("autonomy.draft_pr", "auto", actor="t")
+    env.settings.set("autonomy.field_suggestion", "auto", actor="t")
     proposal = ActionProposal(
-        kind=ActionKind.DRAFT_PR,
+        kind=ActionKind.FIELD_SUGGESTION,
         run_id="r1",
         source="fake",
         key=KEY,
         revision=env.revision,
-        payload={"title": "fix"},
+        payload={"priority": "high"},
     )
     env.wb.submit(proposal, job=env.job)
     row = env.conn.execute("SELECT mode FROM outbox").fetchone()
-    assert row["mode"] == "shadow"
-    assert env.source.posted == []
+    assert row["mode"] == "suggest"
 
 
 def test_field_suggestion_auto_override_is_read_and_capped_at_suggest() -> None:

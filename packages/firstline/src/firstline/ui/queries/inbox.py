@@ -1,49 +1,80 @@
-"""The Review Inbox: unlabelled proposals, how each reads, and the reviewer's session.
+"""The Review Inbox: unlabelled proposals, pending fix specs, how each reads, and the
+reviewer's session.
 
 A proposal is pending while its outbox row is reviewable (`shadowed` or `suggested`) and has
-no label yet. A review session is the reviewer's labels chained backwards while each gap is
-15 minutes or less; the session before it gives the pace line.
+no label yet; a `draft_pr` proposal carries its built change, and only the spec's own row is
+reviewable. A labelled built change waiting in `suggest` stays in the queue until its draft PR
+opens (labelling it first never hides "Open draft PR"). Pending fix specs (waiting for an
+approver, not for a label) share the queue, oldest first. A review session is the reviewer's
+labels chained backwards while each gap is 15 minutes or less; the session before it gives the
+pace line.
 """
 
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Any
+from typing import Any, ClassVar
 
 from firstline.autonomy import ActionKind, Mode
 from firstline.eval.agreement import pct
 from firstline.ui.filters import clock, usd
 from firstline.ui.queries._util import (
-    PENDING,
-    PENDING_ARGS,
+    QUEUED,
     as_dict,
     as_lines,
     as_list,
     as_text,
     load_json,
     pending_count,
-    row_spend,
+    queued_args,
+    snapshot_text,
+    spend_by_run,
 )
+from firstline.ui.queries.fixes import (
+    SPEC_LIMIT,
+    BuiltChange,
+    SpecItem,
+    built_change,
+    pending_specs,
+)
+
+__all__ = [
+    "INBOX_LIMIT",
+    "InboxItem",
+    "ProposalView",
+    "ReviewSession",
+    "SimilarRef",
+    "inbox_queue",
+    "pending_count",
+    "pending_items",
+    "proposal_view",
+    "receipt_text",
+    "review_session",
+    "spend_by_run",
+    "stays_queued",
+]
 
 INBOX_LIMIT = 100
 SESSION_GAP = timedelta(minutes=15)
 
 _ITEMS_SQL = (
     "SELECT o.id, o.run_id, o.kind, o.mode, o.outcome, o.source, o.key, o.payload_json,"
-    " o.created_at, r.lane, r.job_id, j.revision AS job_revision"
+    " o.created_at, r.lane, r.job_id, j.revision AS job_revision,"
+    " (SELECT v.label FROM reviews v WHERE v.outbox_id = o.id ORDER BY v.id DESC LIMIT 1)"
+    " AS label,"
+    " (SELECT v.reviewer FROM reviews v WHERE v.outbox_id = o.id ORDER BY v.id DESC LIMIT 1)"
+    " AS labelled_by"
     " FROM outbox o LEFT JOIN runs r ON r.run_id = o.run_id LEFT JOIN jobs j ON j.id = r.job_id"
-    f" WHERE {PENDING} ORDER BY o.created_at, o.id LIMIT ?"
+    f" WHERE {QUEUED} ORDER BY o.created_at, o.id LIMIT ?"
 )
 _SESSION_SQL = (
     "SELECT v.outbox_id, v.label, v.created_at, o.run_id FROM reviews v"
     " LEFT JOIN outbox o ON o.id = v.outbox_id"
     " WHERE v.reviewer = ? ORDER BY v.created_at DESC, v.id DESC"
 )
-_SQL_CHUNK = 500  # stays under SQLite's bound-parameter limit
 
 
 @dataclass(frozen=True)
@@ -63,6 +94,8 @@ class SimilarRef:
 
 @dataclass(frozen=True)
 class InboxItem:
+    is_spec: ClassVar[bool] = False
+
     outbox_id: int
     kind: ActionKind
     mode: Mode
@@ -78,6 +111,14 @@ class InboxItem:
     proposal: ProposalView
     similar: list[SimilarRef]
     cost_usd: Decimal
+    outcome: str = ""
+    change: BuiltChange | None = None  # a draft_pr row's built change
+    label: str | None = None  # the latest label, on a built change kept for its PR click
+    labelled_by: str | None = None
+
+    @property
+    def item_id(self) -> str:
+        return f"o{self.outbox_id}"
 
 
 @dataclass(frozen=True)
@@ -117,6 +158,8 @@ def proposal_view(kind: str, payload: dict[str, Any]) -> ProposalView:
         return _note_view(as_dict(payload["note"]))
     if kind == ActionKind.SLACK_MESSAGE.value and isinstance(payload.get("slack"), dict):
         return _slack_view(as_dict(payload["slack"]))
+    if kind == ActionKind.DRAFT_PR.value and isinstance(payload.get("pr"), dict):
+        return _pr_view(as_dict(payload["pr"]))
     fields = as_dict(payload.get("payload"))
     if kind == ActionKind.FIELD_SUGGESTION.value and isinstance(payload.get("payload"), dict):
         return _fields_view(fields)
@@ -148,6 +191,18 @@ def _slack_view(slack: dict[str, Any]) -> ProposalView:
     )
 
 
+def _pr_view(pr: dict[str, Any]) -> ProposalView:
+    """A draft pull request: its title and where it goes (never its body or change)."""
+    title = as_text(pr.get("title"))
+    route = (
+        f"from {as_text(pr.get('fork'))}:{as_text(pr.get('branch'))}"
+        f" into {as_text(pr.get('upstream'))}:{as_text(pr.get('base_branch'))}"
+    )
+    return ProposalView(
+        headline=title or "Draft PR", sections=[("Draft pull request", [title, route])]
+    )
+
+
 def _fields_view(fields: dict[str, Any]) -> ProposalView:
     route = as_text(fields.get("route"))
     priority = as_text(fields.get("priority"))
@@ -165,10 +220,12 @@ def _fields_view(fields: dict[str, Any]) -> ProposalView:
 
 
 def pending_items(
-    conn: sqlite3.Connection, *, limit: int = INBOX_LIMIT
+    conn: sqlite3.Connection, *, limit: int = INBOX_LIMIT, keep_openable: bool = False
 ) -> tuple[list[InboxItem], int]:
-    """Up to `limit` unlabelled reviewable proposals, oldest first, and how many are pending."""
-    rows = conn.execute(_ITEMS_SQL, (*PENDING_ARGS, limit)).fetchall()
+    """Up to `limit` queued proposals, oldest first (unlabelled reviewable ones and, with
+    `keep_openable`, labelled built changes waiting for their PR click), and how many are
+    pending a label."""
+    rows = conn.execute(_ITEMS_SQL, (*queued_args(keep_openable), limit)).fetchall()
     spend = spend_by_run(conn, {str(r["run_id"]) for r in rows if r["run_id"] is not None})
     similar_by_job: dict[int, list[tuple[str, list[SimilarRef]]]] = {}
     items: list[InboxItem] = []
@@ -177,19 +234,7 @@ def pending_items(
         run_id = as_text(row["run_id"])
         revision = as_text(row["job_revision"]) or as_text(payload.get("revision"))
         source, key = as_text(row["source"]), as_text(row["key"])
-        snapshot = conn.execute(
-            "SELECT title, excerpt, withheld FROM case_snapshots"
-            " WHERE source = ? AND key = ? AND revision = ?",
-            (source, key, revision),
-        ).fetchone()
-        title: str | None = None
-        excerpt: str | None = None
-        withheld = False
-        if snapshot is not None:
-            withheld = bool(snapshot["withheld"])
-            if not withheld:
-                title = as_text(snapshot["title"]) or None
-                excerpt = as_text(snapshot["excerpt"])
+        snap = snapshot_text(conn, source, key, revision)
         job_id = row["job_id"]
         similar: list[SimilarRef] = []
         if job_id is not None:
@@ -208,16 +253,49 @@ def pending_items(
                 key=key,
                 revision=revision,
                 created_at=as_text(row["created_at"]),
-                title=title,
-                excerpt=excerpt,
-                withheld=withheld,
+                title=snap.title,
+                excerpt=snap.excerpt,
+                withheld=snap.withheld,
                 proposal=proposal_view(str(row["kind"]), payload),
                 similar=similar,
                 cost_usd=spend.get(run_id, Decimal(0)),
+                outcome=as_text(row["outcome"]),
+                change=(
+                    built_change(conn, int(row["id"]))
+                    if row["kind"] == ActionKind.DRAFT_PR.value
+                    else None
+                ),
+                label=None if row["label"] is None else str(row["label"]),
+                labelled_by=None if row["labelled_by"] is None else str(row["labelled_by"]),
             )
         )
-    total = len(items) if len(items) < limit else pending_count(conn)
+    unlabelled = sum(1 for item in items if item.label is None)
+    total = unlabelled if len(items) < limit else pending_count(conn)
     return items, total
+
+
+def stays_queued(conn: sqlite3.Connection, outbox_id: int, *, keep_openable: bool) -> bool:
+    """Whether a proposal is still in the queue (a labelled built change waiting for its
+    "Open draft PR" click is)."""
+    row = conn.execute(
+        f"SELECT 1 FROM outbox o WHERE o.id = ? AND {QUEUED}",
+        (outbox_id, *queued_args(keep_openable)),
+    ).fetchone()
+    return row is not None
+
+
+def inbox_queue(
+    conn: sqlite3.Connection, *, limit: int = INBOX_LIMIT, keep_openable: bool = False
+) -> tuple[list[InboxItem | SpecItem], int]:
+    """The queue: queued proposals and pending fix specs together, oldest first, and how many
+    proposals are pending a label (the HUD and the status strip count labels, not specs).
+    `keep_openable`: `draft_pr` is in suggest, so a labelled built change waiting for its PR
+    click stays in the queue."""
+    items, total = pending_items(conn, limit=limit, keep_openable=keep_openable)
+    specs = pending_specs(conn, limit=min(limit, SPEC_LIMIT))
+    queue: list[InboxItem | SpecItem] = [*items, *specs]
+    queue.sort(key=lambda entry: (entry.created_at, entry.is_spec))  # stable: ids stay in order
+    return queue, total
 
 
 def _mode(value: object, outcome: object) -> Mode:
@@ -259,29 +337,6 @@ def _similar(stored: dict[str, Any]) -> list[SimilarRef]:
                 SimilarRef(key=as_text(hit["key"]), title=as_text(hit.get("title")), score=score)
             )
     return hits
-
-
-# --- spend ---------------------------------------------------------------------------------
-
-
-def spend_by_run(conn: sqlite3.Connection, run_ids: Iterable[str]) -> dict[str, Decimal]:
-    """Ledger spend per run: settled rows count `actual_usd`, open reservations `est_usd`,
-    released reservations nothing (the rule `Ledger.spent` and the status strip use)."""
-    ids = sorted(set(run_ids))
-    spent: dict[str, Decimal] = {}
-    for start in range(0, len(ids), _SQL_CHUNK):
-        chunk = ids[start : start + _SQL_CHUNK]
-        marks = ", ".join("?" for _ in chunk)
-        for row in conn.execute(
-            f"SELECT run_id, status, est_usd, actual_usd FROM ledger WHERE run_id IN ({marks})"
-            " AND status IN ('reserved', 'settled')",
-            chunk,
-        ):
-            run_id = str(row["run_id"])
-            spent[run_id] = spent.get(run_id, Decimal(0)) + row_spend(
-                row["status"], row["est_usd"], row["actual_usd"]
-            )
-    return spent
 
 
 # --- review sessions ---------------------------------------------------------------------

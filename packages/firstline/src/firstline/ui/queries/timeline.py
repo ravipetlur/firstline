@@ -6,16 +6,26 @@ by revision and labels each run with its job's stage; the list counts revisions,
 
 Spend follows the rule the status strip uses: settled ledger rows count `actual_usd`, open
 reservations `est_usd`, released reservations nothing.
+
+The fix lane's jobs share the revision too: a `fix_spec` run carries the spec it drafted, a
+`fix_build` run what it built (tests, diff size, report), and decisions on the spec (approved
+or rejected by whom, expired, withdrawn, "Open draft PR" clicks) are steps of their own,
+placed in time between the runs. The pull request's outcome is its `draft_pr` row.
+
+`Timeline.fix` is the ticket's spec an approver can still act on (any blocking status but
+opened): Withdraw, and "Open draft PR" while it is built, its row waits in `suggest` and no
+`fix_pr` job is queued or running.
 """
 
 from __future__ import annotations
 
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Any
+from typing import Any, ClassVar
 
 from firstline.autonomy import ActionKind
+from firstline.store.fixes import WITHDRAWABLE
 from firstline.store.reviews import REVIEWABLE_OUTCOMES
 from firstline.ui.queries._util import (
     as_dict,
@@ -23,14 +33,27 @@ from firstline.ui.queries._util import (
     as_text,
     load_json,
     row_spend,
+    spend_by_run,
     to_decimal,
 )
-from firstline.ui.queries.inbox import ProposalView, proposal_view, spend_by_run
+from firstline.ui.queries.fixes import (
+    BuildSummary,
+    SpecView,
+    build_summary,
+    json_lines,
+    spec_view,
+)
+from firstline.ui.queries.inbox import ProposalView, proposal_view
 
 TICKET_LIMIT = 200
 
 _LANE_ORDER = {"triage": 0, "assist": 1}
-_STAGE_ORDER = {"triage": 0, "investigate": 1}
+_STAGE_ORDER = {"triage": 0, "investigate": 1, "fix_spec": 2, "fix_build": 3, "fix_pr": 4}
+# Statuses that carried an approval when `decided_by` is set (a pending spec that expired
+# has none; a withdrawn one reads as the status it left, from `fix_withdrawals`).
+_DECIDED = frozenset({"approved", "building", "built", "failed", "opened", "expired"})
+_WITHDRAWABLE = tuple(sorted(status.value for status in WITHDRAWABLE))
+_PR_SCHEMES = ("https://",)
 
 
 @dataclass(frozen=True)
@@ -86,6 +109,15 @@ class ActionBlock:
     reviews: list[ReviewRow]
 
     @property
+    def pr_url(self) -> str | None:
+        """An opened draft PR's address, when it is an https link (anything else is shown as
+        text, never linked)."""
+        url = self.external_id or ""
+        if self.kind != ActionKind.DRAFT_PR.value or not url.startswith(_PR_SCHEMES):
+            return None
+        return url if not any(ch.isspace() or ch in "\"'<>" for ch in url) else None
+
+    @property
     def lead(self) -> str | None:
         """The proposal's headline when it says something its sections do not, else None.
 
@@ -102,7 +134,32 @@ class ActionBlock:
 
 
 @dataclass(frozen=True)
+class FixSpecRecord:
+    """A fix spec as the timeline shows it on the run that drafted it."""
+
+    spec_id: int
+    status: str
+    repo: str
+    spec: SpecView
+    reasons: list[str]
+
+
+@dataclass(frozen=True)
+class FixStep:
+    """A fix lane step that is not a run: a decision on a spec, an expiry, a PR click."""
+
+    step: ClassVar[str] = "fix"
+
+    at: str
+    name: str
+    detail: str | None = None
+    tone: str | None = None  # "useful" or "wrong": approved or rejected
+
+
+@dataclass(frozen=True)
 class RunBlock:
+    step: ClassVar[str] = "run"
+
     run_id: str
     stage: str
     lane: str
@@ -115,6 +172,8 @@ class RunBlock:
     actions: list[ActionBlock]
     ledger: list[LedgerRow]
     cost_usd: Decimal
+    specs: list[FixSpecRecord] = field(default_factory=lambda: list[FixSpecRecord]())
+    build: BuildSummary | None = None  # a fix_build run's tests, diff size and report
 
 
 @dataclass(frozen=True)
@@ -138,6 +197,29 @@ class RevisionBlock:
     snapshot_withheld: bool
     snapshot_at: str | None
     runs: list[RunBlock]
+    fix_steps: list[FixStep] = field(default_factory=lambda: list[FixStep]())
+
+    @property
+    def steps(self) -> list[RunBlock | FixStep]:
+        """The runs in order with each fix step placed before the first run that started
+        after it."""
+        pending = sorted(self.fix_steps, key=lambda step: step.at)
+        out: list[RunBlock | FixStep] = []
+        for run in self.runs:
+            while pending and pending[0].at < run.started_at:
+                out.append(pending.pop(0))
+            out.append(run)
+        return [*out, *pending]
+
+
+@dataclass(frozen=True)
+class TimelineFix:
+    """The ticket's spec an approver can still act on."""
+
+    spec_id: int
+    status: str
+    title: str | None
+    open_outbox_id: int | None  # its suggested row, when "Open draft PR" applies
 
 
 @dataclass(frozen=True)
@@ -147,6 +229,7 @@ class Timeline:
     title: str | None
     revisions: list[RevisionBlock]
     cost_usd: Decimal
+    fix: TimelineFix | None = None
 
     @property
     def calls(self) -> int:
@@ -308,7 +391,8 @@ def timeline(conn: sqlite3.Connection, source: str, key: str) -> Timeline | None
             (source, key, revision),
         ).fetchone()
         withheld = snap is not None and bool(snap["withheld"])
-        runs = [run for job in jobs for run in _runs(conn, job.job_id, job.stage)]
+        specs = _spec_rows(conn, source, key, revision)
+        runs = [run for job in jobs for run in _runs(conn, job.job_id, job.stage, specs)]
         revisions.append(
             RevisionBlock(
                 revision=revision,
@@ -323,11 +407,50 @@ def timeline(conn: sqlite3.Connection, source: str, key: str) -> Timeline | None
                 snapshot_withheld=withheld,
                 snapshot_at=None if snap is None else as_text(snap["created_at"]),
                 runs=sorted(runs, key=_run_order),
+                fix_steps=_fix_steps(conn, specs, runs),
             )
         )
     title = next((r.snapshot_title for r in reversed(revisions) if r.snapshot_title), None)
     total = sum((run.cost_usd for rev in revisions for run in rev.runs), Decimal(0))
-    return Timeline(source=source, key=key, title=title, revisions=revisions, cost_usd=total)
+    return Timeline(
+        source=source,
+        key=key,
+        title=title,
+        revisions=revisions,
+        cost_usd=total,
+        fix=_open_fix(conn, source, key),
+    )
+
+
+def _open_fix(conn: sqlite3.Connection, source: str, key: str) -> TimelineFix | None:
+    """The ticket's newest spec an approver can still withdraw, and its row to open."""
+    marks = ", ".join("?" for _ in _WITHDRAWABLE)
+    row = conn.execute(
+        "SELECT id, revision, status, spec_json, outbox_id FROM fix_specs"
+        f" WHERE source = ? AND key = ? AND status IN ({marks}) ORDER BY id DESC LIMIT 1",
+        (source, key, *_WITHDRAWABLE),
+    ).fetchone()
+    if row is None:
+        return None
+    open_id: int | None = None
+    if row["status"] == "built" and row["outbox_id"] is not None:
+        waiting = conn.execute(
+            "SELECT 1 FROM jobs WHERE source = ? AND key = ? AND revision = ?"
+            " AND stage = 'fix_pr' AND state IN ('queued', 'leased')",
+            (source, key, row["revision"]),
+        ).fetchone()
+        linked = conn.execute(
+            "SELECT outcome FROM outbox WHERE id = ? AND kind = ?",
+            (row["outbox_id"], ActionKind.DRAFT_PR.value),
+        ).fetchone()
+        if waiting is None and linked is not None and linked["outcome"] == "suggested":
+            open_id = int(row["outbox_id"])
+    return TimelineFix(
+        spec_id=int(row["id"]),
+        status=as_text(row["status"]),
+        title=spec_view(load_json(row["spec_json"])).title,
+        open_outbox_id=open_id,
+    )
 
 
 def _run_order(block: RunBlock) -> tuple[str, int, int]:
@@ -338,7 +461,100 @@ def _run_order(block: RunBlock) -> tuple[str, int, int]:
     )
 
 
-def _runs(conn: sqlite3.Connection, job_id: int, stage: str) -> list[RunBlock]:
+def _spec_rows(conn: sqlite3.Connection, source: str, key: str, revision: str) -> list[sqlite3.Row]:
+    return conn.execute(
+        "SELECT * FROM fix_specs WHERE source = ? AND key = ? AND revision = ? ORDER BY id",
+        (source, key, revision),
+    ).fetchall()
+
+
+def _spec_record(row: sqlite3.Row) -> FixSpecRecord:
+    return FixSpecRecord(
+        spec_id=int(row["id"]),
+        status=as_text(row["status"]),
+        repo=as_text(row["repo"]),
+        spec=spec_view(load_json(row["spec_json"])),
+        reasons=json_lines(row["reasons_json"]),
+    )
+
+
+def _fix_steps(
+    conn: sqlite3.Connection, specs: list[sqlite3.Row], runs: list[RunBlock]
+) -> list[FixStep]:
+    """Decisions on this revision's specs, expiries, "Open draft PR" clicks, and any spec whose
+    drafting run is not on the page."""
+    shown = {spec.spec_id for run in runs for spec in run.specs}
+    steps: list[FixStep] = []
+    for row in specs:
+        status = as_text(row["status"])
+        if int(row["id"]) not in shown:
+            record = _spec_record(row)
+            steps.append(
+                FixStep(
+                    at=as_text(row["created_at"]),
+                    name="Fix spec",
+                    detail=record.spec.title or "; ".join(record.reasons) or None,
+                )
+            )
+        withdrawn = conn.execute(
+            "SELECT from_status, approver, reason, created_at FROM fix_withdrawals"
+            " WHERE spec_id = ?",
+            (row["id"],),
+        ).fetchone()
+        if withdrawn is not None:
+            status = as_text(withdrawn["from_status"])  # the decision it carried, if any
+        by, at = row["decided_by"], row["decided_at"]
+        if by is not None and at is not None:
+            if status == "rejected":
+                reason = None if row["reason"] is None else as_text(row["reason"])
+                steps.append(
+                    FixStep(at=as_text(at), name=f"Rejected by {by}", detail=reason, tone="wrong")
+                )
+            elif status in _DECIDED:
+                steps.append(FixStep(at=as_text(at), name=f"Approved by {by}", tone="useful"))
+        if withdrawn is not None:
+            steps.append(
+                FixStep(
+                    at=as_text(withdrawn["created_at"]),
+                    name=f"Withdrawn by {as_text(withdrawn['approver'])}",
+                    detail=(None if withdrawn["reason"] is None else as_text(withdrawn["reason"])),
+                )
+            )
+        if status == "expired":
+            built = by is not None
+            steps.append(
+                FixStep(
+                    at=as_text(row["updated_at"]),
+                    name="Expired",
+                    detail=(
+                        "The built change was not opened in time; the ticket can get another spec."
+                        if built
+                        else "No approver decided in time; the ticket can get another spec."
+                    ),
+                )
+            )
+    outbox_ids = {action.outbox_id for run in runs for action in run.actions}
+    for row in specs:
+        if row["outbox_id"] is not None:
+            outbox_ids.add(int(row["outbox_id"]))
+    for outbox_id in sorted(outbox_ids):
+        click = conn.execute(
+            "SELECT approver, created_at FROM fix_approvals WHERE outbox_id = ?", (outbox_id,)
+        ).fetchone()
+        if click is not None:
+            steps.append(
+                FixStep(
+                    at=as_text(click["created_at"]),
+                    name=f"Open draft PR approved by {as_text(click['approver'])}",
+                    tone="useful",
+                )
+            )
+    return steps
+
+
+def _runs(
+    conn: sqlite3.Connection, job_id: int, stage: str, specs: list[sqlite3.Row] | None = None
+) -> list[RunBlock]:
     rows = conn.execute(
         "SELECT run_id, lane, status, output_json, started_at, finished_at FROM runs"
         " WHERE job_id = ? ORDER BY started_at, rowid",
@@ -364,6 +580,8 @@ def _runs(conn: sqlite3.Connection, job_id: int, stage: str) -> list[RunBlock]:
                 actions=_actions(conn, run_id),
                 ledger=_ledger(conn, run_id),
                 cost_usd=spend.get(run_id, Decimal(0)),
+                specs=[_spec_record(r) for r in specs or () if as_text(r["run_id"]) == run_id],
+                build=build_summary(stored) if as_text(row["lane"]) == "fix_build" else None,
             )
         )
     return blocks

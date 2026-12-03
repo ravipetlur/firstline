@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 
 from firstline.autonomy import ActionKind
 from firstline.case import RUN_MARKER_PREFIX
+from firstline.ports.codehost import PullRequestDraft
 
 
 class NoteSection(BaseModel):
@@ -47,4 +48,5 @@ class ActionProposal(BaseModel):
     stage: str = "triage"
     note: Note | None = None
     slack: SlackMessage | None = None
+    pr: PullRequestDraft | None = None
     payload: dict[str, str] = Field(default_factory=dict)

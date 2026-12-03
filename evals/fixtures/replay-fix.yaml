@@ -1,0 +1,75 @@
+# Replay-only config for the fourth replay: the investigate config plus the fix lane. The
+# github and ui.users secrets are synthetic env refs that replay never reads: the draft PR stays
+# shadow, so no code host is built. Never a template.
+
+llm:
+  provider: anthropic          # anthropic | openai | gemini
+  model: claude-opus-5-5
+  # api_key: env:ANTHROPIC_API_KEY   # default per provider
+  # base_url: https://llm.example.com/v1   # openai provider only (OpenAI-compatible endpoints)
+  effort: { triage: low, assist: medium }
+  budget:
+    per_run_usd: 8
+    per_day_usd: 40
+    per_month_usd: 1000
+    mode: enforce              # enforce | alert
+    # per_run_usd always blocks. alert: day/month caps only raise an audited alert.
+    # enforce: non-essential calls stop at the day/month cap; essential calls keep running
+    # past the day cap (alert) but stop once the day would exceed 2 x per_day_usd or the
+    # month would exceed per_month_usd.
+
+sources:
+  - type: jira
+    site: https://example-support.atlassian.net
+    email: bot@example.com
+    token: env:JIRA_TOKEN
+    projects: [SUP]
+    poll_every_seconds: 300
+    initial_lookback_hours: 24   # first poll (no cursor yet) only looks back this far; 0 = from now.
+                                 # Older tickets: run the offline `firstline replay`, not the poller.
+    # The Firstline bot's own Jira account id (the account Firstline posts as), never a
+    # person's: comments by these ids are ignored, so a person listed here would go unheard.
+    bot_account_ids: ["firstline-bot"]
+    # restricted_visibility: { type: role, value: Support Engineers }  # for plain (non-JSM) projects
+
+notify:
+  - type: slack
+    token: env:SLACK_TOKEN
+    channel: "#support-eng"
+
+context_pack: ./pack
+store_path: firstline.db
+
+lanes:
+  triage: { enabled: true }
+  assist: { enabled: true }
+  investigate:
+    enabled: true
+    on_routes: [bug]
+    model: claude-opus-5-5
+    max_usd_per_run: 2
+    slack_when: needs_engineering
+  fix:
+    enabled: true
+    approvers: [replay]
+    model: claude-opus-5-5
+    github:
+      api_url: https://api.github.example.com
+      web_url: https://github.example.com
+      fork_token: env:REPLAY_FORK_TOKEN
+      pr_token: env:REPLAY_PR_TOKEN
+
+ui:
+  users:
+    replay: env:REPLAY_UI_TOKEN
+
+autonomy:                      # off | shadow | suggest | auto
+  internal_note: shadow
+  investigation_note: shadow
+  field_suggestion: shadow     # capped at suggest
+  slack_message: shadow
+  draft_pr: shadow             # opens a draft PR; auto needs the agreement bar
+
+safety:
+  kill_switch: false
+  internal_only: true          # must stay true

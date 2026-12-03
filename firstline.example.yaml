@@ -78,13 +78,39 @@ lanes:
   #   max_per_day: 50
   #   max_concurrent: 1
   #   slack_when: needs_engineering   # or never
+  # fix:                       # opt in; drafts a fix spec, waits for a named approver, then
+  #   enabled: false           #   builds the change and opens a draft PR. Needs investigate
+  #   approvers: [maya]        #   enabled, a github block and every approver in ui.users
+  #   # api_key: env:FIRSTLINE_FIX_KEY   # same default as investigate
+  #   skip_labels: [firstline-no-fix]
+  #   closed_statuses: [closed, resolved, done]
+  #   model: claude-opus-5-5
+  #   effort: high
+  #   max_usd_per_spec: 1
+  #   max_usd_per_build: 5
+  #   max_specs_per_day: 10
+  #   max_builds_per_day: 5
+  #   max_files: 10
+  #   max_changed_lines: 300
+  #   spec_ttl_days: 7
+  #   test_timeout_seconds: 300
+  #   max_test_runs: 5
+  #   max_test_output_chars: 20000
+  #   max_wall_seconds: 3600
+  #   max_turns: 60
+  #   max_tool_calls: 150
+  #   max_concurrent: 1
+  #   container: { runtime: docker, memory: 2g, cpus: 2, pids: 512 }
+  #   github:                  # per-repo `fix:` blocks live in repos.yaml
+  #     fork_token: env:FIRSTLINE_FORK_TOKEN   # pushes branches to the bot's fork
+  #     # pr_token: env:FIRSTLINE_PR_TOKEN     # opens the draft PR; default: fork_token
 
 autonomy:                      # off | shadow | suggest | auto
   internal_note: shadow
   investigation_note: shadow
   field_suggestion: shadow     # capped at suggest
   slack_message: shadow
-  draft_pr: shadow             # capped at shadow
+  draft_pr: shadow             # opens a draft PR; needs lanes.fix
 
 safety:
   kill_switch: false
@@ -96,10 +122,12 @@ promotion:                     # an action may go to `auto` only when the 95% Wi
     investigation_note: 0.95   # the strictest bar, as when unset: findings cite code
     slack_message: 0.85
     field_suggestion: 0.90     # capped at suggest: never auto
-    draft_pr: 0.95             # capped at shadow: never auto
+    draft_pr: 0.95
 
 ui:
   # auth_token: env:FIRSTLINE_UI_TOKEN   # required to bind `firstline ui` beyond localhost
+  # users:                               # named approvers for lanes.fix: name -> login token
+  #   maya: env:FIRSTLINE_UI_MAYA
 
 # Read-only log summaries (optional). The model picks only a query name and typed args; it never
 # writes a query, a host or a tenant. Uncomment and adapt.

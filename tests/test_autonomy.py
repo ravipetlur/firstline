@@ -14,7 +14,8 @@ def test_mode_ordering() -> None:
         (ActionKind.INTERNAL_NOTE, Mode.AUTO, True, Mode.SHADOW),
         (ActionKind.INTERNAL_NOTE, Mode.OFF, True, Mode.OFF),
         (ActionKind.INTERNAL_NOTE, Mode.SUGGEST, True, Mode.SHADOW),
-        (ActionKind.DRAFT_PR, Mode.AUTO, False, Mode.SHADOW),
+        (ActionKind.DRAFT_PR, Mode.AUTO, False, Mode.AUTO),
+        (ActionKind.DRAFT_PR, Mode.AUTO, True, Mode.SHADOW),
         (ActionKind.SLACK_MESSAGE, Mode.AUTO, False, Mode.AUTO),
     ],
 )

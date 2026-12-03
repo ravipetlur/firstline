@@ -8,10 +8,15 @@ from importlinter.cli import lint_imports
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "packages" / "firstline" / "src" / "firstline"
-WRITE_METHODS = {"post_internal_note", "post_message"}
+WRITE_METHODS = {"post_internal_note", "post_message", "open_draft_pr"}
 ALLOWED = "actions/writeback.py"
 WRITE_CLIENT = "write_client"
-WRITE_CLIENT_ALLOWED = {"connectors/jira/writer.py", "connectors/slack.py", "connectors/http.py"}
+WRITE_CLIENT_ALLOWED = {
+    "connectors/jira/writer.py",
+    "connectors/slack.py",
+    "connectors/http.py",
+    "connectors/github/code.py",
+}
 
 
 def find_violations(source: str, names: frozenset[str] | set[str] = WRITE_METHODS) -> list[str]:

@@ -10,11 +10,13 @@ from __future__ import annotations
 import json
 import os
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
+
+import yaml
 
 from firstline.agents.fake import FakeCodeAgent
 from firstline.app import build_app
@@ -22,8 +24,10 @@ from firstline.config import FirstlineConfig
 from firstline.connectors.base import SOURCES_WITHOUT_INTERNAL_NOTES
 from firstline.connectors.code.catalog import REPOS_FILE, RepoCatalog
 from firstline.connectors.code.fake import FakeCodeReader, FakeRepo
+from firstline.connectors.container_fake import FakeTestRunner
 from firstline.connectors.fake import FAKE_BOT_ID, FakeNotifier, FakeTicketSource
 from firstline.llm.fake import FakeProvider
+from firstline.ports.tests import TestRun
 from firstline.safety.redact import RedactionError, Redactor
 from firstline.store import open_db
 
@@ -44,6 +48,8 @@ class ReplayResult:
     table: str
     sources: dict[str, FakeTicketSource]
     notifier: FakeNotifier
+    # (tool, path, message) for every scripted build edit a tool refused (fix replay only).
+    fix_tool_errors: list[tuple[str, str, str]] = field(default_factory=lambda: [])
 
     @property
     def source(self) -> FakeTicketSource:
@@ -86,6 +92,22 @@ def fixture_code_reader(pack: Path, *, redaction_secret: bytes) -> FakeCodeReade
     return FakeCodeReader(repos, redaction_secret=redaction_secret)
 
 
+REPLAY_APPROVER = "replay"
+
+
+def fixture_test_runner(script: Path) -> FakeTestRunner:
+    """The scripted test runner: the script's `fix_tests:` (repo -> runs, in order)."""
+    data: Any = yaml.safe_load(Path(script).read_text(encoding="utf-8")) or {}
+    raw: Any = cast(dict[str, Any], data).get("fix_tests") if isinstance(data, dict) else None
+    section = cast(dict[str, Any], raw) if isinstance(raw, dict) else {}
+    return FakeTestRunner(
+        {
+            str(repo): [TestRun(**cast(dict[str, Any], run)) for run in cast(list[Any], runs)]
+            for repo, runs in section.items()
+        }
+    )
+
+
 def run_replay(
     cfg: FirstlineConfig,
     fixtures: Path,
@@ -110,6 +132,8 @@ def run_replay(
     keys = sorted(owner, key=_key_order)
     cases = [owner[k].get_case(k) for k in keys]
     investigate = cfg.lanes.investigate.enabled
+    fix = cfg.lanes.fix.enabled
+    agent = FakeCodeAgent.from_yaml(script) if investigate else None
     app = build_app(
         cfg.model_copy(update={"store_path": db_path}),
         provider=FakeProvider.from_yaml(script),
@@ -123,22 +147,46 @@ def run_replay(
         redaction_secret=redaction_secret,
         backfill=True,  # fixtures are historical: replay is the offline backfill path
         rule_timeout_s=REPLAY_MATCH_TIMEOUT_S,
-        code_agent=FakeCodeAgent.from_yaml(script) if investigate else None,
+        code_agent=agent,
         code_reader=(
             fixture_code_reader(cfg.context_pack, redaction_secret=redaction_secret)
             if investigate
             else None
         ),
+        # Fix lane: the scripted agent (spec and build) and scripted test runs. No code host is
+        # passed: it is built lazily on the first PR write, and `draft_pr: shadow` never gets there.
+        fix_agent=agent if fix else None,
+        test_runner=fixture_test_runner(script) if fix else None,
     )
     try:
         app.run_until_idle()
+        if fix:
+            # The replay approves every pending spec itself (audited as `replay`), then builds.
+            if app.fixes is None:  # never skipped, unlike an assert under `python -O`
+                raise RuntimeError("replay: the fix lane is on but the app has no fix store")
+            for spec_id in _pending_specs(app.conn):
+                app.fixes.approve(spec_id, REPLAY_APPROVER, app.queue, actor=REPLAY_APPROVER)
+            app.run_until_idle()
     finally:
         app.close()
 
-    report = _report(db_path, sources, notifier, keys)
-    table = _table(report, investigate=investigate)
+    report = _report(db_path, sources, notifier, keys, fix=fix)
+    table = _table(report, investigate=investigate, fix=fix)
     _guard(json.dumps(report) + "\n" + table, cases, redaction_secret)
-    return ReplayResult(report=report, table=table, sources=sources, notifier=notifier)
+    return ReplayResult(
+        report=report,
+        table=table,
+        sources=sources,
+        notifier=notifier,
+        fix_tool_errors=list(agent.tool_errors) if fix and agent is not None else [],
+    )
+
+
+def _pending_specs(conn: Any) -> list[int]:
+    return [
+        int(r["id"])
+        for r in conn.execute("SELECT id FROM fix_specs WHERE status='pending' ORDER BY id")
+    ]
 
 
 def _all_keys(source: FakeTicketSource) -> list[str]:
@@ -158,11 +206,13 @@ def _report(
     sources: dict[str, FakeTicketSource],
     notifier: FakeNotifier,
     keys: list[str],
+    *,
+    fix: bool = False,
 ) -> dict[str, Any]:
     expected = {k: v for src in sources.values() for k, v in src.expected.items()}
     conn = open_db(db_path)
     try:
-        tickets = [_ticket_row(conn, expected, key) for key in keys]
+        tickets = [_ticket_row(conn, expected, key, fix=fix) for key in keys]
         outcomes = Counter(str(r["outcome"]) for r in conn.execute("SELECT outcome FROM outbox"))
         settled = conn.execute("SELECT actual_usd FROM ledger WHERE status='settled'").fetchall()
         open_res = conn.execute(
@@ -190,7 +240,9 @@ def _report(
     }
 
 
-def _ticket_row(conn: Any, all_expected: dict[str, dict[str, str]], key: str) -> dict[str, Any]:
+def _ticket_row(
+    conn: Any, all_expected: dict[str, dict[str, str]], key: str, *, fix: bool = False
+) -> dict[str, Any]:
     expected = all_expected.get(key, {})
     verdict: dict[str, Any] = {}
     status = NONE
@@ -216,7 +268,7 @@ def _ticket_row(conn: Any, all_expected: dict[str, dict[str, str]], key: str) ->
     route = verdict.get("route")
     exp_prio = expected.get("priority")
     prio = verdict.get("priority")
-    return {
+    result: dict[str, Any] = {
         "key": key,
         "expected_route": exp_route or NONE,
         "route": route or NONE,
@@ -234,6 +286,19 @@ def _ticket_row(conn: Any, all_expected: dict[str, dict[str, str]], key: str) ->
         "investigation": outcome("investigation_note", "investigate"),
         "inv_slack": outcome("slack_message", "investigate"),
     }
+    if fix:
+        spec = conn.execute(
+            "SELECT status FROM fix_specs WHERE key=? ORDER BY id DESC LIMIT 1", (key,)
+        ).fetchone()
+        build = conn.execute(
+            "SELECT r.status FROM runs r JOIN jobs j ON j.id = r.job_id"
+            " WHERE j.key=? AND r.lane='fix_build' ORDER BY r.rowid DESC LIMIT 1",
+            (key,),
+        ).fetchone()
+        result["fix_spec"] = NONE if spec is None else str(spec["status"])
+        result["fix_build"] = NONE if build is None else str(build["status"])
+        result["fix_pr"] = outcome("draft_pr", "fix_build")
+    return result
 
 
 _COLUMNS = (
@@ -250,8 +315,13 @@ _COLUMNS = (
 _INVESTIGATE_COLUMNS = (("investigation", "investigation"), ("inv_slack", "inv_slack"))
 
 
-def _table(report: dict[str, Any], *, investigate: bool = False) -> str:
+_FIX_COLUMNS = (("spec", "fix_spec"), ("build", "fix_build"), ("pr", "fix_pr"))
+
+
+def _table(report: dict[str, Any], *, investigate: bool = False, fix: bool = False) -> str:
     columns = _COLUMNS + _INVESTIGATE_COLUMNS if investigate else _COLUMNS
+    if fix:
+        columns = columns + _FIX_COLUMNS
     rows: list[list[str]] = [[h for h, _ in columns]]
     for t in report["tickets"]:
         rows.append(

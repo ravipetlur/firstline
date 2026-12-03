@@ -11,7 +11,7 @@ import hmac
 import mimetypes
 import secrets
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from importlib import resources
@@ -41,17 +41,31 @@ from firstline.clock import utcnow
 from firstline.config import FirstlineConfig
 from firstline.eval.agreement import pct, pct1_floor
 from firstline.ui import db
-from firstline.ui.commands import Refused, change_mode, record_label, set_kill, whoami
+from firstline.ui.commands import (
+    NAME_TAKEN,
+    Refused,
+    approve_draft_pr,
+    approve_spec,
+    change_mode,
+    record_label,
+    reject_spec,
+    set_kill,
+    whoami,
+    withdraw_spec,
+)
 from firstline.ui.filters import age_tag, clock, short_rev, time_tag, usd
 from firstline.ui.kinds import kind_label, kind_short
+from firstline.ui.net import check_ui_tokens, name_taken
 from firstline.ui.queries.autonomy import AutonomyRow, autonomy_rows
+from firstline.ui.queries.fixes import SpecItem, approver_refusal, draft_pr_mode
 from firstline.ui.queries.inbox import (
     InboxItem,
     ReviewSession,
+    inbox_queue,
     pending_count,
-    pending_items,
     receipt_text,
     review_session,
+    stays_queued,
 )
 from firstline.ui.queries.metrics import read_metrics
 from firstline.ui.queries.spend import spend_report
@@ -69,6 +83,7 @@ from firstline.ui.security import (
     SESSION_COOKIE,
     SecurityMiddleware,
     Signer,
+    match_user,
     read_form,
     sanitize_reviewer,
     session_cookie,
@@ -76,6 +91,7 @@ from firstline.ui.security import (
 
 BUSY = "Database busy, try again."
 HOME = "/inbox"
+MAX_ID = 2**63  # SQLite integers are 64-bit
 VIEWS: dict[str, str] = {
     "inbox": "Review Inbox",
     "tickets": "Tickets",
@@ -100,6 +116,7 @@ class UIContext:
     signer: Signer
     token: str | None
     default_reviewer: str
+    users: Mapping[str, str]
 
 
 def ctx(request: Request) -> UIContext:
@@ -141,11 +158,24 @@ async def db_call[T](request: Request, fn: Callable[[sqlite3.Connection], T]) ->
         raise
 
 
+def _sign_in_href(request: Request) -> str | None:
+    """`/login?next=<this page>` when a person could sign in with their own token here: named
+    logins exist and this session is not signed in."""
+    if getattr(request.state, "session_auth", False) or getattr(request.state, "bearer", False):
+        return None
+    if not ctx(request).users or request.url.path == "/login":
+        return None
+    target = request.url.path + (f"?{request.url.query}" if request.url.query else "")
+    return f"/login?next={quote(safe_next(target), safe='/')}"
+
+
 def _base_context(request: Request) -> dict[str, Any]:
     return {
         "csrf": getattr(request.state, "csrf", ""),
         "reviewer": getattr(request.state, "reviewer", ""),
         "view": view_of(request.url.path),
+        "signed_in": bool(getattr(request.state, "session_auth", False)),
+        "sign_in_href": _sign_in_href(request),
     }
 
 
@@ -228,6 +258,12 @@ def _reviewer(request: Request) -> str:
     return str(getattr(request.state, "reviewer", ""))
 
 
+def _user(request: Request) -> str | None:
+    """The verified `ui.users` name for this request, or None."""
+    user = getattr(request.state, "user", None)
+    return user if isinstance(user, str) and user else None
+
+
 def _receipt(session: ReviewSession, pending: int) -> str | None:
     """The receipt once the queue is empty and this session labelled something."""
     return receipt_text(session) if pending == 0 and session.reviewed else None
@@ -240,26 +276,45 @@ async def inbox(request: Request) -> Response:
 async def _inbox_page(
     request: Request, *, error: str | None = None, status_code: int = 200
 ) -> HTMLResponse:
-    """The Review Inbox: the pending queue (details rendered in), the HUD or the receipt."""
+    """The Review Inbox: the pending queue (proposals and fix specs, details rendered in), the
+    HUD or the receipt."""
     c = ctx(request)
     now = c.clock()
     reviewer = _reviewer(request)
 
-    def read(conn: sqlite3.Connection) -> tuple[list[InboxItem], int, ReviewSession]:
-        items, total = pending_items(conn)
-        return items, total, review_session(conn, reviewer, now)
+    def read(
+        conn: sqlite3.Connection,
+    ) -> tuple[list[InboxItem | SpecItem], int, ReviewSession, Mode]:
+        mode = draft_pr_mode(conn, c.cfg)
+        entries, total = inbox_queue(conn, keep_openable=mode is Mode.SUGGEST)
+        return entries, total, review_session(conn, reviewer, now), mode
 
-    items, total, session = await db_call(request, read)
+    entries, total, session, pr_mode = await db_call(request, read)
     context = {
         "view": "inbox",
-        "items": items,
+        "entries": entries,
+        "specs": sum(1 for entry in entries if entry.is_spec),
         "total": total,
         "session": session,
         "elapsed_s": session.elapsed_s(now),
         "receipt": _receipt(session, total),
         "error": error,
+        "fix": _fix_context(request, pr_mode),
     }
     return await render(request, "inbox.html", context, status_code=status_code)
+
+
+def _fix_context(request: Request, pr_mode: Mode) -> dict[str, Any]:
+    """What the fix lane controls need: who may act (and why not), the mode a click opens
+    in, and the build cap an approval spends up to."""
+    c = ctx(request)
+    user = _user(request)
+    return {
+        "why": approver_refusal(user, c.cfg, bool(c.users)),
+        "user": user,
+        "pr_mode": pr_mode,
+        "build_cap": c.cfg.lanes.fix.max_usd_per_build,
+    }
 
 
 async def tickets(request: Request) -> Response:
@@ -285,10 +340,52 @@ async def ticket_find(request: Request) -> Response:
 async def ticket_timeline(request: Request) -> Response:
     source = str(request.path_params["source"])
     key = str(request.path_params["key"])
-    found: Timeline | None = await db_call(request, lambda conn: timeline(conn, source, key))
+    return await _timeline_page(request, source, key)
+
+
+async def _timeline_page(
+    request: Request,
+    source: str,
+    key: str,
+    *,
+    error: str | None = None,
+    status_code: int = 200,
+) -> HTMLResponse:
+    """One ticket's timeline, with the fix controls an approver may use on it."""
+    c = ctx(request)
+
+    def read(conn: sqlite3.Connection) -> tuple[Timeline | None, Mode]:
+        return timeline(conn, source, key), draft_pr_mode(conn, c.cfg)
+
+    found, pr_mode = await db_call(request, read)
     if found is None:
         raise HTTPException(404, f"No ticket {key} in this database.")
-    return await render(request, "timeline.html", {"tl": found})
+    context = {"tl": found, "fix": _fix_context(request, pr_mode), "error": error}
+    return await render(request, "timeline.html", context, status_code=status_code)
+
+
+def _back(form: Mapping[str, str]) -> tuple[str, str] | None:
+    """The ticket a timeline form came from (`back_source`, `back_key`), to answer there."""
+    source = form.get("back_source", "").strip()
+    key = form.get("back_key", "").strip()
+    if not source or not key or len(source) > 64 or len(key) > 256:
+        return None
+    if any(not ch.isprintable() or ch.isspace() for ch in source + key):
+        return None
+    return source, key
+
+
+def _ticket_href(source: str, key: str) -> str:
+    return f"/tickets/{quote(source, safe='')}/{quote(key, safe='/')}"
+
+
+async def _fix_refused(request: Request, back: tuple[str, str] | None, exc: Refused) -> Response:
+    """A refused fix command: JSON for the script, else the page the form came from."""
+    if wants_json(request):
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
+    if back is not None:
+        return await _timeline_page(request, *back, error=str(exc), status_code=409)
+    return await _inbox_page(request, error=str(exc), status_code=409)
 
 
 async def post_review(request: Request) -> Response:
@@ -299,19 +396,84 @@ async def post_review(request: Request) -> Response:
     form = await read_form(request)
     c = ctx(request)
     reviewer = _reviewer(request)
+    user = _user(request)
     try:
         outbox_id = int(form.get("outbox_id", "").strip())
     except ValueError:
         outbox_id = 0
-    if not 0 < outbox_id < 2**63:  # SQLite integers are 64-bit
+    if not 0 < outbox_id < MAX_ID:
         raise HTTPException(400, "Pick a proposal to label.")
     label = form.get("label", "").strip()
     reason = form.get("reason", "").strip() or None
 
-    def write(conn: sqlite3.Connection) -> tuple[int, ReviewSession]:
+    def write(conn: sqlite3.Connection) -> tuple[int, ReviewSession, bool]:
         record_label(
-            conn, outbox_id=outbox_id, label=label, reason=reason, reviewer=reviewer, clock=c.clock
+            conn,
+            outbox_id=outbox_id,
+            label=label,
+            reason=reason,
+            reviewer=reviewer,
+            clock=c.clock,
+            cfg=c.cfg,
+            user=user,
         )
+        # A built change waiting for its "Open draft PR" click stays in the queue.
+        kept = stays_queued(
+            conn, outbox_id, keep_openable=draft_pr_mode(conn, c.cfg) is Mode.SUGGEST
+        )
+        return pending_count(conn), review_session(conn, reviewer, c.clock()), kept
+
+    try:
+        pending, session, kept = await db_call(request, write)
+    except Refused as exc:
+        if wants_json(request):
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
+        return await _inbox_page(request, error=str(exc), status_code=409)
+    if not wants_json(request):
+        return RedirectResponse("/inbox", status_code=303)
+    return JSONResponse(_queue_json(pending, session, kept=kept))
+
+
+def _queue_json(pending: int, session: ReviewSession, *, kept: bool = False) -> dict[str, Any]:
+    """The queue depth and the reviewer's session, for the inbox script after a change.
+    `kept`: the item stays in the queue (a labelled built change waiting for its PR click)."""
+    return {
+        "ok": True,
+        "kept": kept,
+        "pending": pending,
+        "session": {
+            "reviewed": session.reviewed,
+            "useful": session.useful,
+            "started_at": session.started_at,
+            "last_at": session.last_at,
+            "duration": clock(session.duration_s),
+            "receipt": _receipt(session, pending),
+        },
+    }
+
+
+def _path_id(request: Request, name: str) -> int:
+    value = int(request.path_params[name])
+    if not 0 < value < MAX_ID:
+        raise HTTPException(404, "Nothing lives at this address.")
+    return value
+
+
+async def _decide(request: Request, decision: str) -> Response:
+    """`POST /fixes/{spec_id}/approve` and `/reject` (optional `reason`): an approver's
+    decision on a pending spec. Answers like `POST /reviews`."""
+    form = await read_form(request)
+    spec_id = _path_id(request, "spec_id")
+    c = ctx(request)
+    user = _user(request)
+    reviewer = _reviewer(request)
+    reason = form.get("reason")
+
+    def write(conn: sqlite3.Connection) -> tuple[int, ReviewSession]:
+        if decision == "approve":
+            approve_spec(conn, c.cfg, spec_id=spec_id, user=user, clock=c.clock)
+        else:
+            reject_spec(conn, c.cfg, spec_id=spec_id, user=user, reason=reason, clock=c.clock)
         return pending_count(conn), review_session(conn, reviewer, c.clock())
 
     try:
@@ -322,20 +484,62 @@ async def post_review(request: Request) -> Response:
         return await _inbox_page(request, error=str(exc), status_code=409)
     if not wants_json(request):
         return RedirectResponse("/inbox", status_code=303)
-    return JSONResponse(
-        {
-            "ok": True,
-            "pending": pending,
-            "session": {
-                "reviewed": session.reviewed,
-                "useful": session.useful,
-                "started_at": session.started_at,
-                "last_at": session.last_at,
-                "duration": clock(session.duration_s),
-                "receipt": _receipt(session, pending),
-            },
-        }
-    )
+    return JSONResponse(_queue_json(pending, session))
+
+
+async def post_approve(request: Request) -> Response:
+    return await _decide(request, "approve")
+
+
+async def post_reject(request: Request) -> Response:
+    return await _decide(request, "reject")
+
+
+async def post_open_pr(request: Request) -> Response:
+    """`POST /fixes/pr/{outbox_id}/open`: an approver's "Open draft PR" click on a built
+    change waiting in `suggest` (from the inbox, or from a ticket's timeline: `back_source`
+    and `back_key` answer there). The PR opens when the worker runs the `fix_pr` job."""
+    form = await read_form(request)
+    outbox_id = _path_id(request, "outbox_id")
+    c = ctx(request)
+    user = _user(request)
+    back = _back(form)
+
+    def write(conn: sqlite3.Connection) -> None:
+        approve_draft_pr(conn, c.cfg, outbox_id=outbox_id, user=user, clock=c.clock)
+
+    try:
+        await db_call(request, write)
+    except Refused as exc:
+        return await _fix_refused(request, back, exc)
+    if not wants_json(request):
+        return RedirectResponse(_ticket_href(*back) if back else "/inbox", status_code=303)
+    return JSONResponse({"ok": True, "outbox_id": outbox_id, "approver": user})
+
+
+async def post_withdraw(request: Request) -> Response:
+    """`POST /fixes/{spec_id}/withdraw` (optional `reason`): an approver withdraws a spec that
+    cannot or should not go on, freeing its ticket. Answers like `POST /reviews`, or back on
+    the timeline it came from (`back_source`, `back_key`)."""
+    form = await read_form(request)
+    spec_id = _path_id(request, "spec_id")
+    c = ctx(request)
+    user = _user(request)
+    reviewer = _reviewer(request)
+    reason = form.get("reason")
+    back = _back(form)
+
+    def write(conn: sqlite3.Connection) -> tuple[int, ReviewSession]:
+        withdraw_spec(conn, c.cfg, spec_id=spec_id, user=user, reason=reason, clock=c.clock)
+        return pending_count(conn), review_session(conn, reviewer, c.clock())
+
+    try:
+        pending, session = await db_call(request, write)
+    except Refused as exc:
+        return await _fix_refused(request, back, exc)
+    if not wants_json(request):
+        return RedirectResponse(_ticket_href(*back) if back else "/inbox", status_code=303)
+    return JSONResponse(_queue_json(pending, session))
 
 
 async def autonomy(request: Request) -> Response:
@@ -380,9 +584,10 @@ async def post_autonomy(request: Request) -> Response:
         raise HTTPException(400, "Pick one of off, shadow, suggest or auto.") from None
     c = ctx(request)
     reviewer = _reviewer(request)
+    user = _user(request)
 
     def write(conn: sqlite3.Connection) -> None:
-        change_mode(conn, c.cfg, kind=kind, target=target, reviewer=reviewer)
+        change_mode(conn, c.cfg, kind=kind, target=target, reviewer=reviewer, user=user)
 
     try:
         await db_call(request, write)
@@ -432,10 +637,15 @@ async def post_kill(request: Request) -> Response:
     return RedirectResponse(_referer_path(request), status_code=303)
 
 
+def _login_enabled(c: UIContext) -> bool:
+    """A login exists when there is a shared token or any named user."""
+    return c.token is not None or bool(c.users)
+
+
 async def login_page(request: Request) -> Response:
     c = ctx(request)
     target = safe_next(request.query_params.get("next"))
-    if c.token is None or request.state.session_auth:
+    if not _login_enabled(c) or request.state.session_auth:
         return RedirectResponse(target, status_code=303)
     return _page(
         request, "login.html", {"next": target, "error": None, "name": request.state.reviewer}
@@ -446,15 +656,22 @@ async def login_submit(request: Request) -> Response:
     c = ctx(request)
     form = await read_form(request)
     target = safe_next(form.get("next"))
-    if c.token is None:
+    if not _login_enabled(c):
         return RedirectResponse(target, status_code=303)
     sent = form.get("token", "").strip().encode()
-    if not sent or not hmac.compare_digest(sent, c.token.encode()):
+    user = match_user(c.users, sent) if sent else None
+    shared = c.token is not None and bool(sent) and hmac.compare_digest(sent, c.token.encode())
+    if user is None and not shared:
         context = {"next": target, "error": "Wrong token.", "name": form.get("name", "")}
         return _page(request, "login.html", context, status_code=401)
-    name = sanitize_reviewer(form.get("name") or c.default_reviewer)
+    # A user's token names them; only the shared token lets the person type a name, and never
+    # a named login's (audits would show ui:<that person>).
+    name = user or sanitize_reviewer(form.get("name") or c.default_reviewer)
+    if user is None and name_taken(name, c.users):
+        context = {"next": target, "error": NAME_TAKEN, "name": ""}
+        return _page(request, "login.html", context, status_code=400)
     response = RedirectResponse(target, status_code=303)
-    session_cookie(response, request, c.signer, name=name, auth=True)
+    session_cookie(response, request, c.signer, name=name, auth=True, user=user or "")
     return response
 
 
@@ -468,15 +685,25 @@ async def logout(request: Request) -> Response:
 
 
 async def set_reviewer(request: Request) -> Response:
-    """`POST /whoami` (`name`): keep a new reviewer name in the session."""
+    """`POST /whoami` (`name`): keep a new display name in the session.
+
+    The verified `user` is carried over unchanged (a named login keeps its own name). A session
+    without one may not take a `ui.users` name.
+    """
     form = await read_form(request)
+    taken = () if _user(request) else tuple(ctx(request).users)
     try:
-        name = whoami(form.get("name", ""))
+        name = whoami(form.get("name", ""), taken=taken)
     except Refused as exc:
         raise HTTPException(400, str(exc)) from exc
     response = RedirectResponse(HOME, status_code=303)
     session_cookie(
-        response, request, ctx(request).signer, name=name, auth=request.state.session_auth
+        response,
+        request,
+        ctx(request).signer,
+        name=name,
+        auth=request.state.session_auth,
+        user=_user(request) or "",
     )
     return response
 
@@ -497,6 +724,10 @@ def routes() -> list[BaseRoute]:
         Route("/", home, methods=["GET"]),
         Route("/inbox", inbox, methods=["GET"]),
         Route("/reviews", post_review, methods=["POST"]),
+        Route("/fixes/{spec_id:int}/approve", post_approve, methods=["POST"]),
+        Route("/fixes/{spec_id:int}/reject", post_reject, methods=["POST"]),
+        Route("/fixes/{spec_id:int}/withdraw", post_withdraw, methods=["POST"]),
+        Route("/fixes/pr/{outbox_id:int}/open", post_open_pr, methods=["POST"]),
         Route("/tickets", tickets, methods=["GET"]),
         Route("/tickets/find", ticket_find, methods=["GET"]),
         Route("/tickets/{source}/{key:path}", ticket_timeline, methods=["GET"]),
@@ -546,22 +777,34 @@ def create_app(
     token: str | None = None,
     clock: Callable[[], datetime] = utcnow,
     secret: bytes | None = None,
+    users: Mapping[str, str] | None = None,
 ) -> Starlette:
     """The admin UI app. Migrates `db_path` once; `secret` defaults to a per-process random
     key, so sessions end when the server restarts.
 
+    `users` maps each `ui.users` name to its resolved login token.
+
     Raises `ValueError` for an empty or blank `token` (an env var set to ""): it would let
-    anyone log in with an empty field.
+    anyone log in with an empty field. The same goes for an empty user token, two users with
+    one token, or a user token equal to `token`.
     """
     if token is not None and not token.strip():
         raise ValueError("ui.auth_token resolved to an empty token; refusing to start")
+    named = {name: tok.strip() for name, tok in (users or {}).items()}
+    check_ui_tokens(token, named)
     db.ensure_schema(Path(db_path))
     signer = Signer(secret if secret is not None else secrets.token_bytes(32))
     reviewer = sanitize_reviewer(default_reviewer)
     app = Starlette(
         routes=routes(),
         middleware=[
-            Middleware(SecurityMiddleware, token=token, signer=signer, default_reviewer=reviewer)
+            Middleware(
+                SecurityMiddleware,
+                token=token,
+                signer=signer,
+                default_reviewer=reviewer,
+                users=named,
+            )
         ],
         exception_handlers={HTTPException: _http_error},
     )
@@ -573,6 +816,7 @@ def create_app(
         signer=signer,
         token=token,
         default_reviewer=reviewer,
+        users=named,
     )
     return app
 

@@ -23,6 +23,14 @@
   {% block crumbs %}<span class="topbar-view">{{ VIEWS.get(view, "") }}</span>{% endblock %}
   <div class="topbar-end">
     <span class="whoami" data-reviewer="{{ reviewer }}" title="Your reviewer name. Change it from the command bar.">{{ reviewer }}</span>
+    {% if signed_in %}
+    <form method="post" action="/logout" class="sign-form">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <button type="submit" class="sign" data-sign-out>Sign out</button>
+    </form>
+    {% elif sign_in_href %}
+    <a class="sign" href="{{ sign_in_href }}" data-sign-in>Sign in</a>
+    {% endif %}
     <button type="button" class="cmdk" data-open-palette aria-keyshortcuts="Meta+K Control+K">Jump to {{ keycap("⌘K") }}</button>
   </div>
 </header>
@@ -84,7 +92,7 @@
   <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="help-title">
     <h2 class="sheet-title" id="help-title">Keys</h2>
     <dl class="keys">
-      <dt>{{ keycap("⌘K") }}</dt><dd>Command bar: views, tickets, theme, reviewer name</dd>
+      <dt>{{ keycap("⌘K") }}</dt><dd>Command bar: views, tickets, theme, reviewer name, sign in or out</dd>
       <dt>{{ keycap("G") }} {{ keycap("I") }}</dt><dd>Go to Review Inbox</dd>
       <dt>{{ keycap("G") }} {{ keycap("T") }}</dt><dd>Go to Tickets</dd>
       <dt>{{ keycap("G") }} {{ keycap("A") }}</dt><dd>Go to Autonomy</dd>

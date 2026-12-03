@@ -55,7 +55,7 @@ autonomy:                      # off | shadow | suggest | auto
   investigation_note: shadow
   field_suggestion: shadow     # capped at suggest
   slack_message: shadow
-  draft_pr: shadow             # capped at shadow
+  draft_pr: shadow             # opens a draft PR; auto needs the agreement bar
 
 safety:
   kill_switch: false

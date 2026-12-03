@@ -69,6 +69,16 @@ def gather_evidence(
     return result
 
 
+def bar_mode(kind: ActionKind, mode: Mode, ev: Evidence) -> Mode:
+    """The mode `kind` acts in, given its evidence now. `draft_pr` acts at `auto` only while
+    its agreement bar clears (however `auto` was set: the config or the Autonomy screen);
+    below the bar it acts as `suggest`. Every other kind is returned as is (the Autonomy
+    screen's promotion gate covers them)."""
+    if kind is ActionKind.DRAFT_PR and mode is Mode.AUTO and not ev.clears_bar:
+        return Mode.SUGGEST
+    return mode
+
+
 def _floor(x: float, scale: int) -> int:
     # round() first so float artifacts (0.94 * 100 = 93.99999...) don't floor one unit low.
     return math.floor(round(x * scale, 6))

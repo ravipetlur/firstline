@@ -12,13 +12,14 @@ from pydantic import (
     AfterValidator,
     BaseModel,
     ConfigDict,
+    Field,
     StringConstraints,
     ValidationError,
     field_validator,
     model_validator,
 )
 
-from firstline.config import ConfigError
+from firstline.config import GITHUB_REPO_RE, ConfigError
 from firstline.connectors.code.paths import validate_glob
 from firstline.ports.code import InvalidRequestError, RepoInfo, RepoMatch, UnknownRepoError
 
@@ -113,6 +114,46 @@ def _check_name(value: str) -> str:
 _Glob = Annotated[str, AfterValidator(_check_glob)]
 
 
+def _check_github_repo(value: str) -> str:
+    if not GITHUB_REPO_RE.fullmatch(value):
+        raise ValueError("must look like owner/name")
+    return value
+
+
+def _check_image(value: str) -> str:
+    if not value or value.startswith("-") or re.search(r"\s", value):
+        raise ValueError("invalid image reference")
+    return value
+
+
+def _check_test_command(value: tuple[str, ...]) -> tuple[str, ...]:
+    if not value:
+        raise ValueError("test_command must not be empty")
+    if any(not item or "\x00" in item for item in value):
+        raise ValueError("test_command items must be non-empty and free of NUL")
+    return value
+
+
+class FixRepoSpec(BaseModel):
+    """Per-repo settings for the fix lane (`fix:` block of a repos.yaml entry)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    github: Annotated[str, AfterValidator(_check_github_repo)]
+    fork: Annotated[str, AfterValidator(_check_github_repo)]
+    image: Annotated[str, AfterValidator(_check_image)]
+    test_command: Annotated[tuple[str, ...], AfterValidator(_check_test_command)]
+    paths: tuple[_Glob, ...] = ("**",)
+    allow_manifests: bool = False
+    daily_pr_cap: int = Field(default=3, ge=1, le=50)
+
+    @model_validator(mode="after")
+    def _distinct(self) -> FixRepoSpec:
+        if self.github.casefold() == self.fork.casefold():
+            raise ValueError("fork must differ from github")
+        return self
+
+
 class RepoSpec(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -126,6 +167,7 @@ class RepoSpec(BaseModel):
     exclude: tuple[_Glob, ...] = ()
     # Read by the investigate lane to pick repos; not part of RepoInfo.
     match: RepoMatch = RepoMatch()
+    fix: FixRepoSpec | None = None
 
     @field_validator("description")
     @classmethod

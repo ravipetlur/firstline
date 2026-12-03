@@ -1,16 +1,23 @@
 {% extends "base.html" %}
-{% from "_macros.html" import keycap, stage %}
-{#- The Review Inbox. Every pending proposal's detail is rendered in (at most 100), so moving
-    with J/K never waits on the network; app.js shows one at a time. -#}
+{% from "_macros.html" import keycap, stage, diff_view, test_runs, build_report, spec_body %}
+{#- The Review Inbox. Every pending item's detail is rendered in (at most 100 proposals and
+    100 fix specs), so moving with J/K never waits on the network; app.js shows one at a time.
+    Items are proposals (`data-outbox-id`, labelled 1 / 2) and fix specs (`data-spec-id`,
+    approved with A or rejected with X); `data-item` names either. An approver withdraws a spec
+    or a built change with W. -#}
 
 {% block keyhelp %}
-      <dt>{{ keycap("J") }} {{ keycap("K") }}</dt><dd>Next or previous proposal (or {{ keycap("↓") }} {{ keycap("↑") }})</dd>
+      <dt>{{ keycap("J") }} {{ keycap("K") }}</dt><dd>Next or previous item (or {{ keycap("↓") }} {{ keycap("↑") }})</dd>
       <dt>{{ keycap("1") }}</dt><dd>Mark useful</dd>
       <dt>{{ keycap("2") }}</dt><dd>Mark wrong, with an optional reason</dd>
       <dt>{{ keycap("E") }}</dt><dd>Write a reason, then press {{ keycap("1") }} or {{ keycap("2") }}</dd>
+      <dt>{{ keycap("A") }}</dt><dd>Approve a fix spec: its build starts (approvers only)</dd>
+      <dt>{{ keycap("X") }}</dt><dd>Reject a fix spec, with an optional reason (approvers only)</dd>
+      <dt>{{ keycap("O") }}</dt><dd>Open draft PR for a built change in suggest (approvers only)</dd>
+      <dt>{{ keycap("W") }}</dt><dd>Withdraw a fix that cannot go on, with an optional reason (approvers only)</dd>
       <dt>{{ keycap("S") }}</dt><dd>Skip: move it to the end of the queue</dd>
-      <dt>{{ keycap("F") }}</dt><dd>Focus mode: one proposal, full width</dd>
-      <dt>{{ keycap("↵") }}</dt><dd>Open the proposal in a narrow window</dd>
+      <dt>{{ keycap("F") }}</dt><dd>Focus mode: one item, full width</dd>
+      <dt>{{ keycap("↵") }}</dt><dd>Open the item in a narrow window</dd>
       <dt>{{ keycap("C") }}</dt><dd>Copy the receipt for Slack</dd>
 {% endblock %}
 
@@ -19,6 +26,7 @@
     "shadow": "Shadow: computed, nothing written.",
     "suggest": "Suggest: waiting for a person.",
 } -%}
+{%- set approver = fix.why is none -%}
 
 {#- The receipt card. Rendered by the server once the queue is cleared, and kept as a
     <template> for app.js to fill when the last proposal is marked. -#}
@@ -37,6 +45,27 @@
 </section>
 {%- endmacro -%}
 
+{#- The redacted ticket excerpt, for a proposal or a spec. -#}
+{%- macro ticket_block(entry) -%}
+        <section class="d-block">
+          <h3 class="label">Ticket (redacted)</h3>
+          {% if entry.withheld %}
+          <p class="muted">Excerpt withheld by the leak check.</p>
+          {% elif entry.excerpt is none %}
+          <p class="muted">No snapshot for this revision.</p>
+          {% elif entry.excerpt %}
+          <p class="excerpt">{{ entry.excerpt }}</p>
+          {% else %}
+          <p class="muted">The ticket has no body text.</p>
+          {% endif %}
+        </section>
+{%- endmacro -%}
+
+{#- Why the fix controls are off for this session (approvers see nothing here). -#}
+{%- macro locked_note() -%}
+{% if not approver %}<p class="d-locked" data-locked>{{ fix.why }}</p>{% endif %}
+{%- endmacro -%}
+
 <section class="inbox" data-inbox
   data-reviewed="{{ session.reviewed }}"
   data-pending="{{ total }}"
@@ -45,11 +74,11 @@
   <header class="inbox-head">
     <div class="inbox-heading">
       <h1 class="view-title">Review Inbox</h1>
-      {% if items %}
-      <p class="muted" data-inbox-sub>Oldest first. Marks feed the promotion gate.{% if items|length < total %} Showing {{ items|length }} of {{ total }}.{% endif %}</p>
+      {% if entries %}
+      <p class="muted" data-inbox-sub>Oldest first. Marks feed the promotion gate.{% if specs %} {{ specs }} fix spec{{ "" if specs == 1 else "s" }} wait{{ "s" if specs == 1 else "" }} for an approver.{% endif %}{% if total > entries|length - specs %} Showing {{ entries|length - specs }} of {{ total }} proposals.{% endif %}</p>
       {% endif %}
     </div>
-    {% if items %}
+    {% if entries and (total or session.reviewed) %}
     {%- set all = session.reviewed + total -%}
     <div class="hud" data-hud>
       <p class="hud-count counter"><span data-hud-reviewed>{{ session.reviewed }}</span><span class="hud-of"> / <span data-hud-total>{{ all }}</span></span><span class="hud-sep"> · </span><span class="hud-timer" data-hud-timer>{{ elapsed_s|clock }}</span></p>
@@ -67,33 +96,114 @@
   <p class="banner banner-wrong inbox-banner" role="alert"><span class="banner-label">Not saved</span>{{ error }}</p>
   {% endif %}
 
-  {% if items %}
+  {% if entries %}
   <div class="panes" data-panes>
     <div class="pane-list">
       <div class="q-head">
         <span class="label">Queue</span>
         <span class="hint">{{ keycap("J") }}{{ keycap("K") }} move</span>
       </div>
-      <ol class="queue" role="listbox" aria-label="Queue, oldest first" tabindex="0" data-queue aria-activedescendant="q-{{ items[0].outbox_id }}">
-      {% for item in items %}
-        <li class="q-row{% if loop.first %} current{% endif %}" id="q-{{ item.outbox_id }}" role="option" aria-selected="{{ 'true' if loop.first else 'false' }}" data-outbox-id="{{ item.outbox_id }}">
-          <span class="q-key mono">{{ item.key }}</span>
-          {% if item.title %}
-          <span class="q-title">{{ item.title }}</span>
-          {% else %}
-          <span class="q-title muted">{{ item.proposal.headline }}</span>
-          {% endif %}
-          <span class="q-kind">{{ kind_short(item.kind) }}</span>
-          <span class="q-age">{{ item.created_at|ago(now) }}</span>
-          <span class="q-meta">{{ stage(item.mode, short=true) }}{% if item.lane %}<span class="q-lane">{{ item.lane }}</span>{% endif %}<span class="q-headline">{{ item.proposal.headline }}</span></span>
+      <ol class="queue" role="listbox" aria-label="Queue, oldest first" tabindex="0" data-queue aria-activedescendant="q-{{ entries[0].item_id }}">
+      {% for entry in entries %}
+        {% if entry.is_spec %}
+        <li class="q-row q-spec{% if loop.first %} current{% endif %}" id="q-{{ entry.item_id }}" role="option" aria-selected="{{ 'true' if loop.first else 'false' }}" data-spec-id="{{ entry.spec_id }}" data-item="{{ entry.item_id }}">
+          <span class="q-key mono">{{ entry.key }}</span>
+          <span class="q-title">{{ entry.headline }}</span>
+          <span class="q-kind">spec</span>
+          <span class="q-age">{{ entry.created_at|ago(now) }}</span>
+          <span class="q-meta"><span class="q-lane">{{ entry.repo }}</span><span class="q-headline">{{ entry.title or entry.headline }}</span></span>
         </li>
+        {% else %}
+        <li class="q-row{% if loop.first %} current{% endif %}" id="q-{{ entry.item_id }}" role="option" aria-selected="{{ 'true' if loop.first else 'false' }}" data-outbox-id="{{ entry.outbox_id }}" data-item="{{ entry.item_id }}">
+          <span class="q-key mono">{{ entry.key }}</span>
+          {% if entry.title %}
+          <span class="q-title">{{ entry.title }}</span>
+          {% else %}
+          <span class="q-title muted">{{ entry.proposal.headline }}</span>
+          {% endif %}
+          <span class="q-kind">{{ kind_short(entry.kind) }}</span>
+          <span class="q-age">{{ entry.created_at|ago(now) }}</span>
+          <span class="q-meta">{{ stage(entry.mode, short=true) }}{% if entry.lane %}<span class="q-lane">{{ entry.lane }}</span>{% endif %}<span class="q-headline">{{ entry.proposal.headline }}</span></span>
+        </li>
+        {% endif %}
       {% endfor %}
       </ol>
     </div>
 
     <div class="pane-detail" data-detail>
-    {% for item in items %}
-      <article class="detail" data-outbox-id="{{ item.outbox_id }}" aria-labelledby="d-{{ item.outbox_id }}-title"{% if not loop.first %} hidden{% endif %}>
+    {% for entry in entries %}
+      {% if entry.is_spec %}
+      {%- set s = entry -%}
+      <article class="detail detail-spec" data-spec-id="{{ s.spec_id }}" data-item="{{ s.item_id }}" aria-labelledby="d-{{ s.item_id }}-title"{% if not approver %} data-why="{{ fix.why }}"{% endif %}{% if not loop.first %} hidden{% endif %}>
+        <header class="d-head">
+          <button type="button" class="btn btn-quiet d-close js-only" data-detail-close>{{ keycap("Esc") }} Back to the queue</button>
+          <p class="d-meta">
+            <span class="mono d-key">{{ s.key }}</span>
+            <span>{{ s.source }}</span>
+            <span>fix spec · <span class="mono">{{ s.repo }}</span></span>
+            <span>drafted {{ s.created_at|ago(now) }}</span>
+          </p>
+          <h2 class="d-title" id="d-{{ s.item_id }}-title">{{ s.headline }}</h2>
+          <p class="d-stage">
+            <span class="spec-tag">Fix spec</span>
+            {% if killed %}
+            <span class="d-note d-killed">Kill switch on: a build waits until writing resumes.</span>
+            {% else %}
+            <span class="d-note muted">Waiting for an approver. Approve starts a build capped at <span class="mono">{{ fix.build_cap|usd }}</span>; nothing is written until a draft PR is allowed.</span>
+            {% endif %}
+          </p>
+        </header>
+
+        {{ ticket_block(s) }}
+
+        <section class="d-block">
+          <h3 class="label">The spec</h3>
+          <div class="proposal spec-card">
+            {{ spec_body(s.spec, s.reasons) }}
+          </div>
+        </section>
+
+        <div class="d-facts">
+          <section class="d-similar">
+            <h3 class="label">Repo</h3>
+            <p class="mono">{{ s.repo }}</p>
+          </section>
+          <section class="d-cost">
+            <h3 class="label">Cost</h3>
+            <p><span class="mono">{{ s.cost_usd|usd }}</span> <span class="muted">to draft</span></p>
+          </section>
+        </div>
+
+        <form class="d-actions" method="post" action="/fixes/{{ s.spec_id }}/approve" data-fix-form>
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          {% if approver %}
+          <div class="reason" data-reason-row>
+            <label class="label" for="reason-{{ s.item_id }}">Reason</label>
+            <input class="input" id="reason-{{ s.item_id }}" name="reason" maxlength="500" autocomplete="off" spellcheck="true" placeholder="Optional. Saved with a rejection or a withdrawal." data-reason>
+            <span class="hint hint-reject">{{ keycap("↵") }} reject · {{ keycap("Esc") }} cancel</span>
+            <span class="hint hint-withdraw">{{ keycap("↵") }} withdraw · {{ keycap("Esc") }} cancel</span>
+          </div>
+          {% endif %}
+          {{ locked_note() }}
+          <div class="action-bar">
+            <button type="submit" class="btn btn-primary" name="decision" value="approve"{% if not approver %} disabled title="{{ fix.why }}"{% endif %}>{{ keycap("A") }} Approve</button>
+            <button type="submit" class="btn btn-wrong" name="decision" value="reject" formaction="/fixes/{{ s.spec_id }}/reject"{% if not approver %} disabled title="{{ fix.why }}"{% endif %}>{{ keycap("X") }} Reject</button>
+            <button type="submit" class="btn" name="decision" value="withdraw" formaction="/fixes/{{ s.spec_id }}/withdraw" data-withdraw="/fixes/{{ s.spec_id }}/withdraw"{% if not approver %} disabled title="{{ fix.why }}"{% endif %}>{{ keycap("W") }} Withdraw</button>
+            <button type="button" class="btn js-only" data-skip>{{ keycap("S") }} Skip</button>
+            <span class="action-keys js-only">
+              <span class="hint">{{ keycap("J") }}{{ keycap("K") }} move</span>
+              <button type="button" class="btn btn-quiet" data-focus-toggle aria-pressed="false">{{ keycap("F") }} Focus</button>
+            </span>
+          </div>
+        </form>
+      </article>
+      {% else %}
+      {%- set item = entry -%}
+      {%- set change = item.change -%}
+      {%- set is_pr = item.kind.value == "draft_pr" -%}
+      {%- set label_locked = is_pr and not approver -%}
+      {%- set offer_open = change is not none and change.openable and item.outcome == "suggested" and fix.pr_mode.value == "suggest" -%}
+      <article class="detail" data-outbox-id="{{ item.outbox_id }}" data-item="{{ item.item_id }}" aria-labelledby="d-{{ item.item_id }}-title"{% if label_locked %} data-why="{{ fix.why }}"{% endif %}{% if not loop.first %} hidden{% endif %}>
         <header class="d-head">
           <button type="button" class="btn btn-quiet d-close js-only" data-detail-close>{{ keycap("Esc") }} Back to the queue</button>
           <p class="d-meta">
@@ -102,7 +212,7 @@
             <span>{{ item.lane or "no lane" }} · {{ kind_label(item.kind) }}</span>
             <span>proposed {{ item.created_at|ago(now) }}</span>
           </p>
-          <h2 class="d-title" id="d-{{ item.outbox_id }}-title">{% if item.title %}{{ item.title }}{% else %}{{ item.proposal.headline }}{% endif %}</h2>
+          <h2 class="d-title" id="d-{{ item.item_id }}-title">{% if item.title %}{{ item.title }}{% else %}{{ item.proposal.headline }}{% endif %}</h2>
           <p class="d-stage">
             {{ stage(item.mode) }}
             {% if killed %}
@@ -113,19 +223,25 @@
           </p>
         </header>
 
-        <section class="d-block">
-          <h3 class="label">Ticket (redacted)</h3>
-          {% if item.withheld %}
-          <p class="muted">Excerpt withheld by the leak check.</p>
-          {% elif item.excerpt is none %}
-          <p class="muted">No snapshot for this revision.</p>
-          {% elif item.excerpt %}
-          <p class="excerpt">{{ item.excerpt }}</p>
-          {% else %}
-          <p class="muted">The ticket has no body text.</p>
-          {% endif %}
-        </section>
+        {{ ticket_block(item) }}
 
+        {% if change is not none %}
+        <section class="d-block d-change">
+          <h3 class="label">The change (redacted diff)</h3>
+          <div class="proposal proposal-{{ item.mode|string }}">
+            <p class="change-title"><span class="change-name">{{ change.spec_title or item.proposal.headline }}</span> <span class="mono muted">{{ change.repo }} · +{{ change.added }} −{{ change.removed }} in {{ change.files }} file{{ "" if change.files == 1 else "s" }}</span></p>
+            {{ diff_view(change) }}
+          </div>
+        </section>
+        <section class="d-block">
+          <h3 class="label">Test runs</h3>
+          {{ test_runs(change) }}
+        </section>
+        <section class="d-block">
+          <h3 class="label">Build report</h3>
+          {{ build_report(change) }}
+        </section>
+        {% else %}
         <section class="d-block">
           <h3 class="label">As it would be written</h3>
           <div class="proposal proposal-{{ item.mode|string }}">
@@ -149,8 +265,10 @@
           {% endfor %}
           </div>
         </section>
+        {% endif %}
 
         <div class="d-facts">
+          {% if change is none %}
           <section class="d-similar">
             <h3 class="label">Similar tickets</h3>
             {% if item.similar %}
@@ -163,25 +281,48 @@
             <p class="muted">None found.</p>
             {% endif %}
           </section>
+          {% endif %}
           <section class="d-cost">
             <h3 class="label">Cost</h3>
+            {% if change is not none %}
+            <p><span class="mono">{{ change.cost_usd|usd }}</span> <span class="muted">the build</span></p>
+            {% else %}
             <p><span class="mono">{{ item.cost_usd|usd }}</span> <span class="muted">this run</span></p>
+            {% endif %}
           </section>
         </div>
 
         <form class="d-actions" method="post" action="/reviews" data-review-form>
           <input type="hidden" name="csrf" value="{{ csrf }}">
           <input type="hidden" name="outbox_id" value="{{ item.outbox_id }}">
+          {% if not label_locked %}
           <div class="reason" data-reason-row>
-            <label class="label" for="reason-{{ item.outbox_id }}">Reason</label>
-            <input class="input" id="reason-{{ item.outbox_id }}" name="reason" maxlength="500" autocomplete="off" spellcheck="true" placeholder="Optional. Saved with the label." data-reason>
+            <label class="label" for="reason-{{ item.item_id }}">Reason</label>
+            <input class="input" id="reason-{{ item.item_id }}" name="reason" maxlength="500" autocomplete="off" spellcheck="true" placeholder="Optional. Saved with the label." data-reason>
             <span class="hint hint-wrong">{{ keycap("↵") }} save as wrong · {{ keycap("Esc") }} without a reason</span>
             <span class="hint hint-note">{{ keycap("↵") }} done, then {{ keycap("1") }} or {{ keycap("2") }}</span>
+            <span class="hint hint-withdraw">{{ keycap("↵") }} withdraw · {{ keycap("Esc") }} cancel</span>
           </div>
+          {% endif %}
+          {% if is_pr %}{{ locked_note() }}{% endif %}
+          {% if item.label %}
+          <p class="d-opening caption" data-kept>Marked {{ item.label }} by {{ item.labelled_by }} · it stays here until its draft PR opens.</p>
+          {% endif %}
+          {% if change is not none and change.waiting %}
+          <p class="d-opening caption" data-opening>{% if change.pr_approver %}Approved by {{ change.pr_approver }} · the draft PR opens when the worker runs.{% else %}A draft PR job is waiting to run.{% endif %}</p>
+          {% endif %}
           <div class="action-bar">
-            <button type="submit" class="btn btn-useful" name="label" value="useful">{{ keycap("1") }} Mark useful</button>
-            <button type="submit" class="btn btn-wrong" name="label" value="wrong">{{ keycap("2") }} Mark wrong</button>
+            <button type="submit" class="btn btn-useful" name="label" value="useful"{% if label_locked %} disabled title="{{ fix.why }}"{% endif %}>{{ keycap("1") }} Mark useful</button>
+            <button type="submit" class="btn btn-wrong" name="label" value="wrong"{% if label_locked %} disabled title="{{ fix.why }}"{% endif %}>{{ keycap("2") }} Mark wrong</button>
+            {% if offer_open %}
+            <button type="submit" class="btn btn-primary" name="open" value="pr" formaction="/fixes/pr/{{ item.outbox_id }}/open" data-open-pr{% if not approver %} disabled title="{{ fix.why }}"{% endif %}>{{ keycap("O") }} Open draft PR</button>
+            {% endif %}
+            {% if change is not none and change.withdrawable %}
+            <button type="submit" class="btn" name="decision" value="withdraw" formaction="/fixes/{{ change.spec_id }}/withdraw" data-withdraw="/fixes/{{ change.spec_id }}/withdraw"{% if not approver %} disabled title="{{ fix.why }}"{% endif %}>{{ keycap("W") }} Withdraw</button>
+            {% endif %}
+            {% if not label_locked %}
             <button type="button" class="btn js-only" data-reason-open>{{ keycap("E") }} Reason</button>
+            {% endif %}
             <button type="button" class="btn js-only" data-skip>{{ keycap("S") }} Skip</button>
             <span class="action-keys js-only">
               <span class="hint">{{ keycap("J") }}{{ keycap("K") }} move</span>
@@ -190,6 +331,7 @@
           </div>
         </form>
       </article>
+      {% endif %}
     {% endfor %}
     </div>
   </div>
@@ -199,7 +341,7 @@
   {% else %}
   <div class="empty">
     <p class="empty-title">Nothing to review.</p>
-    <p class="muted">Shadow and suggest proposals land here as the engine runs.</p>
+    <p class="muted">Shadow and suggest proposals land here as the engine runs. So do fix specs waiting for an approver.</p>
   </div>
   {% endif %}
   <p class="sr-only" aria-live="polite" data-live></p>

@@ -2,6 +2,26 @@
 
 Firstline is pre-1.0: the config format and interfaces may change between releases.
 
+## Unreleased
+
+### v0.5: fix lane
+
+- Fix lane (opt-in, `lanes.fix`): for bugs an investigation is confident about, Firstline drafts
+  a fix spec, a named approver approves it, an agent builds the change on redacted code with
+  tests in a network-off Docker or Podman container, and a draft PR opens from the bot's
+  fork. Shadow by default. Per-repo `fix:` blocks in `repos.yaml` set the image and the test
+  command.
+- `ui.users`: a login token per person, so approvals are audited under a name. Approving
+  needs a name listed in `lanes.fix.approvers`. The shared `ui.auth_token` can review but
+  never approve.
+- `draft_pr` is no longer capped at `shadow`. It can reach `suggest` (an approver clicks "Open
+  draft PR") and `auto` (needs the agreement bar).
+- `firstline run --stages`: work only the listed job stages, so the fix lane can run in its
+  own process.
+- The job queue can now defer a job ("retry later") without spending an attempt, for waits
+  such as the kill switch, a spend cap or a source outage.
+- A fourth replay, `evals/fixtures/replay-fix.yaml`, runs the fix lane end to end.
+
 ## 0.0.1 (unreleased): first public release
 
 ### Phase 0: foundations

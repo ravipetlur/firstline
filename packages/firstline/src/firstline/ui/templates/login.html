@@ -6,7 +6,7 @@
   <form class="gate-card" method="post" action="/login">
     <p class="mark">Firstline</p>
     <h1 class="view-title">Sign in</h1>
-    <p class="muted">This admin UI is reachable beyond this machine, so it asks for the token that <span class="mono">ui.auth_token</span> names in firstline.yaml.</p>
+    <p class="muted">Paste your own token from <span class="mono">ui.users</span> to sign in as yourself, or the shared <span class="mono">ui.auth_token</span> to review under a name you type. Only your own token can approve fixes.</p>
     {% if error %}
     <p class="banner banner-wrong" role="alert"><span class="banner-label">Error</span>{{ error }}</p>
     {% endif %}
@@ -17,9 +17,9 @@
       <input class="input mono" type="password" name="token" autocomplete="current-password" required autofocus>
     </label>
     <label class="field">
-      <span class="label">Your name</span>
-      <input class="input" type="text" name="name" value="{{ name }}" maxlength="32" pattern="[A-Za-z0-9._\-]{1,32}" autocomplete="username" spellcheck="false" required>
-      <span class="hint">Letters, digits, '.', '_' or '-'. It goes on every label you make.</span>
+      <span class="label">Reviewer name (shared token only)</span>
+      <input class="input" type="text" name="name" value="{{ name }}" maxlength="32" pattern="[A-Za-z0-9._\-]{1,32}" autocomplete="off" spellcheck="false">
+      <span class="hint">Ignored with your own token. Letters, digits, '.', '_' or '-'. It goes on every label you make.</span>
     </label>
     <button type="submit" class="btn btn-primary">Sign in {{ keycap("↵") }}</button>
   </form>

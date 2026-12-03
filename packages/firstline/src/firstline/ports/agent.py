@@ -53,8 +53,9 @@ class ModelSpend(_Model):
     cache_write_tokens: int = 0
 
 
-class AgentResult(_Model):
-    finding: Finding | None = None
+class AgentRunInfo(_Model):
+    """What every agent run reports, whatever it produced."""
+
     terminal: Literal["completed", "max_turns", "max_budget", "no_output", "aborted", "error"]
     sdk_cost_usd: Decimal | None = None
     spend: list[ModelSpend] = Field(default_factory=lambda: [])
@@ -66,6 +67,10 @@ class AgentResult(_Model):
     # False only when the agent can prove no model request was made (it never launched, or
     # never handed over the prompt): the run is then not charged.
     started: bool = True
+
+
+class AgentResult(AgentRunInfo):
+    finding: Finding | None = None
 
 
 class AgentLimits(_Model):
@@ -127,3 +132,83 @@ class InvestigationRequest:
 
 class CodeAgent(Protocol):
     def investigate(self, req: InvestigationRequest) -> AgentResult: ...
+
+
+class PlannedChange(_Model):
+    path: str  # repo-relative
+    action: Literal["modify", "create"]
+    what: str = Field(max_length=300)
+
+
+class FixSpec(_Model):
+    title: str = Field(min_length=1, max_length=72)  # becomes the PR title
+    problem: str = Field(max_length=600)
+    change: list[PlannedChange] = Field(min_length=1, max_length=50)
+    tests: list[str] = Field(min_length=1, max_length=5)
+    risks: list[str] = Field(default_factory=lambda: [], max_length=5)
+    out_of_scope: list[str] = Field(default_factory=lambda: [], max_length=5)
+
+
+class BuildReport(_Model):
+    summary: str = Field(max_length=600)  # becomes part of the PR body
+    tests_added: list[str] = Field(default_factory=lambda: [], max_length=10)
+    notes_for_reviewer: list[str] = Field(default_factory=lambda: [], max_length=5)
+
+
+class SpecResult(AgentRunInfo):
+    spec: FixSpec | None = None
+
+
+class BuildResult(AgentRunInfo):
+    report: BuildReport | None = None
+
+
+class FixTools(Protocol):
+    """The build agent's in-process tools. A method that cannot answer raises `ToolError`."""
+
+    def edit_file(self, path: str, old_text: str, new_text: str) -> str: ...
+
+    def create_file(self, path: str, content: str) -> str: ...
+
+    def run_tests(self) -> str: ...
+
+    def view_diff(self) -> str: ...
+
+
+@dataclass(frozen=True)
+class SpecRequest:
+    run_id: str
+    case_key: str
+    case_text: str  # redacted, escaped
+    triage_summary: str
+    finding_text: str
+    snapshot_root: Path
+    repo: str
+    # The same four MCP tools as investigate: the one repo (as a list) and the log query names.
+    repos: list[str]
+    log_queries: list[str]
+    redactor: Redactor
+    tools: AgentTools
+    limits: AgentLimits
+    # Returns False when the run must stop (lease lost or kill switch on).
+    checkpoint: Callable[[], bool]
+
+
+@dataclass(frozen=True)
+class BuildRequest:
+    run_id: str
+    case_key: str
+    spec_text: str  # the approved spec; the build agent never sees ticket text
+    evidence_text: str  # the finding's code evidence
+    scratch_root: Path
+    repo: str
+    redactor: Redactor
+    tools: FixTools
+    limits: AgentLimits
+    checkpoint: Callable[[], bool]
+
+
+class FixAgent(Protocol):
+    def draft_spec(self, req: SpecRequest) -> SpecResult: ...
+
+    def build_fix(self, req: BuildRequest) -> BuildResult: ...

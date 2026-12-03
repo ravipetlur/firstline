@@ -109,3 +109,35 @@ def test_outbox_stage_defaults_triage() -> None:
     db = open_db(":memory:")
     db.execute("INSERT INTO outbox (run_id, kind) VALUES ('r', 'internal_note')")
     assert db.execute("SELECT stage FROM outbox").fetchone()["stage"] == "triage"
+
+
+def test_claim_stages_filter() -> None:
+    q, _ = make()
+    q.enqueue("jira", "SUP-1", "r1")
+    q.enqueue("jira", "SUP-2", "r1", stage="investigate")
+    q.enqueue("jira", "SUP-3", "r1", stage="fix_build")
+    q.enqueue("jira", "SUP-4", "r1", stage="fix_spec")
+    fix_only = {"fix_spec", "fix_build", "fix_pr"}
+    first = q.claim("w1", stages=fix_only)
+    assert first is not None
+    assert (first.key, first.stage) == ("SUP-3", "fix_build")  # oldest of its stages
+    second = q.claim("w1", stages=fix_only, stage_limits={"fix_build": 1, "fix_spec": 1})
+    assert second is not None
+    assert (second.key, second.stage) == ("SUP-4", "fix_spec")
+    assert q.claim("w1", stages=fix_only) is None  # triage and investigate are not its stages
+    assert q.claim("w1", stages=frozenset()) is None  # no stage at all: nothing to claim
+    rest = q.claim("w1")  # no filter: any stage
+    assert rest is not None
+    assert (rest.key, rest.stage) == ("SUP-1", "triage")
+
+
+def test_claim_stages_filter_reclaims_only_its_stages() -> None:
+    q, clock = make()
+    q.enqueue("jira", "SUP-1", "r1")
+    q.enqueue("jira", "SUP-2", "r1", stage="fix_spec")
+    assert q.claim("w1", lease_seconds=60) is not None  # the triage job
+    clock.advance(61)  # its lease lapses: reclaimable, but not by a fix-only worker
+    job = q.claim("w2", lease_seconds=60, stages={"fix_spec"})
+    assert job is not None
+    assert (job.key, job.stage) == ("SUP-2", "fix_spec")
+    assert q.claim("w2", lease_seconds=60, stages={"fix_spec"}) is None

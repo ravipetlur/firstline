@@ -93,7 +93,14 @@ def _rate_limit_hook(clock: Callable[[], datetime]) -> Callable[[httpx.Response]
     return hook
 
 
-class _BearerAuth(httpx.Auth):
+def rate_limit_hook(
+    clock: Callable[[], datetime] = utcnow,
+) -> Callable[[httpx.Response], None]:
+    """The response hook that turns GitHub throttling into `GitHubRateLimitedError`."""
+    return _rate_limit_hook(clock)
+
+
+class BearerAuth(httpx.Auth):
     def __init__(self, token: str) -> None:
         self._token = token
 
@@ -108,7 +115,7 @@ def github_client(
     """A GET-only client for the configured API; `clock` is for the rate-limit hook."""
     client = read_only_client(
         str(cfg.api_url).rstrip("/"),
-        _BearerAuth(cfg.token.resolve("github token")),
+        BearerAuth(cfg.token.resolve("github token")),
         allowed_post_paths=frozenset(),
     )
     client.headers.update(

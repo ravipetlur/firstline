@@ -1,5 +1,7 @@
 {
   "triage@1.md": "058b9ffe0d59533fe78c63fcccbc88e4602910fe6e4a4c93ede8cb43e87d7939",
   "assist@1.md": "d8e58f5b9faf7ba513dafb099101e62e0730412d26e22462ad1bb885fb795ff2",
-  "investigate@1.md": "0ef5b6fb563c84b96d114d72dc97fa2a2882d07fa6ae958966caaeccf9869f52"
+  "investigate@1.md": "0ef5b6fb563c84b96d114d72dc97fa2a2882d07fa6ae958966caaeccf9869f52",
+  "fix_spec@1.md": "a791556e019255f98147ce4532d6a3d6bcb669f0bbddc0b8fa815e26b9fda20c",
+  "fix_build@1.md": "68950ededb1f8aca416052ee27850f66ff2689b77040550c352ef94d47033778"
 }

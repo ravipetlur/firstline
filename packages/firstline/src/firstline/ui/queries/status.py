@@ -10,6 +10,7 @@ from typing import Literal
 
 from firstline.autonomy import ActionKind, Mode, effective_mode
 from firstline.config import FirstlineConfig
+from firstline.eval.agreement import bar_mode, gather_evidence
 from firstline.store.db import iso
 from firstline.store.settings import KILL_SWITCH_KEY, SettingsStore
 from firstline.ui.queries._util import pending_count, row_spend
@@ -107,11 +108,15 @@ def _modes(conn: sqlite3.Connection, cfg: FirstlineConfig, *, kill_on: bool) -> 
     rows: list[ModeRow] = []
     for kind in ActionKind:
         configured = settings.autonomy_mode(kind, cfg.autonomy[kind])
+        effective = effective_mode(kind, configured, kill_switch=kill_on)
+        if kind is ActionKind.DRAFT_PR and effective is Mode.AUTO:
+            # As Writeback acts: `auto` below the agreement bar is `suggest`.
+            effective = bar_mode(kind, effective, gather_evidence(conn, cfg.promotion.bars)[kind])
         rows.append(
             ModeRow(
                 kind=kind,
                 configured=configured,
-                effective=effective_mode(kind, configured, kill_switch=kill_on),
+                effective=effective,
                 overridden=_overridden(settings, kind),
             )
         )
