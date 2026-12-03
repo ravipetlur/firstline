@@ -66,11 +66,15 @@ def _callee_name(func: ast.expr) -> str:
 
 
 def _sources() -> list[Path]:
-    # code.py is the fix lane's code host (a writer by design, see WRITE_CLIENT_ALLOWED in
-    # test_write_path_enforcement.py); everything else here stays read-only.
-    files = sorted(p for p in GITHUB_SRC.rglob("*.py") if p.name != "code.py")
+    files = sorted(GITHUB_SRC.rglob("*.py"))
     assert len(files) >= 2
     return files
+
+
+# The fix lane's code host is a writer by design (WRITE_CLIENT_ALLOWED in
+# test_write_path_enforcement.py): it alone may use `write_client` and send POST requests.
+CODE_HOST = GITHUB_SRC / "code.py"
+CODE_HOST_VERB_HITS = {"string POST"}
 
 
 def test_detectors_catch_violations() -> None:
@@ -90,7 +94,12 @@ def test_no_write_methods_or_write_client() -> None:
     offenders = {
         p.name: hits
         for p in _sources()
-        if (hits := find_violations(p.read_text(encoding="utf-8"), WRITE_NAMES))
+        if (
+            hits := find_violations(
+                p.read_text(encoding="utf-8"),
+                WRITE_NAMES - {"write_client"} if p == CODE_HOST else WRITE_NAMES,
+            )
+        )
     }
     assert offenders == {}
 
@@ -99,7 +108,13 @@ def test_no_http_write_verbs() -> None:
     offenders = {
         p.name: hits
         for p in _sources()
-        if (hits := find_http_write_verbs(p.read_text(encoding="utf-8")))
+        if (
+            hits := [
+                h
+                for h in find_http_write_verbs(p.read_text(encoding="utf-8"))
+                if not (p == CODE_HOST and h in CODE_HOST_VERB_HITS)
+            ]
+        )
     }
     assert offenders == {}
 

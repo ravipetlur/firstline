@@ -22,26 +22,31 @@ REST endpoints used (GitHub REST API, version 2022-11-28):
 - doctor: `GET /repos/{fork}` (`permissions.push`, `fork`, `parent.full_name`),
   `GET /repos/{upstream}` (`private`), and for a private upstream
   `GET /repos/{upstream}/actions/permissions/fork-pr-workflows-private-repos`
-  (`send_secrets_and_variables`, `send_write_tokens_to_workflows`).
+  (`send_secrets_and_variables` or `send_write_tokens_to_workflows` true is an error;
+  a missing or non-boolean value is a warning).
 
-Errors: every failure before the create-PR request is sent is a `NotSentError`
-(`retryable` for 429, 5xx and network errors). Anything after it propagates unchanged.
+Errors: every failure in `open_draft_pr` before the create-PR request is sent is a
+`NotSentError` (`retryable` for 429, 5xx and network errors); anything after it propagates
+unchanged. `find_pr` raises `RetryableError` / `PermanentError` instead (Writeback calls it
+outside the `open_draft_pr` handler). Before any call, `open_draft_pr` re-applies the fix
+path policy (`engine.fix_rules.PathRules` with the repo's `FixRepoSpec`) to every file.
 """
 
 from __future__ import annotations
 
 import base64
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, Literal, cast
 
 import httpx
 
 from firstline.config import FixGitHubConfig
 from firstline.connectors.base import PermanentError, RetryableError
+from firstline.connectors.code.catalog import FixRepoSpec
 from firstline.connectors.github.issues import API_VERSION, BearerAuth, rate_limit_hook
-from firstline.connectors.http import read_only_client, write_client
+from firstline.connectors.http import RateLimitedError, read_only_client, write_client
+from firstline.engine.fix_rules import PathRules
 from firstline.ports.code import (
-    CodeReaderError,
     PathNotAllowedError,
     QueryTimeoutError,
     RealCodeReader,
@@ -101,8 +106,13 @@ def splice(real: bytes, hunks: Sequence[Hunk]) -> bytes:
         end = h.start + len(h.old)
         if h.start < prev_end or end - 1 > len(lines) or h.start - 1 > len(lines):
             raise SpliceError("a hunk overlaps another or lies outside the file")
-        if texts[h.start - 1 : end - 1] != h.old:
+        old = texts[h.start - 1 : end - 1]
+        if old != h.old:
             raise SpliceError("a hunk's old lines differ from the file")
+        if any("\ufffd" in line for line in old):
+            raise SpliceError("a hunk replaces a line that is not valid UTF-8")
+        if bom and h.start == 1 and h.old:
+            raise SpliceError("a hunk replaces line 1 of a file with a BOM")
         prev_end = end
     for h in reversed(ordered):
         added = [[ln.encode("utf-8"), eol] for ln in h.new]
@@ -119,6 +129,13 @@ def splice(real: bytes, hunks: Sequence[Hunk]) -> bytes:
 
 
 # -- host --------------------------------------------------------------------------------
+
+
+def _retry_after(resp: httpx.Response) -> float | None:
+    try:
+        return max(0.0, float(resp.headers["Retry-After"]))
+    except (KeyError, ValueError):
+        return None
 
 
 def _obj(value: Any) -> dict[str, Any]:
@@ -148,15 +165,19 @@ class GitHubCodeHost:
         read_client: httpx.Client,
         write_client: httpx.Client,
         pr_client: httpx.Client,
+        fix_repos: Mapping[str, FixRepoSpec],
     ) -> None:
         self._cfg = cfg
+        self._fix_repos = fix_repos
         self._real = real
         self._read = read_client
         self._write = write_client
         self._pr = pr_client
 
     @classmethod
-    def from_config(cls, cfg: FixGitHubConfig, real: RealCodeReader) -> GitHubCodeHost:
+    def from_config(
+        cls, cfg: FixGitHubConfig, real: RealCodeReader, *, fix_repos: Mapping[str, FixRepoSpec]
+    ) -> GitHubCodeHost:
         base = str(cfg.api_url).rstrip("/")
         fork_auth = BearerAuth(cfg.fork_token.resolve("fix.github fork token"))
         pr_auth = BearerAuth(cfg.pr_token_ref().resolve("fix.github pr token"))
@@ -173,11 +194,13 @@ class GitHubCodeHost:
                 "request": client.event_hooks.get("request", []),
                 "response": [rate_limit_hook()],
             }
-        return cls(cfg, real, read_client=read, write_client=write, pr_client=pr)
+        return cls(
+            cfg, real, read_client=read, write_client=write, pr_client=pr, fix_repos=fix_repos
+        )
 
     # -- requests ------------------------------------------------------------------
 
-    def _call(
+    def _send(
         self,
         client: httpx.Client,
         method: str,
@@ -187,28 +210,33 @@ class GitHubCodeHost:
         params: dict[str, str] | None = None,
         tolerate: frozenset[int] = frozenset(),
     ) -> httpx.Response:
-        """One request before the PR is sent: any failure is a `NotSentError`."""
+        """One request; failures are `RetryableError` (429, 5xx, network) or `PermanentError`."""
         label = f"{method} {path}"
         try:
             resp = client.request(method, path, json=json, params=params)
-        except RetryableError as exc:
-            raise NotSentError(f"github {label}: {exc}", retryable=True) from None
-        except PermanentError as exc:
-            raise NotSentError(f"github {label}: {exc}", retryable=False) from None
         except httpx.TransportError:
-            raise NotSentError(f"github {label}: network error", retryable=True) from None
+            raise RetryableError(f"github {label}: network error") from None
         code = resp.status_code
         if code < 300 or code in tolerate:
             try:
                 resp.json()
             except ValueError:
-                raise NotSentError(
-                    f"github {label}: unreadable response", retryable=False
-                ) from None
+                raise PermanentError(f"github {label}: unreadable response") from None
             return resp
-        if code == 429 or code >= 500:
-            raise NotSentError(f"github {label}: status {code}", retryable=True)
-        raise NotSentError(f"github {label}: status {code}", retryable=False)
+        if code == 429:
+            raise RateLimitedError(f"github {label}: status 429", _retry_after(resp))
+        if code >= 500:
+            raise RetryableError(f"github {label}: status {code}")
+        raise PermanentError(f"github {label}: status {code}")
+
+    def _call(self, client: httpx.Client, method: str, path: str, **kw: Any) -> httpx.Response:
+        """A request made before the PR is sent: any failure is a `NotSentError`."""
+        try:
+            return self._send(client, method, path, **kw)
+        except RetryableError as exc:
+            raise NotSentError(str(exc), retryable=True) from None
+        except PermanentError as exc:
+            raise NotSentError(str(exc), retryable=False) from None
 
     # -- find_pr ---------------------------------------------------------------------
 
@@ -217,13 +245,13 @@ class GitHubCodeHost:
         head = f"{owner}:{draft.branch}"
         up = f"/repos/{draft.upstream}/pulls"
         found = _objs(
-            self._call(self._read, "GET", up, params={"head": head, "state": "all"}).json()
+            self._send(self._read, "GET", up, params={"head": head, "state": "all"}).json()
         )
         if found:
             return _opened(found[0], head)
         for page in range(1, _MAX_SEARCH_PAGES + 1):
             items = _objs(
-                self._call(
+                self._send(
                     self._read,
                     "GET",
                     up,
@@ -245,20 +273,35 @@ class GitHubCodeHost:
 
     def _prepare(self, draft: PullRequestDraft) -> list[tuple[str, bytes, str]]:
         """(path, real-spliced bytes, mode) per file; no network."""
-        change = draft.change
-        if change.repo != draft.repo:
-            raise NotSentError("change is for another repo", retryable=False)
         try:
-            paths = self._real.real_paths(change.repo, change.base_commit)
-            return [self._file(change.repo, change.base_commit, f, paths) for f in change.files]
+            return self._prepare_files(draft)
+        except NotSentError:
+            raise
         except RepoUnavailableError:
             raise NotSentError("base commit not in mirror", retryable=False) from None
         except QueryTimeoutError:
             raise NotSentError("code mirror timed out", retryable=True) from None
         except PathNotAllowedError:
             raise NotSentError("a changed path is not allowed", retryable=False) from None
-        except CodeReaderError:
-            raise NotSentError("code mirror error", retryable=False) from None
+        except Exception as exc:
+            raise NotSentError(type(exc).__name__, retryable=False) from None
+
+    def _prepare_files(self, draft: PullRequestDraft) -> list[tuple[str, bytes, str]]:
+        change = draft.change
+        if change.repo != draft.repo:
+            raise NotSentError("change is for another repo", retryable=False)
+        if not change.files:
+            raise NotSentError("empty change", retryable=False)
+        fix = self._fix_repos.get(change.repo)
+        if fix is None:
+            raise NotSentError("repo has no fix settings", retryable=False)
+        rules = PathRules(paths=tuple(fix.paths), allow_manifests=fix.allow_manifests)
+        for f in change.files:
+            why = rules.refusal(f.path)
+            if why:
+                raise NotSentError(f"{f.path}: {why}", retryable=False)
+        paths = self._real.real_paths(change.repo, change.base_commit)
+        return [self._file(change.repo, change.base_commit, f, paths) for f in change.files]
 
     def _file(
         self, repo: str, commit: str, f: FileChange, paths: frozenset[str]
@@ -402,9 +445,15 @@ class GitHubCodeHost:
             data = _obj(self._call(self._pr, "GET", path).json())
         except NotSentError:
             return "warn", "cannot read the fork-PR secrets setting; check it by hand"
-        if data.get("send_secrets_and_variables") is True:
+        secrets = data.get("send_secrets_and_variables")
+        tokens = data.get("send_write_tokens_to_workflows")
+        if secrets is True:
             return "error", "fork pull requests receive secrets and variables"
-        return "ok", "fork pull requests do not receive secrets"
+        if tokens is True:
+            return "error", "fork pull requests receive write tokens"
+        if not isinstance(secrets, bool) or not isinstance(tokens, bool):
+            return "warn", "the fork-PR secrets setting is incomplete; check it by hand"
+        return "ok", "fork pull requests receive no secrets and no write tokens"
 
 
 def _opened(pr: Any, head: str) -> OpenedPr:

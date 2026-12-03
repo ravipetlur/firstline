@@ -13,6 +13,7 @@ from contract.code_repo import REPO, spec
 
 from firstline.config import FixGitHubConfig
 from firstline.connectors.base import PermanentError, RetryableError
+from firstline.connectors.code.catalog import FixRepoSpec
 from firstline.connectors.code.fake import FakeCodeReader, FakeRepo
 from firstline.connectors.code.guarded import CodeLimits
 from firstline.connectors.github.code import GitHubCodeHost, SpliceError, splice
@@ -63,8 +64,11 @@ def test_splice_untouched_lines_keep_original_bytes_and_bom() -> None:
     out = splice(real, [H(4, ["last"], ["end"])])
     assert out.startswith(b"\xef\xbb\xbfx = 1\r\nbad = '\xff'\nmixed\r\r\n")
     assert out.endswith(b"end\r\n")  # added lines take the first line's ending
-    # a hunk on line 1 compares without the BOM
-    assert splice(real, [H(1, ["x = 1"], ["x = 2"])]).startswith(b"\xef\xbb\xbfx = 2\r\n")
+    # line 1 of a BOM file is never clean: refused
+    with pytest.raises(SpliceError):
+        splice(real, [H(1, ["x = 1"], ["x = 2"])])
+    # an insert before line 1 keeps the BOM first
+    assert splice(real, [H(1, [], ["z"])]).startswith(b"\xef\xbb\xbfz\r\nx = 1")
 
 
 def test_splice_mismatch_raises() -> None:
@@ -76,6 +80,11 @@ def test_splice_mismatch_raises() -> None:
         splice(b"a\nb\n", [H(5, [], ["y"])])
     with pytest.raises(SpliceError):
         splice(b"a\nb\nc\n", [H(1, ["a", "b"], ["x"]), H(2, ["b"], ["y"])])  # overlap
+
+
+def test_splice_refuses_replacement_char_lines() -> None:
+    with pytest.raises(SpliceError):
+        splice(b"ok\nbad = '\xff'\n", [H(2, ["bad = '\ufffd'"], ["x"])])
 
 
 def test_splice_create() -> None:
@@ -128,8 +137,19 @@ def _draft(files: list[FileChange] | None = None, *, repo: str = REPO) -> PullRe
     )
 
 
-def _host(reader=None) -> GitHubCodeHost:
-    return GitHubCodeHost.from_config(_cfg(), reader or _reader())
+def _spec(**kw: object) -> FixRepoSpec:
+    return FixRepoSpec(
+        github=UP,
+        fork=FORK,
+        image="img:1",
+        test_command=("pytest",),
+        **kw,  # type: ignore[arg-type]
+    )
+
+
+def _host(reader=None, **kw: object) -> GitHubCodeHost:
+    repos = {REPO: _spec(**kw)}
+    return GitHubCodeHost.from_config(_cfg(), reader or _reader(), fix_repos=repos)
 
 
 def _stub(router: respx.MockRouter, *, ref_status: int = 201) -> None:
@@ -444,6 +464,31 @@ def test_doctor_unreadable_setting_warns() -> None:
         )
 
 
+def test_doctor_private_check_off_skips_setting() -> None:
+    with respx.mock(assert_all_called=False) as router:
+        route = _private(router).respond(403, json={})
+        out = _host().doctor(UP, FORK, private_check=False)
+        assert not route.called
+        assert not any(s == "warn" for s, _ in out)
+
+
+@pytest.mark.parametrize(
+    ("body", "status"),
+    [
+        ({"send_secrets_and_variables": False, "send_write_tokens_to_workflows": True}, "error"),
+        ({"send_secrets_and_variables": False}, "warn"),
+        ({"send_secrets_and_variables": False, "send_write_tokens_to_workflows": "no"}, "warn"),
+        ({"send_secrets_and_variables": "no", "send_write_tokens_to_workflows": False}, "warn"),
+    ],
+)
+def test_doctor_write_tokens_setting(body: dict[str, object], status: str) -> None:
+    with respx.mock(assert_all_called=False) as router:
+        _private(router).respond(200, json=body)
+        out = _host().doctor(UP, FORK)
+        assert status in {s for s, _ in out}
+        assert "ok" != out[-1][0]
+
+
 def test_doctor_fork_unreachable_errors() -> None:
     with respx.mock(assert_all_called=False) as router:
         router.get(f"{API}/repos/{FORK}").respond(404, json={})
@@ -494,3 +539,105 @@ def test_real_values_on_untouched_lines_in_pr(tmp_path: Path) -> None:
         text = base64.b64decode(blob["content"]).decode()
         assert text == REAL_APP.replace("return 2", "return 20")
         assert 'OWNER = "ops@example.com"' in text
+
+
+# -- fix round 1 --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("status", [500, 429, 401, 404])
+def test_find_pr_failures_are_not_notsent(status: int) -> None:
+    with respx.mock(assert_all_called=False) as router:
+        router.get(f"{API}/repos/{UP}/pulls").respond(status, json={})
+        retryable = status in (500, 429)
+        with pytest.raises(RetryableError if retryable else PermanentError) as err:
+            _host().find_pr(_draft())
+        assert not isinstance(err.value, NotSentError)
+
+
+def test_find_pr_network_error_is_retryable() -> None:
+    with respx.mock(assert_all_called=False) as router:
+        router.get(f"{API}/repos/{UP}/pulls").mock(side_effect=httpx.ConnectError("x"))
+        with pytest.raises(RetryableError) as err:
+            _host().find_pr(_draft())
+        assert not isinstance(err.value, NotSentError)
+
+
+def test_find_pr_keeps_rate_limit_retry_after() -> None:
+    with respx.mock(assert_all_called=False) as router:
+        router.get(f"{API}/repos/{UP}/pulls").respond(403, headers={"retry-after": "30"}, json={})
+        with pytest.raises(RetryableError) as err:
+            _host().find_pr(_draft())
+        assert getattr(err.value, "retry_after", None) == 30.0
+
+
+@pytest.mark.parametrize(
+    ("action", "path"),
+    [
+        ("create", ".github/workflows/x.yml"),
+        ("modify", ".github/workflows/ci.yml"),
+        ("create", "package.json"),
+        ("modify", "run.sh/../src/app.py"),
+        ("create", ".env"),
+        ("create", "docs/readme.md"),  # outside paths=("src/**",)
+        ("create", "src/./x.py"),
+    ],
+)
+def test_path_policy_reapplied_with_zero_calls(action: str, path: str) -> None:
+    hunk = H(1, [], ["x"]) if action == "create" else H(1, ["a"], ["b"])
+    files = [FileChange(path=path, action=action, hunks=[hunk])]  # type: ignore[arg-type]
+    reader = _reader({"src/app.py": "a\n", ".github/workflows/ci.yml": "a\n"})
+    with respx.mock(assert_all_called=False) as router:
+        _stub(router)
+        with pytest.raises(NotSentError) as err:
+            _host(reader, paths=("src/**",)).open_draft_pr(_draft(files))
+        assert err.value.retryable is False
+        assert router.calls.call_count == 0
+        assert "x" != str(err.value)
+
+
+def test_manifest_allowed_when_repo_allows_it() -> None:
+    reader = _reader({"package.json": "a\n"})
+    files = [FileChange(path="package.json", action="modify", hunks=[H(1, ["a"], ["b"])])]
+    with respx.mock(assert_all_called=False) as router:
+        _stub(router)
+        _host(reader, allow_manifests=True).open_draft_pr(_draft(files))
+
+
+def test_unknown_repo_and_empty_change_not_sent() -> None:
+    with respx.mock(assert_all_called=False) as router:
+        _stub(router)
+        host = GitHubCodeHost.from_config(_cfg(), _reader(), fix_repos={})
+        with pytest.raises(NotSentError):
+            host.open_draft_pr(_draft())
+        with pytest.raises(NotSentError, match="empty change"):
+            _host().open_draft_pr(
+                _draft().model_copy(update={"change": Change(repo=REPO, base_commit=SHA, files=[])})
+            )
+        assert router.calls.call_count == 0
+
+
+def test_unexpected_prep_error_becomes_not_sent() -> None:
+    class Boom:
+        def real_paths(self, repo: str, commit: str) -> frozenset[str]:
+            raise OSError("disk")
+
+        def real_file(self, *a: object, **k: object) -> None:
+            raise OSError("disk")
+
+    host = GitHubCodeHost.from_config(_cfg(), Boom(), fix_repos={REPO: _spec()})  # type: ignore[arg-type]
+    with respx.mock(assert_all_called=False) as router:
+        _stub(router)
+        with pytest.raises(NotSentError, match="OSError") as err:
+            host.open_draft_pr(_draft())
+        assert err.value.retryable is False and router.calls.call_count == 0
+
+
+def test_unencodable_text_becomes_not_sent() -> None:
+    files = [
+        FileChange(path="src/app.py", action="modify", hunks=[H(2, ["b = 2"], ["b = \ud800"])])
+    ]
+    with respx.mock(assert_all_called=False) as router:
+        _stub(router)
+        with pytest.raises(NotSentError, match="UnicodeEncodeError"):
+            _host().open_draft_pr(_draft(files))
+        assert router.calls.call_count == 0
