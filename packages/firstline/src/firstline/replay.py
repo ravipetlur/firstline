@@ -19,6 +19,7 @@ from typing import Any, cast
 import yaml
 
 from firstline.agents.fake import FakeCodeAgent
+from firstline.agents.local.agent import LocalAgent
 from firstline.app import build_app
 from firstline.config import FirstlineConfig
 from firstline.connectors.base import SOURCES_WITHOUT_INTERNAL_NOTES
@@ -27,6 +28,8 @@ from firstline.connectors.code.fake import FakeCodeReader, FakeRepo
 from firstline.connectors.container_fake import FakeTestRunner
 from firstline.connectors.fake import FAKE_BOT_ID, FakeNotifier, FakeTicketSource
 from firstline.llm.fake import FakeProvider
+from firstline.llm.pricing import Pricing
+from firstline.ports.agent import CodeAgent
 from firstline.ports.tests import TestRun
 from firstline.safety.redact import RedactionError, Redactor
 from firstline.store import open_db
@@ -108,6 +111,18 @@ def fixture_test_runner(script: Path) -> FakeTestRunner:
     )
 
 
+def replay_agent(cfg: FirstlineConfig, script: Path) -> CodeAgent:
+    """The agent replay injects for the agent lanes: an explicit choice, never the default's.
+
+    Only a config file that itself sets `code_agent.backend: local` runs Firstline's own loop
+    (`LocalAgent` over the script's `agent_turns:`); every other config keeps the scripted
+    `FakeCodeAgent`, so the four older replays do not change when the default backend does.
+    """
+    if "code_agent" in cfg.model_fields_set and cfg.code_agent.backend == "local":
+        return LocalAgent(FakeProvider.from_yaml(script), Pricing.load(cfg.llm.pricing))
+    return FakeCodeAgent.from_yaml(script)
+
+
 def run_replay(
     cfg: FirstlineConfig,
     fixtures: Path,
@@ -120,7 +135,8 @@ def run_replay(
 
     With `lanes.investigate.enabled`, the investigate stage runs a scripted agent (the script's
     `investigate:` section) over `fixture_code_reader`: the pack's catalog, with each repo's
-    files read from the fixture directory next to the pack. No git, no network.
+    files read from the fixture directory next to the pack. No git, no network. The agent is
+    chosen by `replay_agent`: scripted results, or Firstline's own loop over scripted turns.
     """
     db_path = Path(db_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -133,7 +149,7 @@ def run_replay(
     cases = [owner[k].get_case(k) for k in keys]
     investigate = cfg.lanes.investigate.enabled
     fix = cfg.lanes.fix.enabled
-    agent = FakeCodeAgent.from_yaml(script) if investigate else None
+    agent = replay_agent(cfg, script) if investigate or fix else None
     app = build_app(
         cfg.model_copy(update={"store_path": db_path}),
         provider=FakeProvider.from_yaml(script),
@@ -147,7 +163,7 @@ def run_replay(
         redaction_secret=redaction_secret,
         backfill=True,  # fixtures are historical: replay is the offline backfill path
         rule_timeout_s=REPLAY_MATCH_TIMEOUT_S,
-        code_agent=agent,
+        code_agent=agent if investigate else None,
         code_reader=(
             fixture_code_reader(cfg.context_pack, redaction_secret=redaction_secret)
             if investigate
@@ -178,7 +194,9 @@ def run_replay(
         table=table,
         sources=sources,
         notifier=notifier,
-        fix_tool_errors=list(agent.tool_errors) if fix and agent is not None else [],
+        fix_tool_errors=(
+            list(agent.tool_errors) if fix and isinstance(agent, FakeCodeAgent) else []
+        ),
     )
 
 

@@ -23,7 +23,13 @@ uv run pyright
 uv run lint-imports
 uv run firstline replay evals/fixtures/tickets --config firstline.example.yaml \
     --script evals/fixtures/fake_responses.yaml
+uv run firstline replay evals/fixtures/github --config firstline.example.yaml \
+    --script evals/fixtures/github_responses.yaml
+uv run firstline replay evals/fixtures/tickets --config evals/fixtures/replay-investigate.yaml \
+    --script evals/fixtures/fake_responses.yaml
 uv run firstline replay evals/fixtures/tickets --config evals/fixtures/replay-fix.yaml \
+    --script evals/fixtures/fake_responses.yaml
+uv run firstline replay evals/fixtures/tickets --config evals/fixtures/replay-local.yaml \
     --script evals/fixtures/fake_responses.yaml
 ```
 
