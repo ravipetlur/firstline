@@ -11,7 +11,7 @@ import hmac
 import mimetypes
 import secrets
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from importlib import resources
@@ -44,6 +44,7 @@ from firstline.ui import db
 from firstline.ui.commands import Refused, change_mode, record_label, set_kill, whoami
 from firstline.ui.filters import age_tag, clock, short_rev, time_tag, usd
 from firstline.ui.kinds import kind_label, kind_short
+from firstline.ui.net import check_ui_tokens
 from firstline.ui.queries.autonomy import AutonomyRow, autonomy_rows
 from firstline.ui.queries.inbox import (
     InboxItem,
@@ -69,6 +70,7 @@ from firstline.ui.security import (
     SESSION_COOKIE,
     SecurityMiddleware,
     Signer,
+    match_user,
     read_form,
     sanitize_reviewer,
     session_cookie,
@@ -100,6 +102,7 @@ class UIContext:
     signer: Signer
     token: str | None
     default_reviewer: str
+    users: Mapping[str, str]
 
 
 def ctx(request: Request) -> UIContext:
@@ -228,6 +231,12 @@ def _reviewer(request: Request) -> str:
     return str(getattr(request.state, "reviewer", ""))
 
 
+def _user(request: Request) -> str | None:
+    """The verified `ui.users` name for this request, or None."""
+    user = getattr(request.state, "user", None)
+    return user if isinstance(user, str) and user else None
+
+
 def _receipt(session: ReviewSession, pending: int) -> str | None:
     """The receipt once the queue is empty and this session labelled something."""
     return receipt_text(session) if pending == 0 and session.reviewed else None
@@ -299,6 +308,7 @@ async def post_review(request: Request) -> Response:
     form = await read_form(request)
     c = ctx(request)
     reviewer = _reviewer(request)
+    user = _user(request)
     try:
         outbox_id = int(form.get("outbox_id", "").strip())
     except ValueError:
@@ -310,7 +320,14 @@ async def post_review(request: Request) -> Response:
 
     def write(conn: sqlite3.Connection) -> tuple[int, ReviewSession]:
         record_label(
-            conn, outbox_id=outbox_id, label=label, reason=reason, reviewer=reviewer, clock=c.clock
+            conn,
+            outbox_id=outbox_id,
+            label=label,
+            reason=reason,
+            reviewer=reviewer,
+            clock=c.clock,
+            cfg=c.cfg,
+            user=user,
         )
         return pending_count(conn), review_session(conn, reviewer, c.clock())
 
@@ -380,9 +397,10 @@ async def post_autonomy(request: Request) -> Response:
         raise HTTPException(400, "Pick one of off, shadow, suggest or auto.") from None
     c = ctx(request)
     reviewer = _reviewer(request)
+    user = _user(request)
 
     def write(conn: sqlite3.Connection) -> None:
-        change_mode(conn, c.cfg, kind=kind, target=target, reviewer=reviewer)
+        change_mode(conn, c.cfg, kind=kind, target=target, reviewer=reviewer, user=user)
 
     try:
         await db_call(request, write)
@@ -432,10 +450,15 @@ async def post_kill(request: Request) -> Response:
     return RedirectResponse(_referer_path(request), status_code=303)
 
 
+def _login_enabled(c: UIContext) -> bool:
+    """A login exists when there is a shared token or any named user."""
+    return c.token is not None or bool(c.users)
+
+
 async def login_page(request: Request) -> Response:
     c = ctx(request)
     target = safe_next(request.query_params.get("next"))
-    if c.token is None or request.state.session_auth:
+    if not _login_enabled(c) or request.state.session_auth:
         return RedirectResponse(target, status_code=303)
     return _page(
         request, "login.html", {"next": target, "error": None, "name": request.state.reviewer}
@@ -446,15 +469,18 @@ async def login_submit(request: Request) -> Response:
     c = ctx(request)
     form = await read_form(request)
     target = safe_next(form.get("next"))
-    if c.token is None:
+    if not _login_enabled(c):
         return RedirectResponse(target, status_code=303)
     sent = form.get("token", "").strip().encode()
-    if not sent or not hmac.compare_digest(sent, c.token.encode()):
+    user = match_user(c.users, sent) if sent else None
+    shared = c.token is not None and bool(sent) and hmac.compare_digest(sent, c.token.encode())
+    if user is None and not shared:
         context = {"next": target, "error": "Wrong token.", "name": form.get("name", "")}
         return _page(request, "login.html", context, status_code=401)
-    name = sanitize_reviewer(form.get("name") or c.default_reviewer)
+    # A user's token names them; only the shared token lets the person type a name.
+    name = user or sanitize_reviewer(form.get("name") or c.default_reviewer)
     response = RedirectResponse(target, status_code=303)
-    session_cookie(response, request, c.signer, name=name, auth=True)
+    session_cookie(response, request, c.signer, name=name, auth=True, user=user or "")
     return response
 
 
@@ -468,7 +494,10 @@ async def logout(request: Request) -> Response:
 
 
 async def set_reviewer(request: Request) -> Response:
-    """`POST /whoami` (`name`): keep a new reviewer name in the session."""
+    """`POST /whoami` (`name`): keep a new display name in the session.
+
+    The verified `user` is carried over unchanged (a named login keeps its own name).
+    """
     form = await read_form(request)
     try:
         name = whoami(form.get("name", ""))
@@ -476,7 +505,12 @@ async def set_reviewer(request: Request) -> Response:
         raise HTTPException(400, str(exc)) from exc
     response = RedirectResponse(HOME, status_code=303)
     session_cookie(
-        response, request, ctx(request).signer, name=name, auth=request.state.session_auth
+        response,
+        request,
+        ctx(request).signer,
+        name=name,
+        auth=request.state.session_auth,
+        user=_user(request) or "",
     )
     return response
 
@@ -546,22 +580,34 @@ def create_app(
     token: str | None = None,
     clock: Callable[[], datetime] = utcnow,
     secret: bytes | None = None,
+    users: Mapping[str, str] | None = None,
 ) -> Starlette:
     """The admin UI app. Migrates `db_path` once; `secret` defaults to a per-process random
     key, so sessions end when the server restarts.
 
+    `users` maps each `ui.users` name to its resolved login token.
+
     Raises `ValueError` for an empty or blank `token` (an env var set to ""): it would let
-    anyone log in with an empty field.
+    anyone log in with an empty field. The same goes for an empty user token, two users with
+    one token, or a user token equal to `token`.
     """
     if token is not None and not token.strip():
         raise ValueError("ui.auth_token resolved to an empty token; refusing to start")
+    named = {name: tok.strip() for name, tok in (users or {}).items()}
+    check_ui_tokens(token, named)
     db.ensure_schema(Path(db_path))
     signer = Signer(secret if secret is not None else secrets.token_bytes(32))
     reviewer = sanitize_reviewer(default_reviewer)
     app = Starlette(
         routes=routes(),
         middleware=[
-            Middleware(SecurityMiddleware, token=token, signer=signer, default_reviewer=reviewer)
+            Middleware(
+                SecurityMiddleware,
+                token=token,
+                signer=signer,
+                default_reviewer=reviewer,
+                users=named,
+            )
         ],
         exception_handlers={HTTPException: _http_error},
     )
@@ -573,6 +619,7 @@ def create_app(
         signer=signer,
         token=token,
         default_reviewer=reviewer,
+        users=named,
     )
     return app
 

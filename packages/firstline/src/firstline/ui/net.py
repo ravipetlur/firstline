@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
+from collections.abc import Mapping
 
 from firstline.config import REVIEWER_RE as REVIEWER_RE
 
@@ -40,3 +41,18 @@ def sanitize_reviewer(name: str) -> str:
     """Keep only `[A-Za-z0-9._-]`, at most 32 characters; `reviewer` when nothing is left."""
     cleaned = _NOT_REVIEWER_CHAR.sub("", name)[:_MAX_REVIEWER]
     return cleaned or DEFAULT_REVIEWER
+
+
+def check_ui_tokens(auth_token: str | None, users: Mapping[str, str]) -> None:
+    """Refuse empty user tokens, two users with one token, or a user token equal to the shared
+    one: each would let one secret log in as someone else. Messages name users, never tokens.
+    """
+    seen: dict[str, str] = {}
+    for name, token in users.items():
+        if not token.strip():
+            raise ValueError(f"ui.users.{name}: the login token is empty; refusing to start")
+        if auth_token is not None and token == auth_token:
+            raise ValueError(f"ui.users.{name} has the same token as ui.auth_token")
+        if token in seen:
+            raise ValueError(f"ui.users {seen[token]} and {name} share one login token")
+        seen[token] = name

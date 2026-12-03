@@ -2,6 +2,9 @@
 
 - Local mode (no token): every request's Host must be loopback, which blocks DNS rebinding.
 - Token mode: a signed session cookie from `/login`, or `Authorization: Bearer <token>`.
+- Named users (`ui.users`): a user's own token logs in as that person (the verified `user`);
+  the shared `auth_token` logs in as a self-declared reviewer with no `user`. Only a verified
+  `user` can approve fix specs (see `ui.commands.require_approver`).
 - Every POST: no `Sec-Fetch-Site: cross-site`, an `Origin` (if sent) matching `Host`, and a
   CSRF token (form `csrf` or header `X-CSRF-Token`) equal to the `fl_csrf` cookie, checked by
   `read_form`. Requests with a valid bearer token skip the CSRF token (browsers cannot send one
@@ -17,6 +20,7 @@ import hashlib
 import hmac
 import json
 import secrets
+from collections.abc import Mapping
 from typing import Literal, cast
 from urllib.parse import parse_qsl, quote, urlsplit
 
@@ -35,6 +39,7 @@ __all__ = [
     "SESSION_COOKIE",
     "SecurityMiddleware",
     "Signer",
+    "match_user",
     "read_form",
     "sanitize_reviewer",
     "session_cookie",
@@ -111,13 +116,35 @@ class Signer:
         return result
 
 
+def match_user(users: Mapping[str, str], sent: bytes) -> str | None:
+    """The user whose token is `sent`, else None.
+
+    Compares against every user's token in constant time per comparison and never exits
+    early, so timing does not reveal which names exist or which token was close.
+    """
+    found: str | None = None
+    for name, token in users.items():
+        if hmac.compare_digest(sent, token.encode()):
+            found = name
+    return found
+
+
 def session_cookie(
-    response: Response, request: Request, signer: Signer, *, name: str, auth: bool
+    response: Response,
+    request: Request,
+    signer: Signer,
+    *,
+    name: str,
+    auth: bool,
+    user: str = "",
 ) -> None:
-    """Set `fl_session` to the signed `{"name", "auth"}` for this reviewer."""
+    """Set `fl_session` to the signed `{"name", "auth", "user"}` for this reviewer.
+
+    `user` is the verified `ui.users` name, or empty for a shared-token or local session.
+    """
     response.set_cookie(
         SESSION_COOKIE,
-        signer.sign({"name": name, "auth": "1" if auth else "0"}),
+        signer.sign({"name": name, "auth": "1" if auth else "0", "user": user}),
         httponly=True,
         samesite="strict",
         path="/",
@@ -172,18 +199,26 @@ def _with_headers(response: Response) -> Response:
 class SecurityMiddleware(BaseHTTPMiddleware):
     """Host check, authentication, cross-site POST refusal, CSRF cookie, security headers.
 
-    Sets `request.state.reviewer` (bare name), `request.state.csrf` (the token pages embed),
+    Sets `request.state.reviewer` (bare name; a verified user's own name), `request.state.user`
+    (the verified `ui.users` name or None), `request.state.csrf` (the token pages embed),
     `request.state.bearer` (a valid bearer token was sent) and `request.state.session_auth`
     (the session cookie carries a login).
     """
 
     def __init__(
-        self, app: ASGIApp, *, token: str | None, signer: Signer, default_reviewer: str
+        self,
+        app: ASGIApp,
+        *,
+        token: str | None,
+        signer: Signer,
+        default_reviewer: str,
+        users: Mapping[str, str] | None = None,
     ) -> None:
         super().__init__(app)
         if token is not None and not token.strip():
             raise ValueError("ui auth token is empty; set it or run without one (localhost only)")
         self._token = token
+        self._users = dict(users or {})
         self._signer = signer
         self._default_reviewer = sanitize_reviewer(default_reviewer)
 
@@ -196,12 +231,18 @@ class SecurityMiddleware(BaseHTTPMiddleware):
         fresh_csrf = None if _valid_csrf(cookie) else secrets.token_urlsafe(32)
         csrf = fresh_csrf or cookie or ""
         session = self._session(request)
-        bearer = self._bearer_ok(request)
+        bearer, bearer_user = self._bearer(request)
         name = session.get("name", "") if session else ""
+        session_user = session.get("user", "") if session else ""
+        authed = bool(session and session.get("auth") == "1")
+        user = bearer_user or (session_user if authed and session_user in self._users else None)
         request.state.csrf = csrf
         request.state.bearer = bearer
-        request.state.session_auth = bool(session and session.get("auth") == "1")
-        request.state.reviewer = name if REVIEWER_RE.fullmatch(name) else self._default_reviewer
+        request.state.session_auth = authed
+        request.state.user = user
+        request.state.reviewer = user or (
+            name if REVIEWER_RE.fullmatch(name) else self._default_reviewer
+        )
 
         response = self._refusal(request, host_header)
         if response is None:
@@ -221,13 +262,15 @@ class SecurityMiddleware(BaseHTTPMiddleware):
         raw = request.cookies.get(SESSION_COOKIE)
         return self._signer.unsign(raw) if raw else None
 
-    def _bearer_ok(self, request: Request) -> bool:
-        if self._token is None:
-            return False
+    def _bearer(self, request: Request) -> tuple[bool, str | None]:
+        """Whether a valid bearer token was sent, and the user it names (None: shared token)."""
         scheme, _, value = request.headers.get("authorization", "").partition(" ")
-        if scheme.lower() != "bearer" or not value:
-            return False
-        return hmac.compare_digest(value.strip().encode(), self._token.encode())
+        sent = value.strip().encode()
+        if scheme.lower() != "bearer" or not sent:
+            return False, None
+        user = match_user(self._users, sent)
+        shared = self._token is not None and hmac.compare_digest(sent, self._token.encode())
+        return (user is not None or shared), user
 
     def _refusal(self, request: Request, host_header: str) -> Response | None:
         """The early response for a request that may not proceed, else None."""

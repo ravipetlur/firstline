@@ -7,7 +7,7 @@ own copy. Clients use base_url http://127.0.0.1 because local mode rejects any o
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime
 from pathlib import Path
 
@@ -17,7 +17,7 @@ from starlette.testclient import TestClient
 from firstline.app import resolve_paths
 from firstline.autonomy import ActionKind
 from firstline.clock import utcnow
-from firstline.config import FirstlineConfig, load_config
+from firstline.config import FirstlineConfig, SecretRef, load_config
 from firstline.replay import run_replay
 from firstline.store.db import iso
 from firstline.store.reviews import ReviewStore
@@ -81,7 +81,7 @@ def cfg() -> FirstlineConfig:
 
 @pytest.fixture
 def make_client(cfg: FirstlineConfig) -> Iterator[MakeClient]:
-    """`make_client(db_path, *, token=None, cfg=None, clock=None) -> TestClient`."""
+    """`make_client(db_path, *, token=None, cfg=None, clock=None, users=None) -> TestClient`."""
     clients: list[TestClient] = []
     default_cfg = cfg
 
@@ -91,6 +91,7 @@ def make_client(cfg: FirstlineConfig) -> Iterator[MakeClient]:
         token: str | None = None,
         cfg: FirstlineConfig | None = None,
         clock: Callable[[], datetime] | None = None,
+        users: Mapping[str, str] | None = None,
     ) -> TestClient:
         app = create_app(
             cfg or default_cfg,
@@ -99,6 +100,7 @@ def make_client(cfg: FirstlineConfig) -> Iterator[MakeClient]:
             token=token,
             clock=clock or utcnow,
             secret=TEST_SECRET,
+            users=users,
         )
         client = TestClient(app, base_url="http://127.0.0.1")
         clients.append(client)
@@ -155,6 +157,43 @@ def add_reviews() -> Callable[..., list[int]]:
                 store.add(cur.lastrowid, label, reviewer=reviewer, actor=f"ui:{reviewer}")
                 ids.append(cur.lastrowid)
             return ids
+        finally:
+            conn.close()
+
+    return add
+
+
+def approver_config(cfg: FirstlineConfig, *approvers: str) -> FirstlineConfig:
+    """`cfg` with `lanes.fix.approvers` set (and a `ui.users` entry for each)."""
+    fix = cfg.lanes.fix.model_copy(update={"approvers": list(approvers)})
+    users = {
+        name: cfg.ui.users.get(name, SecretRef(f"env:UI_{name.upper()}")) for name in approvers
+    }
+    return cfg.model_copy(
+        update={
+            "lanes": cfg.lanes.model_copy(update={"fix": fix}),
+            "ui": cfg.ui.model_copy(update={"users": users}),
+        }
+    )
+
+
+@pytest.fixture
+def add_draft_pr() -> Callable[[Path], int]:
+    """`add_draft_pr(db_path) -> outbox id` of a synthetic reviewable `draft_pr` proposal."""
+
+    def add(db_path: Path) -> int:
+        conn = connect(db_path)
+        try:
+            now = iso(utcnow())
+            cur = conn.execute(
+                "INSERT INTO outbox (run_id, kind, source, key, mode, outcome, payload_json,"
+                " created_at, updated_at) VALUES ('pr-run-1', 'draft_pr', 'fake', 'PR-1',"
+                " 'shadow', 'shadowed', '{}', ?, ?)",
+                (now, now),
+            )
+            conn.commit()
+            assert cur.lastrowid is not None
+            return cur.lastrowid
         finally:
             conn.close()
 

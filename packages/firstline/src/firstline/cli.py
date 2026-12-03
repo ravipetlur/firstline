@@ -834,7 +834,7 @@ def ui(
     """Serve the admin UI (needs the ui extra)."""
     import getpass
 
-    from firstline.ui.net import is_loopback, sanitize_reviewer
+    from firstline.ui.net import check_ui_tokens, is_loopback, sanitize_reviewer
 
     cfg = _load_or_exit(config)
     token: str | None = None
@@ -850,6 +850,18 @@ def ui(
     if token is None and not is_loopback(host):
         typer.echo(f"error: binding {host} needs ui.auth_token: env:NAME in the config")
         raise typer.Exit(2)
+    users: dict[str, str] = {}
+    for user_name, ref in cfg.ui.users.items():
+        try:
+            users[user_name] = ref.resolve(f"ui.users.{user_name}").strip()
+        except ConfigError as exc:
+            typer.echo(f"error: {exc}")
+            raise typer.Exit(1) from None
+    try:
+        check_ui_tokens(token, users)
+    except ValueError as exc:
+        typer.echo(f"error: {exc}")
+        raise typer.Exit(1) from None
     if db is not None and not db.exists():
         typer.echo(
             f"error: no database at {db} (create one with firstline replay --db {db}"
@@ -867,6 +879,7 @@ def ui(
         db_path=db_path,
         default_reviewer=sanitize_reviewer(reviewer or getpass.getuser()),
         token=token,
+        users=users,
     )
     typer.echo(f"Firstline UI: http://{host}:{port}  (database {db_path})")
     serve(web, host=host, port=port)

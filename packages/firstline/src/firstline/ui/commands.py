@@ -35,6 +35,17 @@ def whoami(name: str) -> str:
     return sanitize_reviewer(name)
 
 
+def require_approver(user: str | None, cfg: FirstlineConfig) -> str:
+    """The verified `user` when they are a fix approver (`lanes.fix.approvers`).
+
+    Raises `Refused` for a shared-token or local session (no user) and for a named user who
+    is not an approver.
+    """
+    if user is None or user not in cfg.lanes.fix.approvers:
+        raise Refused("Only a named fix approver can do this.")
+    return user
+
+
 def record_label(
     conn: sqlite3.Connection,
     *,
@@ -43,11 +54,18 @@ def record_label(
     reason: str | None,
     reviewer: str,
     clock: Callable[[], datetime],
+    cfg: FirstlineConfig,
+    user: str | None = None,
 ) -> None:
     """Label a proposal `useful` or `wrong` (audited as `review.label` by `ui:<reviewer>`).
 
-    Raises `Refused` when the proposal is gone, is not reviewable, or the input is invalid.
+    A `draft_pr` proposal can only be labelled by a verified fix approver (`user`).
+    Raises `Refused` when the proposal is gone, is not reviewable, the input is invalid, or
+    the caller may not label a `draft_pr` proposal.
     """
+    row = conn.execute("SELECT kind FROM outbox WHERE id=?", (outbox_id,)).fetchone()
+    if row is not None and row["kind"] == ActionKind.DRAFT_PR.value:
+        reviewer = require_approver(user, cfg)
     try:
         ReviewStore(conn, clock=clock).add(
             outbox_id, label, reviewer=reviewer, reason=reason, actor=f"ui:{reviewer}"
@@ -65,12 +83,16 @@ def change_mode(
     kind: ActionKind,
     target: Mode,
     reviewer: str,
+    user: str | None = None,
 ) -> None:
     """Set one kind's mode (audited as `autonomy.set` by `ui:<reviewer>`, with the evidence).
 
+    Changing `draft_pr` is approver-only: `user` must be a verified fix approver.
     Raises `Refused` above the kind's cap, or for `auto` without evidence that clears the bar.
     Evidence is read on this connection just before the write.
     """
+    if kind == ActionKind.DRAFT_PR:
+        reviewer = require_approver(user, cfg)
     with transaction(conn):  # the gate and the write see the same evidence, and land together
         evidence = gather_evidence(conn, cfg.promotion.bars)[kind]
         blocker = promotion_blocker(kind, target, evidence)

@@ -166,3 +166,62 @@ def test_replay_keeps_db(tmp_path: Path) -> None:
     again = CliRunner().invoke(app, args, env=env)
     assert again.exit_code == 1
     assert f"error: {db} exists" in again.output
+
+
+def _users_ui() -> dict[str, Any]:
+    return {
+        "auth_token": "env:FL_UI_TOKEN",
+        "users": {"maya": "env:FL_UI_MAYA", "sam": "env:FL_UI_SAM"},
+    }
+
+
+def test_ui_passes_resolved_user_tokens(
+    tmp_path: Path, calls: Calls, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FL_UI_TOKEN", "shared-token-value")
+    monkeypatch.setenv("FL_UI_MAYA", " maya-token-value\n")
+    monkeypatch.setenv("FL_UI_SAM", "sam-token-value")
+    cfg = make_config(tmp_path, ui=_users_ui())
+    result = CliRunner().invoke(app, ["ui", "--config", str(cfg)])
+    assert result.exit_code == 0, result.output
+    assert calls.app_kwargs["users"] == {"maya": "maya-token-value", "sam": "sam-token-value"}
+    assert "maya-token-value" not in result.output
+
+
+@pytest.mark.parametrize(
+    ("maya", "sam", "needle"),
+    [
+        ("dup-token-value", "dup-token-value", "maya and sam"),
+        ("shared-token-value", "sam-token-value", "ui.auth_token"),
+        ("   ", "sam-token-value", "empty"),
+    ],
+)
+def test_ui_refuses_clashing_user_tokens(
+    tmp_path: Path,
+    calls: Calls,
+    monkeypatch: pytest.MonkeyPatch,
+    maya: str,
+    sam: str,
+    needle: str,
+) -> None:
+    monkeypatch.setenv("FL_UI_TOKEN", "shared-token-value")
+    monkeypatch.setenv("FL_UI_MAYA", maya)
+    monkeypatch.setenv("FL_UI_SAM", sam)
+    cfg = make_config(tmp_path, ui=_users_ui())
+    result = CliRunner().invoke(app, ["ui", "--config", str(cfg)])
+    assert result.exit_code == 1
+    assert needle in result.output
+    assert "token-value" not in result.output
+    assert calls.serve_kwargs is None
+
+
+def test_ui_missing_user_token_env(
+    tmp_path: Path, calls: Calls, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FL_UI_TOKEN", "shared-token-value")
+    monkeypatch.setenv("FL_UI_MAYA", "maya-token-value")
+    monkeypatch.delenv("FL_UI_SAM", raising=False)
+    cfg = make_config(tmp_path, ui=_users_ui())
+    result = CliRunner().invoke(app, ["ui", "--config", str(cfg)])
+    assert result.exit_code == 1
+    assert "FL_UI_SAM" in result.output
