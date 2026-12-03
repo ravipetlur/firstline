@@ -624,15 +624,21 @@ class _Run[R: AgentRunInfo]:
         self, runner: ToolRunner, args: Mapping[str, object]
     ) -> tuple[str, bool, str | None]:
         """Run a long tool on a worker thread. A stop or the wall-clock limit does not abandon
-        it: it is waited out (it stops on its own once its stop event is set)."""
+        it: it is waited out (it stops on its own once its stop event is set).
+
+        The checkpoint runs on every tick until it says stop, even past the wall-clock limit:
+        it keeps the lease and is what sets the tools' stop event (the job's wrapper), so a
+        tool past the limit is still stopped by a lost lease or the kill switch. Once it has
+        said stop, it is not run again. The run ends with the first reason seen."""
         done, box = _start(lambda: runner(args))
         stopped: str | None = None
+        checkpoint_stopped = False
         while not done.wait(self._interval):
-            if stopped is None:
-                if not _keep_going(self._checkpoint):
-                    stopped = _STOPPED
-                elif self._clock() >= self._deadline:
-                    stopped = _WALL
+            if not checkpoint_stopped and not _keep_going(self._checkpoint):
+                checkpoint_stopped = True
+                stopped = stopped or _STOPPED
+            elif stopped is None and self._clock() >= self._deadline:
+                stopped = _WALL
         error = box.error
         if error is None:
             return cast(str, box.value), False, stopped
