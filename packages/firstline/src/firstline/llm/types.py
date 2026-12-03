@@ -90,7 +90,23 @@ class LLMRefusal(Exception):
 
 
 class LLMRetryable(Exception):
-    """Transient provider failure (rate limit, overload, timeout)."""
+    """Transient provider failure (rate limit, overload, timeout).
+
+    `maybe_billed` is False when the failure provably happened before the provider accepted
+    the request (a refused connection, a 429), so no cost can have been incurred.
+    """
+
+    def __init__(self, message: str = "", *, maybe_billed: bool = True) -> None:
+        super().__init__(message)
+        self.maybe_billed = maybe_billed
+
+
+class LLMRejected(Exception):
+    """The provider rejected the request itself (a 4xx that retrying cannot fix)."""
+
+    def __init__(self, status: int, message: str = "") -> None:
+        super().__init__(message or f"provider rejected the request ({status})")
+        self.status = status
 
 
 class LLMOutputInvalid(Exception):
