@@ -1,7 +1,9 @@
 """Writeback: the only code allowed to call write methods on connectors.
 
 Every submit re-checks, in order: scrub, autonomy mode (kill switch read now), the job's
-fencing token, and the ticket revision. A note (internal or investigation) for a source with
+fencing token, and the ticket revision. A draft PR has no revision re-hash (a ticket edit after
+approval does not cancel it); it checks instead that its spec is built, that its targets match
+the configured repo, and the repo's daily cap. A note (internal or investigation) for a source with
 no internal-note path (public comments only, such as GitHub) is refused right after the intent
 row. Every outcome lands in the outbox and the audit log. Anything unexpected fails closed.
 """
@@ -265,7 +267,12 @@ class Writeback:
         # (3) intent
         row_id = self._insert(proposal, mode, "intent", proposal.model_dump(mode="json"))
 
-        if proposal.kind == ActionKind.DRAFT_PR and not self._link_spec(row_id, proposal):
+        # An approved suggestion's resubmission leaves the spec pointing at the approved row.
+        if (
+            proposal.kind == ActionKind.DRAFT_PR
+            and "suggested_outbox_id" not in proposal.payload
+            and not self._link_spec(row_id, proposal)
+        ):
             return self._done(row_id, proposal, WriteOutcome.REFUSED_NOT_APPROVED)
 
         # (3b) a public-only source (GitHub) never receives a note of any kind (internal or
@@ -279,15 +286,19 @@ class Writeback:
 
         # (4) nothing leaves the system below AUTO; a draft PR also goes out in SUGGEST mode
         # once a current approver has approved the suggested row
-        if mode != Mode.AUTO and not self._approved_suggestion(mode, proposal):
-            return self._done(row_id, proposal, _MODE_OUTCOME[mode])
+        if mode != Mode.AUTO:
+            approval = self._approved_suggestion(mode, proposal)
+            if approval == "refused":
+                return self._done(row_id, proposal, WriteOutcome.REFUSED_NOT_APPROVED)
+            if approval != "approved":
+                return self._done(row_id, proposal, _MODE_OUTCOME[mode])
 
         try:
             return self._write(proposal, job, row_id)
         except BaseException as exc:
             try:
                 # A post-claim failure was already recorded as 'uncertain'; keep it.
-                if self._row_outcome(row_id) != WriteOutcome.UNCERTAIN.value:
+                if self._row_outcome(row_id) not in (WriteOutcome.UNCERTAIN.value, "error"):
                     self._finish(row_id, proposal, "error", error=_short(exc))
             except Exception:
                 log.exception("could not record writeback error for outbox row %s", row_id)
@@ -375,17 +386,24 @@ class Writeback:
         log.error("could not link fix spec %s to outbox row %s", spec.id, row_id)
         return False
 
-    def _approved_suggestion(self, mode: Mode, proposal: ActionProposal) -> bool:
-        """A suggest-mode resubmission of an approved suggestion: the approver recorded
-        against the suggested row must still be on the configured list."""
-        if mode != Mode.SUGGEST or proposal.kind != ActionKind.DRAFT_PR or self._fixes is None:
-            return False
+    def _approved_suggestion(self, mode: Mode, proposal: ActionProposal) -> str:
+        """A suggest-mode resubmission of an approved suggestion. "approved": the approver on
+        the suggested row is still configured and the draft is exactly the suggested one.
+        "refused": the row is this ticket's but its state or the draft differs. "none":
+        anything else (no approval to act on)."""
+        if (
+            mode != Mode.SUGGEST
+            or proposal.kind != ActionKind.DRAFT_PR
+            or proposal.pr is None
+            or self._fixes is None
+        ):
+            return "none"
         raw = proposal.payload.get("suggested_outbox_id", "")
-        if not raw.isdigit():
-            return False
+        if not raw.isascii() or not raw.isdecimal():
+            return "none"
         suggested = self._conn.execute(
-            "SELECT 1 FROM outbox WHERE id=? AND kind=? AND source=? AND key=?"
-            " AND json_extract(payload_json, '$.revision')=?",
+            "SELECT outcome, payload_json FROM outbox WHERE id=? AND kind=? AND source=?"
+            " AND key=? AND json_extract(payload_json, '$.revision')=?",
             (
                 int(raw),
                 ActionKind.DRAFT_PR.value,
@@ -395,16 +413,25 @@ class Writeback:
             ),
         ).fetchone()
         if suggested is None:
-            return False
+            return "none"
         approver = self._fixes.pr_approver(int(raw))
-        return approver is not None and approver in self._approvers
+        if approver is None or approver not in self._approvers:
+            return "none"
+        stored = json.loads(suggested["payload_json"]).get("pr")
+        if suggested["outcome"] != WriteOutcome.SUGGESTED.value:
+            return "refused"
+        if stored != proposal.pr.model_dump(mode="json"):
+            return "refused"
+        return "approved"
 
-    def _written_today(self, repo: str) -> int:
+    def _sent_today(self, row_id: int, repo: str) -> int:
+        """Draft PRs that were, or may have been, sent today for the repo (other rows)."""
         start = self._clock().astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
         row = self._conn.execute(
-            "SELECT COUNT(*) AS n FROM outbox WHERE kind=? AND outcome='written'"
+            "SELECT COUNT(*) AS n FROM outbox WHERE id != ? AND kind=?"
+            " AND outcome IN ('written', 'posting', 'uncertain')"
             " AND json_extract(payload_json, '$.pr.repo')=? AND updated_at >= ?",
-            (ActionKind.DRAFT_PR.value, repo, iso(start)),
+            (row_id, ActionKind.DRAFT_PR.value, repo, iso(start)),
         ).fetchone()
         return int(row["n"])
 
@@ -420,11 +447,18 @@ class Writeback:
         repo = self._fix_repos.get(draft.repo)
         if repo is None:
             return self._done(row_id, proposal, WriteOutcome.REFUSED_UNSUPPORTED)
-        if self._written_today(draft.repo) >= repo.daily_pr_cap:
-            return self._done(row_id, proposal, WriteOutcome.REFUSED_CAP)
+        # The draft must target what the spec and the config say, whatever the proposal claims.
+        if (
+            draft.repo != spec.repo
+            or draft.upstream.casefold() != repo.github.casefold()
+            or draft.fork.casefold() != repo.fork.casefold()
+        ):
+            return self._done(row_id, proposal, WriteOutcome.REFUSED_NOT_APPROVED)
 
-        prior = self._claim_posting(row_id, proposal)
+        prior = self._claim_posting(row_id, proposal, cap=(draft.repo, repo.daily_pr_cap))
         if prior is not None:
+            if prior[0] == WriteOutcome.ALREADY_WRITTEN:
+                return self._opened(row_id, proposal, spec.id, prior[0], prior[1] or "")
             return self._done(row_id, proposal, prior[0], prior[1])
 
         existing = self._code_host.find_pr(draft)
@@ -488,11 +522,13 @@ class Writeback:
             log.exception("could not trip the kill switch after outbox row %s", row_id)
 
     def _claim_posting(
-        self, row_id: int, proposal: ActionProposal
+        self, row_id: int, proposal: ActionProposal, *, cap: tuple[str, int] | None = None
     ) -> tuple[WriteOutcome, str | None] | None:
         """Write-ahead: mark this row 'posting' (committed) and look for an earlier attempt
-        at the same (kind, source, key, revision, stage). Returns the outcome to report instead of
-        posting, or None when this row may post."""
+        at the same (kind, source, key, revision, stage). With `cap` (repo, limit), a draft PR
+        is also refused when the repo already has that many sent-or-maybe-sent today; the count
+        shares this transaction so concurrent submitters cannot both pass. Returns the outcome
+        to report instead of posting, or None when this row may post."""
         with transaction(self._conn):
             self._update_outbox(row_id, "posting", None)
             # A draft PR is deduped across stages: one PR per (source, key, revision).
@@ -511,9 +547,11 @@ class Writeback:
                     proposal.revision,
                 ),
             ).fetchall()
-        for r in rows:
-            if r["outcome"] == "written":
-                return WriteOutcome.ALREADY_WRITTEN, r["external_id"]
-        if rows:
-            return WriteOutcome.UNCERTAIN, None
+            for r in rows:
+                if r["outcome"] == "written":
+                    return WriteOutcome.ALREADY_WRITTEN, r["external_id"]
+            if rows:
+                return WriteOutcome.UNCERTAIN, None
+            if cap is not None and self._sent_today(row_id, cap[0]) >= cap[1]:
+                return WriteOutcome.REFUSED_CAP, None
         return None

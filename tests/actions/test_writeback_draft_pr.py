@@ -73,8 +73,9 @@ def _draft(
     )
 
 
-def _fix_repo() -> FixRepoSpec:
+def _fix_repo(cap: int = 3) -> FixRepoSpec:
     return FixRepoSpec(
+        daily_pr_cap=cap,
         github="acme/web",
         fork="firstline-bot/web",
         image="example.com/acme/test:1",
@@ -91,6 +92,7 @@ class Env:
         spec_status: FixStatus | None = FixStatus.BUILT,
         code_host: bool = True,
         repos: bool = True,
+        cap: int = 3,
     ) -> None:
         self.conn: sqlite3.Connection = open_db(":memory:")
         self.settings = SettingsStore(self.conn, clock=lambda: NOW)
@@ -136,7 +138,7 @@ class Env:
             allowed_hosts=frozenset({"example.com"}),
             clock=lambda: NOW,
             code_host=self.host if code_host else None,
-            fix_repos={REPO: _fix_repo()} if repos else {},
+            fix_repos={REPO: _fix_repo(cap)} if repos else {},
             fixes=self.fixes,
             approvers=approvers,
         )
@@ -225,14 +227,129 @@ def test_draft_pr_suggest_removed_approver_refused() -> None:
     assert env.spec().status is FixStatus.BUILT
 
 
-def test_draft_pr_suggest_ignores_a_row_of_another_ticket_or_a_bad_id() -> None:
+def _approved_row(env: Env, *, key: str = KEY, revision: str | None = None) -> int:
+    """An approved suggested draft_pr row, optionally for another ticket or revision."""
+    other = env.proposal().model_copy(update={"key": key, "revision": revision or env.revision})
+    cur = env.conn.execute(
+        "INSERT INTO outbox (kind, source, key, outcome, payload_json) VALUES"
+        " ('draft_pr', 'fake', ?, 'suggested', ?)",
+        (key, other.model_dump_json()),
+    )
+    assert cur.lastrowid is not None
+    spec = env.fixes.add(
+        source="fake",
+        key=key,
+        revision=other.revision,
+        run_id="r9",
+        repo=REPO,
+        status=FixStatus.BUILT,
+        spec={},
+    )
+    env.fixes.set_outbox(spec, cur.lastrowid)
+    env.fixes.approve_pr(cur.lastrowid, "maya", env.queue)
+    return cur.lastrowid
+
+
+def test_draft_pr_suggest_ignores_rows_of_another_ticket_or_revision_or_bad_id() -> None:
     env = Env(Mode.SUGGEST)
-    _suggest_then_approve(env)
-    for bad in ("999", "abc", ""):
+    ids = [
+        str(_approved_row(env, key="SUP-2")),
+        str(_approved_row(env, revision="other-revision")),
+        "999",
+        "abc",
+        "",
+        "\u0661",  # a non-ASCII digit
+    ]
+    for bad in ids:
+        env.conn.execute("DELETE FROM jobs WHERE stage='fix_pr' AND key=?", (KEY,))
         out = env.wb.submit(env.proposal(suggested_outbox_id=bad), job=env.job("fix_pr"))
-        assert out == WriteOutcome.SUGGESTED
-        env.conn.execute("DELETE FROM jobs WHERE stage='fix_pr'")
+        assert out == WriteOutcome.SUGGESTED, bad
     assert env.host.opened == []
+
+
+def test_draft_pr_suggest_changed_content_under_an_approval_refused() -> None:
+    env = Env(Mode.SUGGEST)
+    oid = _suggest_then_approve(env)
+    for changed in (
+        _draft(body="A different body"),
+        _draft().model_copy(
+            update={
+                "change": _draft().change.model_copy(
+                    update={"files": [FileChange(path="src/b.py", action="create", hunks=[])]}
+                )
+            }
+        ),
+    ):
+        env.conn.execute("DELETE FROM jobs WHERE stage='fix_pr'")
+        p = env.proposal(changed, suggested_outbox_id=str(oid))
+        assert env.wb.submit(p, job=env.job("fix_pr")) == WriteOutcome.REFUSED_NOT_APPROVED
+    assert env.host.opened == []
+
+
+def test_draft_pr_suggest_resubmission_after_retryable_error_still_opens() -> None:
+    env = Env(Mode.SUGGEST)
+    oid = _suggest_then_approve(env)
+    env.host.fail = NotSentError("rate limited", retryable=True)
+    job = env.job("fix_pr")
+    with pytest.raises(RetryableError):
+        env.wb.submit(env.proposal(suggested_outbox_id=str(oid)), job=job)
+    assert env.spec().outbox_id == oid  # still the approved row
+    env.host.fail = None
+    again = env.proposal(suggested_outbox_id=str(env.spec().outbox_id))
+    assert env.wb.submit(again, job=job) == WriteOutcome.WRITTEN
+    assert env.spec().status is FixStatus.OPENED
+
+
+def test_draft_pr_wrong_targets_refused() -> None:
+    for update in (
+        {"upstream": "evil/web"},
+        {"fork": "someone/web"},
+        {"repo": "other"},
+    ):
+        env = Env()
+        if "repo" in update:
+            env.wb._fix_repos = {"other": _fix_repo(), REPO: _fix_repo()}  # type: ignore[attr-defined]
+        p = env.proposal(_draft().model_copy(update=update))
+        assert env.wb.submit(p, job=env.job()) == WriteOutcome.REFUSED_NOT_APPROVED, update
+        assert env.host.opened == []
+
+
+def test_draft_pr_targets_match_case_insensitively() -> None:
+    env = Env()
+    p = env.proposal(_draft().model_copy(update={"upstream": "ACME/Web"}))
+    assert env.wb.submit(p, job=env.job()) == WriteOutcome.WRITTEN
+
+
+def test_draft_pr_retry_after_crash_marks_spec_opened_and_not_capped() -> None:
+    env = Env(cap=1)
+    job = env.job()
+    assert env.wb.submit(env.proposal(), job=job) == WriteOutcome.WRITTEN
+    # simulate a crash between the written row and the spec transition
+    env.fixes.transition(env.spec().id, FixStatus.BUILT, expect={FixStatus.OPENED})
+    assert env.wb.submit(env.proposal(), job=job) == WriteOutcome.ALREADY_WRITTEN
+    assert env.spec().status is FixStatus.OPENED
+    assert len(env.host.opened) == 1
+
+
+def test_draft_pr_uncertain_and_posting_rows_count_toward_the_cap() -> None:
+    env = Env()
+    for i, outcome in enumerate(("uncertain", "posting", "written")):
+        env.conn.execute(
+            "INSERT INTO outbox (kind, source, key, outcome, payload_json, created_at, updated_at)"
+            " VALUES ('draft_pr', 'fake', ?, ?, '{\"pr\": {\"repo\": \"web\"}}', ?, ?)",
+            (f"OLD-{i}", outcome, "2026-12-03T01:00:00.000000Z", "2026-12-03T01:00:00.000000Z"),
+        )
+    assert env.wb.submit(env.proposal(), job=env.job()) == WriteOutcome.REFUSED_CAP
+    assert env.host.opened == []
+
+
+def test_draft_pr_not_sent_error_audited_once() -> None:
+    env = Env()
+    env.host.fail = NotSentError("fork missing")
+    with pytest.raises(PermanentError):
+        env.wb.submit(env.proposal(), job=env.job())
+    n = env.conn.execute("SELECT COUNT(*) AS n FROM audit WHERE event='writeback.outcome'")
+    assert n.fetchone()["n"] == 1
 
 
 def test_draft_pr_daily_cap() -> None:
