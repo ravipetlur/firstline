@@ -306,6 +306,7 @@ def test_doctor_investigate_key_hint_follows_llm_api_key(tmp_path: Path) -> None
         )
     )
     _enable_investigate(cfg)
+    _use_claude_sdk(cfg)
     code, out = invoke("doctor", "--config", str(cfg), "--offline")
     assert code == 1, out
     assert "investigate: needs an Anthropic key (set MAIN_ANTHROPIC_KEY" in out
@@ -344,6 +345,7 @@ def _invoke_with_key(*args: str) -> tuple[int, str]:
 def _investigate_cfg_file(tmp_path: Path) -> Path:
     cfg = init_dir(tmp_path)
     _enable_investigate(cfg)
+    _use_claude_sdk(cfg)
     (tmp_path / "repo").mkdir()
     # A local file:/// remote: valid for the code catalog, so doctor's code check passes.
     (tmp_path / "context-packs" / "example-saas" / "repos.yaml").write_text(
@@ -453,7 +455,7 @@ def test_doctor_investigate_sdk_not_installed(
     monkeypatch.setitem(sys.modules, "firstline.agents.claude_sdk", None)
     code, out = _invoke_with_key("doctor", "--config", str(cfg), "--offline")
     assert code == 1, out
-    assert "investigate: claude-agent-sdk not installed (uv sync --extra investigate)" in out
+    assert "investigate: claude-agent-sdk not installed (uv sync --extra claude-sdk)" in out
 
 
 def test_doctor_investigate_unpriced_model_is_an_error(
@@ -461,6 +463,7 @@ def test_doctor_investigate_unpriced_model_is_an_error(
 ) -> None:
     cfg = init_dir(tmp_path)
     _enable_investigate(cfg, "    model: no-such-model\n")
+    _use_claude_sdk(cfg)
     _patch_sdk(monkeypatch)
     code, out = _invoke_with_key("doctor", "--config", str(cfg), "--offline")
     assert code == 1, out
