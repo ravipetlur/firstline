@@ -9,17 +9,77 @@ usage available on invalid output so the gateway can settle the call. `betas` an
 real SDK parameters (no `extra_body`). We never send `tool_choice` (forced tool choice is a 400 on
 Opus 5.5) or `thinking` (adaptive by default). The client is built with `max_retries=0`; the
 engine owns retries.
+
+Tool calling (`converse`) makes the same `beta.messages.create` call, with the same
+`betas=["server-side-fallback-2026-07-01"]` and `fallbacks="default"`, plus:
+
+- `tools`: one `BetaToolParam` per tool, `{"name", "description", "input_schema"}`. A strict tool
+  adds `"strict": True`, and its schema comes from `anthropic.transform_schema` (it closes every
+  object and moves keywords strict mode lacks, such as `minLength` and `maximum`, into the
+  description). A non-strict tool sends its schema as given, without `strict`.
+- `output_config={"effort": effort}`: all five levels pass through
+  (`BetaOutputConfigParam.effort` is `low | medium | high | xhigh | max`).
+- `cache_control={"type": "ephemeral"}` at the top level (automatic prompt caching: every turn
+  resends a growing prefix).
+- `timeout=req.timeout_s`, the SDK's per-request override; the client's 120 s default applies
+  only to `complete` and `count_tokens`.
+- No `tool_choice`, `thinking` or `disable_parallel_tool_use`.
+
+Messages: a `UserTurn` is `{"role": "user", "content": text}`. An `AssistantTurn` is
+`{"role": "assistant", "content": blocks}`, where `blocks` are the response's content blocks as
+`block.to_dict(mode="json", warnings=False)`: the fields the API sent, under their API names,
+which is what `BetaMessage.to_param()` sends back. Thinking, `redacted_thinking` and `fallback`
+blocks go back unchanged and in place. A non-streaming response leaves out a declined partial
+entirely, so its content needs none of the omissions the echo rule asks for after a streamed
+mid-output fallback. A turn with no content is not sent (the API rejects an empty assistant
+message, and two user messages in a row are one turn). A `ToolResultsTurn` is one user message
+of `tool_result` blocks (`tool_use_id`, `content`, `is_error`) in call order, then the note as a
+`text` block.
+
+Response: the `text` blocks give the turn's text and the `tool_use` blocks (`id`, `name`,
+`input`) its calls. `stop_reason` maps `tool_use` and `end_turn` to themselves,
+`max_tokens` and `model_context_window_exceeded` to `max_tokens`, and anything else to `other`;
+`refusal` raises `LLMRefusal`. At `max_tokens`, a `tool_use` block that ends the content was cut
+off (its `input` may still parse as a valid but partial object), so it comes back as a
+`ToolCall` with an error and no arguments. Usage: when a fallback served the response (a
+`fallback_message` entry in `usage.iterations`), top-level `usage` covers only the serving
+attempt, so the iterations are summed per `model` (an entry without a model ran on the requested
+model). Otherwise the top-level `usage` is reported under `message.model`, as `complete` does.
+
+Errors: an `APIStatusError` with status 429 or 5xx (`RateLimitError`, `InternalServerError`,
+529 overloaded) raises `LLMRetryable(maybe_billed=False)`, and any other 4xx raises
+`LLMRejected(status)`; `APIConnectionError` (which includes `APITimeoutError`) raises
+`LLMRetryable(maybe_billed=True)`. Their messages carry the exception's type name only, and the
+vendor exception is not chained, so vendor text (which can echo the request) never reaches a log.
+
+`model_available` calls `models.retrieve(model)` (`GET /v1/models/{model_id}`): a model gives
+True, `NotFoundError` False, and any other `APIError` None.
 """
 
 from __future__ import annotations
 
-from typing import Any
+import json
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any, Literal, cast
 
 import anthropic
 
+from firstline.llm.converse import (
+    AssistantTurn,
+    ConverseRequest,
+    ConverseResponse,
+    ModelUsage,
+    ToolCall,
+    ToolResultsTurn,
+    ToolSpec,
+    Turn,
+    UserTurn,
+)
 from firstline.llm.types import (
     LLMOutputInvalid,
     LLMRefusal,
+    LLMRejected,
     LLMRequest,
     LLMResponse,
     LLMRetryable,
@@ -34,6 +94,15 @@ _RETRYABLE = (
     anthropic.InternalServerError,
     anthropic.APIConnectionError,  # includes APITimeoutError
 )
+_Stop = Literal["tool_use", "end_turn", "max_tokens", "other"]
+_STOPS: dict[str, _Stop] = {
+    "tool_use": "tool_use",
+    "end_turn": "end_turn",
+    "max_tokens": "max_tokens",
+    "model_context_window_exceeded": "max_tokens",
+}
+_CUT_OFF = "the call was cut off at the output token limit"
+_NOT_OBJECT = "the call's arguments are not an object"
 
 
 def _usage(raw: Any) -> Usage:
@@ -42,6 +111,115 @@ def _usage(raw: Any) -> Usage:
         output_tokens=raw.output_tokens or 0,
         cache_read_tokens=getattr(raw, "cache_read_input_tokens", None) or 0,
         cache_write_tokens=getattr(raw, "cache_creation_input_tokens", None) or 0,
+    )
+
+
+@dataclass(frozen=True)
+class _Replay:
+    """A response's content blocks as JSON, sent back unchanged on the next request."""
+
+    content_json: str
+
+
+def _tool_param(spec: ToolSpec) -> dict[str, Any]:
+    if spec.strict:
+        source = spec.input_model or dict(spec.input_schema or {})
+        return {
+            "name": spec.name,
+            "description": spec.description,
+            "input_schema": anthropic.transform_schema(source),
+            "strict": True,
+        }
+    if spec.input_model is not None:
+        schema: dict[str, Any] = spec.input_model.model_json_schema()
+    else:
+        schema = dict(spec.input_schema or {})
+    return {"name": spec.name, "description": spec.description, "input_schema": schema}
+
+
+def _assistant_content(turn: AssistantTurn) -> list[Any]:
+    if isinstance(turn.state, _Replay):
+        return json.loads(turn.state.content_json)
+    # A turn this adapter did not make: rebuild it from the neutral fields.
+    blocks: list[Any] = [{"type": "text", "text": turn.text}] if turn.text else []
+    for call in turn.tool_calls:
+        args = dict(call.arguments) if call.arguments is not None else {}
+        blocks.append({"type": "tool_use", "id": call.id, "name": call.name, "input": args})
+    return blocks
+
+
+def _messages(turns: Sequence[Turn]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for turn in turns:
+        if isinstance(turn, UserTurn):
+            out.append({"role": "user", "content": turn.text})
+        elif isinstance(turn, AssistantTurn):
+            content = _assistant_content(turn)
+            if content:
+                out.append({"role": "assistant", "content": content})
+        else:
+            out.append({"role": "user", "content": _results(turn)})
+    return out
+
+
+def _results(turn: ToolResultsTurn) -> list[dict[str, Any]]:
+    blocks: list[dict[str, Any]] = [
+        {
+            "type": "tool_result",
+            "tool_use_id": r.call_id,
+            "content": r.content,
+            "is_error": r.is_error,
+        }
+        for r in turn.results
+    ]
+    if turn.note:
+        blocks.append({"type": "text", "text": turn.note})
+    return blocks
+
+
+def _tool_calls(content: Sequence[Any], cut: bool) -> tuple[ToolCall, ...]:
+    calls: list[ToolCall] = []
+    for i, block in enumerate(content):
+        if block.type != "tool_use":
+            continue
+        args: object = block.input
+        if cut and i == len(content) - 1:
+            calls.append(ToolCall(block.id, block.name, None, error=_CUT_OFF))
+        elif not isinstance(args, dict):
+            calls.append(ToolCall(block.id, block.name, None, error=_NOT_OBJECT))
+        else:
+            calls.append(ToolCall(block.id, block.name, dict(cast("dict[str, object]", args))))
+    return tuple(calls)
+
+
+def _model_usages(message: Any, requested: str) -> tuple[ModelUsage, ...]:
+    iterations: list[Any] = list(getattr(message.usage, "iterations", None) or [])
+    if not any(getattr(it, "type", None) == "fallback_message" for it in iterations):
+        return (ModelUsage(message.model, _usage(message.usage)),)
+    totals: dict[str, Usage] = {}
+    for it in iterations:
+        model = getattr(it, "model", None) or requested
+        usage = _usage(it)
+        seen = totals.get(model)
+        totals[model] = (
+            usage
+            if seen is None
+            else Usage(
+                input_tokens=seen.input_tokens + usage.input_tokens,
+                output_tokens=seen.output_tokens + usage.output_tokens,
+                cache_read_tokens=seen.cache_read_tokens + usage.cache_read_tokens,
+                cache_write_tokens=seen.cache_write_tokens + usage.cache_write_tokens,
+            )
+        )
+    return tuple(ModelUsage(model, usage) for model, usage in totals.items())
+
+
+def _summed(usages: Sequence[ModelUsage]) -> Usage:
+    return Usage(
+        input_tokens=sum(u.usage.input_tokens for u in usages),
+        output_tokens=sum(u.usage.output_tokens for u in usages),
+        cache_read_tokens=sum(u.usage.cache_read_tokens for u in usages),
+        cache_write_tokens=sum(u.usage.cache_write_tokens for u in usages),
     )
 
 
@@ -105,3 +283,54 @@ class AnthropicProvider:
         except _RETRYABLE as exc:
             raise LLMRetryable(f"{type(exc).__name__}: {exc}") from exc
         return result.input_tokens
+
+    def converse(self, req: ConverseRequest) -> ConverseResponse:
+        messages: Any = _messages(req.turns)
+        tools: Any = [_tool_param(spec) for spec in req.tools]
+        try:
+            message = self._client.beta.messages.create(
+                model=req.model,
+                max_tokens=req.max_tokens,
+                system=req.system,
+                messages=messages,
+                tools=tools,
+                output_config={"effort": req.effort},
+                cache_control={"type": "ephemeral"},
+                betas=_BETAS,
+                fallbacks="default",
+                timeout=req.timeout_s,
+            )
+        except anthropic.APIConnectionError as exc:  # includes APITimeoutError
+            raise LLMRetryable(type(exc).__name__, maybe_billed=True) from None
+        except anthropic.APIStatusError as exc:
+            status = exc.status_code
+            if status == 429 or status >= 500:
+                raise LLMRetryable(type(exc).__name__, maybe_billed=False) from None
+            if status >= 400:
+                raise LLMRejected(status) from None
+            raise
+
+        usage = _model_usages(message, req.model)
+        if message.stop_reason == "refusal":
+            details = getattr(message, "stop_details", None)
+            category = getattr(details, "category", None) or "unspecified"
+            raise LLMRefusal(category, usage=_summed(usage))
+
+        stop: _Stop = _STOPS.get(message.stop_reason or "", "other")
+        content = list(message.content)
+        turn = AssistantTurn(
+            text="".join(b.text for b in content if b.type == "text"),
+            tool_calls=_tool_calls(content, cut=stop == "max_tokens"),
+            # warnings=False: pydantic's serializer warning would quote the model's arguments.
+            state=_Replay(json.dumps([b.to_dict(mode="json", warnings=False) for b in content])),
+        )
+        return ConverseResponse(turn=turn, usage=usage, stop=stop)
+
+    def model_available(self, model: str) -> bool | None:
+        try:
+            self._client.models.retrieve(model)
+        except anthropic.NotFoundError:
+            return False
+        except anthropic.APIError:
+            return None
+        return True
