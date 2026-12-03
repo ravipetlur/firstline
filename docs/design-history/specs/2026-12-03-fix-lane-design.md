@@ -2,7 +2,7 @@
 
 > **Design history.** This is the design spec this part of Firstline was built from, kept as a record. The code and the README are the source of truth.
 
-Date: 3 Dec 2026. Status: approved by the owner, 3 Dec 2026. v0.5, first of four projects (fix lane, then Zendesk, Postgres, the data Gateway).
+Date: 3 Dec 2026. Status: approved by the owner, 3 Dec 2026. v0.5, first project; Firstline's own agent loop (decision D4) comes next.
 
 ## Intent
 
@@ -332,9 +332,15 @@ existing import contract keeps it away from the engine, connectors and Writeback
 
 ### Ports and modules
 
-- `ports/agent.py`: `CodeAgent` gains `draft_spec(SpecRequest) -> SpecResult` and
+- `ports/agent.py`: a `FixAgent` port with `draft_spec(SpecRequest) -> SpecResult` and
   `build_fix(BuildRequest) -> BuildResult`; `FakeCodeAgent` scripts both (the fake build
   calls the real edit tools, so replay exercises the line rules).
+- Agent backends (decision D4, 3 Dec 2026, recorded after this spec was approved): the fix
+  stages depend only on the `FixAgent` port and on Firstline's own tools, line rules and
+  container. This release implements the port on the Claude Agent SDK adapter. The next
+  v0.5 project adds Firstline's own agent loop (`code_agent.backend: local`, the default),
+  which implements the same port and the investigate method behind one `CodeAgent`
+  interface.
 - `agents/claude_sdk.py` stays the only importer of `claude_agent_sdk`. It gains profiles
   (prompt tag, MCP tool set, output schema, working root); the guard's MCP allowlist becomes
   per profile.
