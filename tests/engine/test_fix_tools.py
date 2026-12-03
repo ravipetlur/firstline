@@ -240,6 +240,17 @@ def test_test_tree_copy_failure_is_a_tool_error(tmp_path: Path) -> None:
     assert list(env.test_root.iterdir()) == []
 
 
+def test_a_failed_copy_does_not_use_up_a_test_run(tmp_path: Path) -> None:
+    env = Env(tmp_path, max_runs=1)
+    env.repo.synced = False
+    with pytest.raises(ToolError, match="could not prepare"):
+        env.tools.run_tests()
+    env.repo.synced = True  # the mirror is back
+    assert env.tools.run_tests().startswith("exit=0 ")
+    with pytest.raises(ToolError, match="no test runs left"):
+        env.tools.run_tests()
+
+
 class SlowWorkspace:
     """Counts how many calls are inside it at once."""
 

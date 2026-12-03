@@ -8,16 +8,21 @@ the agent was called is never retried. `fix_pr` jobs (an approver's "Open draft 
 
 `run`, in order (the shared steps are `agent_stage.AgentStage`'s):
 1. Extends the lease to LEASE_SECONDS, never reviving a lapsed one.
-2. The spec for (source, key, revision) must be `approved`; else SKIPPED (`not_approved`).
+2. A spec still `building`, or `built` without a `draft_pr` row, means the previous holder of
+   this job died: the spec is `failed` (`interrupted`) and the run SKIPPED, with no second
+   agent run or charge. Otherwise the spec must be `approved` (else SKIPPED, `not_approved`).
    A spec that no longer parses, or whose repo lost its `fix:` block, is `failed`.
 3. A ticket whose status is in `closed_statuses` makes the spec `failed` (`ticket_closed`)
    and the run SKIPPED.
 4. The kill switch, `max_builds_per_day`, then the reservation of `max_usd_per_build`. A
-   refusal is a retryable error and leaves the spec `approved`: the build is not lost.
+   refusal leaves the spec `approved` and is a `RetryableError` with `retry_at`, so the worker
+   defers the job without using an attempt: the kill switch a few minutes on, the daily cap
+   and the day budget the next UTC day, the month budget the next month.
 5. A fresh snapshot of the repo, the real tree's paths at its commit, the clean-line map and
-   a scratch copy (`Workspace`) under one temporary directory, removed afterwards. A mirror
-   that is not available, or the kill switch coming on meanwhile, releases the reservation
-   and is retryable; the spec stays `approved`.
+   a scratch copy (`Workspace`) under one temporary directory, removed afterwards (leftovers a
+   container user made are tolerated). A mirror that is not available is deferred a few
+   minutes, as is the kill switch coming on meanwhile; the reservation is released and the
+   spec stays `approved`.
 6. The spec moves `approved -> building`. From here any exception makes it `failed` (reason
    `error:<type>`) before it goes on.
 7. The agent gets the approved spec, the finding's code evidence refs (never ticket text and
@@ -25,25 +30,29 @@ the agent was called is never retried. `fix_pr` jobs (an approver's "Open draft 
    wall-clock deadline `max_wall_seconds` from now. The checkpoint wrapper sets the tools'
    `stop` event when the checkpoint says stop (lost lease, kill switch), which kills a running
    test container; `stop` is also set when the agent returns or raises. The SDK gets 0.8x the
-   reservation. The spend is settled; `started=False` is released and fails the spec
-   (`agent_not_started`, run SKIPPED).
+   reservation. The spend is settled; `started=False` (nothing booked) is released, puts the
+   spec back to `approved` and defers the job a few minutes.
 8. A terminal other than `completed` fails the spec (`terminal:<state>`), as does no report
    (`no_output`). The change is the snapshot against the scratch tree: none fails the spec
    (`no_change`); `check_change` on the whole change fails it with its reasons.
 9. The test runs (their output redacted here, on the job's own thread), the report, the
    redacted diff and any reasons are stored in the run's output, each behind the output scrub.
-10. The spec moves `building -> built` (with this run as `build_run_id`), then `draft_pr` is
-    proposed (stage `fix_build`). A pull request that was not sent (a retryable or permanent
-    error from Writeback) fails the spec, which frees the ticket; any other error leaves it
-    `built` (the request may have reached the host).
+10. The draft PR's title, body and branch pass the same output scrub while the spec is still
+    `building` (Writeback refuses such text before it links the spec); else the spec fails.
+11. The spec moves `building -> built` (with this run as `build_run_id`), then `draft_pr` is
+    proposed (stage `fix_build`). A permanent not-sent error fails the spec. A retryable one,
+    the daily PR cap or a stale fence keeps the paid-for build: the revision's `fix_pr` job
+    is queued to open it later (the next UTC day for the cap, a few minutes otherwise). A
+    refusal that left the spec unlinked to a `draft_pr` row fails it (`draft PR <outcome>`).
+    Any other error leaves it `built` (the request may have reached the host).
 
 `run_pr`: the spec must be `built` with an `outbox_id` (else SKIPPED, `not_built`). That
 outbox row's proposal is resubmitted as is, with this run's id, stage `fix_pr` and
 `payload["suggested_outbox_id"]`; Writeback checks the approval itself. A mirror that no
 longer holds the base commit is `PermanentError("base commit not in mirror")` and the spec stays
-`built`. The daily PR cap is a retryable error (the queue has no delay: it retries until its
-attempts run out, and a later click re-arms the job). A permanent error fails the spec; any
-other outcome leaves it `built` for a fresh click.
+`built`. The daily PR cap defers the job to the next UTC day and a retryable not-sent error a
+few minutes. A permanent error fails the spec; any other outcome leaves it `built` for a fresh
+click, which re-arms the finished job.
 """
 
 from __future__ import annotations
@@ -102,6 +111,7 @@ from firstline.ports.codehost import Change, PullRequestDraft
 from firstline.ports.tests import TestRun, TestRunner
 from firstline.safety.redact import Redactor
 from firstline.store import Job, JobQueue, RunStatus, RunStore
+from firstline.store.db import iso
 from firstline.store.fixes import FixSpecRow, FixStatus, FixStore
 
 __all__ = [
@@ -125,7 +135,15 @@ LEASE_SECONDS = 900
 TEST_ANSWER_HEADROOM = 2000
 MAX_TITLE = 72
 WITHHELD_REASONS = "the change fails the final checks (reasons withheld by the scrub)"
+PR_TEXT_WITHHELD = "draft PR text fails the scrub"
 NOT_SENT = "draft PR not sent"
+INTERRUPTED = "interrupted"
+# How long a refusal waits before the job is tried again (it is deferred, never spun).
+KILL_SWITCH_RETRY = timedelta(minutes=5)
+NOT_STARTED_RETRY = timedelta(minutes=5)
+PR_RETRY = timedelta(minutes=2)  # a draft PR refused for a passing reason (fence, host)
+# The draft_pr outcomes after which a fix_pr job opens the PR later instead.
+_PR_LATER = frozenset({WriteOutcome.REFUSED_CAP, WriteOutcome.REFUSED_STALE_FENCE})
 
 
 @dataclass(frozen=True)
@@ -146,9 +164,19 @@ def _pr_title(title: str) -> str:
     return text if len(text) <= MAX_TITLE else text[: MAX_TITLE - 1] + "…"
 
 
-def _next_utc_day(now: datetime) -> str:
+def _next_utc_day(now: datetime) -> datetime:
     start = now.astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
-    return (start + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return start + timedelta(days=1)
+
+
+def _next_utc_month(now: datetime) -> datetime:
+    utc = now.astimezone(UTC)
+    year, month = (utc.year + 1, 1) if utc.month == 12 else (utc.year, utc.month + 1)
+    return datetime(year, month, 1, tzinfo=UTC)
+
+
+def _stamp(at: datetime) -> str:
+    return at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 class FixBuildJob:
@@ -176,6 +204,7 @@ class FixBuildJob:
         `repos` is the catalog by name (a fix repo has a `fix:` block; its tracked branch is
         the PR's base). `settings_conn` serves kill switch reads, overrun audit rows and the
         read of a suggested `draft_pr` row. `config_kill_switch` is `safety.kill_switch`."""
+        self._queue = queue
         self._runs = runs
         self._agent = agent
         self._exporter = exporter
@@ -286,6 +315,15 @@ class FixBuildJob:
         out = progress.output
         cfg = self._cfg
         row = self._fixes.for_revision(job.source, job.key, job.revision)
+        if row is not None and (
+            row.status is FixStatus.BUILDING
+            or (row.status is FixStatus.BUILT and row.outbox_id is None)
+        ):
+            # The previous holder of this job died mid-build (or before its draft_pr row):
+            # never build or charge twice; free the ticket instead.
+            out.update(spec_id=row.id, reason=INTERRUPTED)
+            self._fail(row.id, [INTERRUPTED], {row.status}, out)
+            return RunStatus.SKIPPED
         if row is None or row.status is not FixStatus.APPROVED:
             out["reason"] = "not_approved"
             return RunStatus.SKIPPED
@@ -317,14 +355,21 @@ class FixBuildJob:
             usd=cfg.max_usd_per_build,
         )
         if isinstance(admitted, Refusal):
-            # Retryable, never acked: an approved spec without a job would block the ticket.
+            # Deferred, never acked: an approved spec without a job would block the ticket.
             out.update(admitted.detail)
-            raise RetryableError(f"{LANE} not admitted: {admitted.detail['reason']}")
+            raise RetryableError(
+                f"{LANE} not admitted: {admitted.detail['reason']}",
+                retry_at=self._refusal_retry(admitted.detail),
+            )
         rid, reserved = admitted, cfg.max_usd_per_build
         out["reserved_usd"] = str(reserved)
 
         try:
-            run_dir = tempfile.TemporaryDirectory(prefix="firstline-fix-build-")
+            # Files a container user left in a test tree may resist removal (Linux): never fail
+            # a finished build for that; such leftovers stay in the temp directory.
+            run_dir = tempfile.TemporaryDirectory(
+                prefix="firstline-fix-build-", ignore_cleanup_errors=True
+            )
         except BaseException:
             self._stage.release_quietly(rid)  # the agent never ran: nothing was spent
             raise
@@ -339,9 +384,19 @@ class FixBuildJob:
             if ready is None:
                 self._stage.release(rid)
                 out["reason"] = "kill_switch"
-                raise RetryableError(f"{LANE} not admitted: kill_switch")
+                raise RetryableError(
+                    f"{LANE} not admitted: kill_switch",
+                    retry_at=self._clock() + KILL_SWITCH_RETRY,
+                )
             out["snapshot"] = ready.snapshot
-            if not self._fixes.transition(row.id, FixStatus.BUILDING, expect={FixStatus.APPROVED}):
+            try:
+                building = self._fixes.transition(
+                    row.id, FixStatus.BUILDING, expect={FixStatus.APPROVED}
+                )
+            except BaseException:
+                self._stage.release_quietly(rid)
+                raise
+            if not building:
                 self._stage.release(rid)  # approved no more (a second worker took it)
                 out["reason"] = "not_approved"
                 return RunStatus.SKIPPED
@@ -379,7 +434,7 @@ class FixBuildJob:
         try:
             clean = CleanMap.build(info, self._real)
         except RepoUnavailableError as exc:
-            raise RetryableError(f"{LANE}: repo {repo} is not available") from exc
+            raise self._stage.mirror_unavailable(repo) from exc
         rules = PathRules(paths=fix.paths, allow_manifests=fix.allow_manifests)
         workspace = Workspace.create(
             info,
@@ -484,10 +539,15 @@ class FixBuildJob:
         runs = list(tools.runs)
         out["test_runs"] = hooks.stored([self._stored_run(r, redactor) for r in runs], redactor)
         if not result.started:
-            # The agent proved no model request was made: nothing was booked.
+            # The agent proved no model request was made: nothing was booked, so the spec goes
+            # back to approved and the job is tried again a little later.
             out.update(reason="agent_not_started", terminal=result.terminal)
-            self._fail(row.id, ["agent_not_started"], {FixStatus.BUILDING}, out)
-            return RunStatus.SKIPPED
+            if self._fixes.transition(row.id, FixStatus.APPROVED, expect={FixStatus.BUILDING}):
+                out["spec_status"] = FixStatus.APPROVED.value
+            progress.spent = False
+            raise RetryableError(
+                f"{LANE}: agent_not_started", retry_at=self._clock() + NOT_STARTED_RETRY
+            )
         return self._conclude(
             job, redactor, run_id, hooks, row, spec, repo_spec, ready, result, runs, out
         )
@@ -565,6 +625,16 @@ class FixBuildJob:
                 out,
             )
             return RunStatus.FAILED
+        proposal = self._proposal(job, run_id, row, spec, repo_spec, report, runs, change)
+        draft = proposal.pr
+        assert draft is not None
+        # Writeback scrubs this text before it links the spec: a refusal there would leave a
+        # built spec no click can reach. The same scrub now, while the spec is building.
+        checked = hooks.stored([draft.title, draft.body, draft.branch], redactor)
+        if "output" not in checked:
+            out["pr_text"] = checked
+            self._fail(row.id, [PR_TEXT_WITHHELD], {FixStatus.BUILDING}, out)
+            return RunStatus.FAILED
         if not self._fixes.transition(
             row.id, FixStatus.BUILT, expect={FixStatus.BUILDING}, build_run_id=run_id
         ):
@@ -574,17 +644,51 @@ class FixBuildJob:
         out["spec_status"] = FixStatus.BUILT.value
 
         self._stage.renew(job)
-        proposal = self._proposal(job, run_id, row, spec, repo_spec, report, runs, change)
+        retry_at: datetime | None = None
         try:
             outcome = hooks.submit(proposal, job)
-        except (RetryableError, PermanentError) as exc:
-            # Not sent (Writeback raises these only before the request goes out): free the
-            # ticket. Any other error may mean the PR exists, so the spec stays built.
+        except RetryableError:
+            # Not sent, for a passing reason (rate limit, host down): keep the paid-for build
+            # and open the PR from a fix_pr job shortly.
+            out["outcomes"] = ["error"]
+            retry_at = self._clock() + PR_RETRY
+        except PermanentError as exc:
+            # Not sent and never will be: free the ticket. Any other error may mean the PR
+            # exists, so the spec stays built.
             why = f"{NOT_SENT}: {hooks.safe_error(exc, redactor)}"
             self._fail_quietly(row.id, [why], {FixStatus.BUILT}, out)
             raise
-        out["outcomes"] = [outcome.value]
+        else:
+            out["outcomes"] = [outcome.value]
+            if outcome in _PR_LATER:
+                at_cap = outcome is WriteOutcome.REFUSED_CAP
+                retry_at = _next_utc_day(self._clock()) if at_cap else self._clock() + PR_RETRY
+        built = self._fixes.get(row.id)
+        if built is not None and built.status is FixStatus.BUILT and built.outbox_id is None:
+            # Refused before Writeback linked the spec: nothing can open this build any more.
+            self._fail(row.id, [f"draft PR {out['outcomes'][0]}"], {FixStatus.BUILT}, out)
+            return RunStatus.FAILED
+        if retry_at is not None:
+            self._open_later(job, retry_at, out)
         return RunStatus.DONE
+
+    def _open_later(self, job: Job, at: datetime, out: dict[str, Any]) -> None:
+        """Queue the revision's fix_pr job, not before `at`, to open the built change."""
+        args = (job.source, job.key, job.revision)
+        if not self._queue.enqueue(*args, stage=PR_STAGE, not_before=at):
+            self._queue.rearm(*args, stage=PR_STAGE)  # a finished one; a waiting one stays
+        out["pr_retry_at"] = iso(at)
+
+    def _refusal_retry(self, detail: Mapping[str, Any]) -> datetime:
+        """When a refused build can next succeed: the kill switch a few minutes on; the
+        daily build cap and the day budget the next UTC day; the month budget the next
+        month."""
+        now = self._clock()
+        if detail.get("reason") == "kill_switch":
+            return now + KILL_SWITCH_RETRY
+        if detail.get("scope") == "month":
+            return _next_utc_month(now)
+        return _next_utc_day(now)
 
     def _proposal(
         self,
@@ -664,14 +768,20 @@ class FixBuildJob:
         )
         try:
             outcome = hooks.submit(proposal, job)
+        except RetryableError as exc:
+            # Not sent, for a passing reason: try again shortly, not at once.
+            raise RetryableError(
+                str(exc), retry_at=exc.retry_at or self._clock() + PR_RETRY
+            ) from exc
         except PermanentError as exc:
             why = f"{NOT_SENT}: {hooks.safe_error(exc, redactor)}"
             self._fail_quietly(row.id, [why], {FixStatus.BUILT}, out)
             raise
         out["outcomes"] = [outcome.value]
         if outcome is WriteOutcome.REFUSED_CAP:
+            tomorrow = _next_utc_day(self._clock())
             raise RetryableError(
-                f"draft PR daily cap reached for {row.repo}; retry after "
-                f"{_next_utc_day(self._clock())}"
+                f"draft PR daily cap reached for {row.repo}; retry after {_stamp(tomorrow)}",
+                retry_at=tomorrow,
             )
         return RunStatus.DONE

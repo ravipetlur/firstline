@@ -12,7 +12,8 @@ rules (investigate keeps its own copy):
   the reservation of the stage's own per-run cap (day and month caps still apply).
 - `export`: a snapshot of one repo; then the lease is extended again (never revived) and the
   kill switch re-read, so the agent starts with a full lease. A mirror that is not available
-  is a retryable error (the agent never ran), here and in `real_paths`.
+  is a retryable error (the agent never ran), here and in `real_paths`, deferred by
+  MIRROR_RETRY.
 - `checkpoint`: for the agent loop, keeps the lease and says stop once it is lost or the kill
   switch is on.
 - `run_agent`: calls the agent and settles its spend (`agent_spend.settle_agent_run`); a
@@ -25,7 +26,7 @@ import logging
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -47,9 +48,12 @@ from firstline.ports.code import (
 from firstline.safety.redact import Redactor
 from firstline.store import Job, JobQueue, RunStatus, RunStore, SettingsStore
 
-__all__ = ["AgentStage", "Progress", "Refusal"]
+__all__ = ["MIRROR_RETRY", "AgentStage", "Progress", "Refusal"]
 
 log = logging.getLogger(__name__)
+
+# A mirror that is not available (mid-sync, say) is tried again after this, not at once.
+MIRROR_RETRY = timedelta(minutes=3)
 
 
 @dataclass
@@ -176,7 +180,7 @@ class AgentStage:
         try:
             info = exporter.export_snapshot(repo, root=root)
         except RepoUnavailableError as exc:
-            raise RetryableError(f"{self.lane}: repo {repo} is not available") from exc
+            raise self.mirror_unavailable(repo) from exc
         if not self.hold_lease(job):
             raise RetryableError(f"{self.lane} lease lost while exporting the snapshot")
         if self.kill_switch_on():
@@ -189,7 +193,14 @@ class AgentStage:
         try:
             return real.real_paths(repo, commit)
         except RepoUnavailableError as exc:
-            raise RetryableError(f"{self.lane}: repo {repo} is not available") from exc
+            raise self.mirror_unavailable(repo) from exc
+
+    def mirror_unavailable(self, repo: str) -> RetryableError:
+        """The retryable error for a mirror that cannot serve the run, deferred a little."""
+        return RetryableError(
+            f"{self.lane}: repo {repo} is not available",
+            retry_at=self._clock() + MIRROR_RETRY,
+        )
 
     def release(self, rid: int) -> None:
         self._ledger.release(rid)

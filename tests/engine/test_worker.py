@@ -1,5 +1,5 @@
 import sqlite3
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -7,8 +7,10 @@ from pydantic import BaseModel, ValidationError
 
 from firstline.actions.models import ActionProposal, Note, NoteSection
 from firstline.actions.writeback import Writeback
+from firstline.app import App
 from firstline.autonomy import ActionKind, Mode
 from firstline.case import Case, Comment, case_revision
+from firstline.clock import utcnow
 from firstline.config import BudgetConfig
 from firstline.connectors.base import PermanentError, RetryableError
 from firstline.connectors.fake import FAKE_BOT_ID, FakeTicketSource
@@ -21,6 +23,7 @@ from firstline.llm.pricing import Pricing
 from firstline.llm.types import BudgetExceeded, LLMRefusal, LLMRetryable
 from firstline.safety.redact import RedactionError
 from firstline.store import JobQueue, RunStore, SettingsStore, open_db
+from firstline.store.db import iso
 
 BOTS = frozenset({FAKE_BOT_ID})
 KEY = "SUP-1"
@@ -193,6 +196,42 @@ def test_retryable_error_requeues(tmp_path: Any) -> None:
         env.worker.run_once()
         assert env.job_state()["state"] == "queued"
         assert [r["status"] for r in env.run_rows()] == ["failed"]
+
+
+def _app(env: "Env") -> App:
+    return App(
+        conn=env.conn,
+        writeback_conn=env.conn,
+        settings=env.settings,
+        queue=env.queue,
+        intake=[],
+        worker=env.worker,
+        writeback=env.wb,
+        ledger=env.ledger,
+        bot_account_ids=BOTS,
+    )
+
+
+def test_retryable_error_with_retry_at_defers_without_an_attempt(tmp_path: Any) -> None:
+    later = utcnow() + timedelta(hours=1)
+    env = Env(tmp_path, [StubLane("a", raises=RetryableError("kill_switch", retry_at=later))])
+    app = _app(env)
+    assert app.drain() == 1  # taken once, then deferred
+    row = env.conn.execute("SELECT state, attempts, last_error, not_before FROM jobs").fetchone()
+    assert (row["state"], row["attempts"]) == ("queued", 0)
+    assert row["last_error"] == "RetryableError: kill_switch"
+    assert row["not_before"] == iso(later)
+    assert [r["status"] for r in env.run_rows()] == ["failed"]
+    # Only a deferred job is left: drain returns instead of spinning on it.
+    assert app.drain() == 0
+    assert env.job_state()["state"] == "queued"
+
+
+def test_retryable_error_without_retry_at_uses_an_attempt(tmp_path: Any) -> None:
+    env = Env(tmp_path, [StubLane("a", raises=RetryableError("flaky"))])
+    env.worker.run_once()
+    row = env.conn.execute("SELECT state, attempts, not_before FROM jobs").fetchone()
+    assert (row["state"], row["attempts"], row["not_before"]) == ("queued", 1, None)
 
 
 def test_permanent_error_dead_letters(tmp_path: Any) -> None:

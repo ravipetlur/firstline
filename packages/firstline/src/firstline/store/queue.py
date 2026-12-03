@@ -1,8 +1,12 @@
 """Durable job queue with leases and fencing tokens.
 
-Every claim bumps `fence`. `ack`/`fail` act only while the job's fence is still the row's
-fence, so a stale worker (lease expired, job reclaimed) can never move or finish a job
+Every claim bumps `fence`. `ack`/`fail`/`defer` act only while the job's fence is still the
+row's fence, so a stale worker (lease expired, job reclaimed) can never move or finish a job
 another worker now holds.
+
+A queued job with `not_before` in the future is not claimed until then (`defer`, or `enqueue`
+with `not_before`): a refusal that cannot succeed sooner waits instead of spinning through its
+attempts, and a drain returns when only such jobs are left.
 """
 
 from __future__ import annotations
@@ -14,6 +18,12 @@ from datetime import datetime, timedelta
 
 from firstline.clock import utcnow
 from firstline.store.db import iso, transaction
+
+
+def _iso_aware(dt: datetime) -> str:
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        raise ValueError("a not-before time must be timezone-aware")
+    return iso(dt)
 
 
 @dataclass(frozen=True)
@@ -39,12 +49,29 @@ class JobQueue:
         self._max_attempts = max_attempts
         self._clock = clock
 
-    def enqueue(self, source: str, key: str, revision: str, stage: str = "triage") -> bool:
-        """Add a job; returns False if (source, key, revision, stage) already exists."""
+    def enqueue(
+        self,
+        source: str,
+        key: str,
+        revision: str,
+        stage: str = "triage",
+        *,
+        not_before: datetime | None = None,
+    ) -> bool:
+        """Add a job (not claimable before `not_before` when given); returns False if
+        (source, key, revision, stage) already exists."""
         cur = self._conn.execute(
-            "INSERT INTO jobs (source, key, revision, stage, created_at) VALUES (?, ?, ?, ?, ?)"
+            "INSERT INTO jobs (source, key, revision, stage, created_at, not_before)"
+            " VALUES (?, ?, ?, ?, ?, ?)"
             " ON CONFLICT(source, key, revision, stage) DO NOTHING",
-            (source, key, revision, stage, iso(self._clock())),
+            (
+                source,
+                key,
+                revision,
+                stage,
+                iso(self._clock()),
+                None if not_before is None else _iso_aware(not_before),
+            ),
         )
         return cur.rowcount == 1
 
@@ -82,11 +109,12 @@ class JobQueue:
                 capped_args += [stage, stage, now_s, limit]
             row = self._conn.execute(
                 "UPDATE jobs SET state='leased', attempts=attempts+1, fence=fence+1,"
-                " lease_owner=?, lease_expires_at=?"
-                " WHERE id = (SELECT id FROM jobs WHERE (state='queued'"
+                " lease_owner=?, lease_expires_at=?, not_before=NULL"
+                " WHERE id = (SELECT id FROM jobs WHERE ((state='queued'"
+                " AND (not_before IS NULL OR not_before <= ?))"
                 " OR (state='leased' AND lease_expires_at < ?))" + capped + " ORDER BY id LIMIT 1)"
                 " RETURNING id, source, key, revision, stage, attempts, fence",
-                (worker_id, expires, now_s, *capped_args),
+                (worker_id, expires, now_s, now_s, *capped_args),
             ).fetchone()
         if row is None:
             return None
@@ -119,6 +147,18 @@ class JobQueue:
         )
         return cur.rowcount == 1
 
+    def defer(self, job: Job, until: datetime, reason: str) -> bool:
+        """Queue the job again, not claimable before `until`, giving back the attempt its claim
+        used: a refusal that cannot succeed sooner (a kill switch, a daily cap) never runs the
+        job out of attempts. No-op (False) unless the fence is still current."""
+        cur = self._conn.execute(
+            "UPDATE jobs SET state='queued', attempts=MAX(attempts - 1, 0), last_error=?,"
+            " lease_owner=NULL, lease_expires_at=NULL, not_before=?"
+            " WHERE id=? AND fence=? AND state='leased'",
+            (reason, _iso_aware(until), job.id, job.fence),
+        )
+        return cur.rowcount == 1
+
     def renew(self, job: Job, lease_seconds: int = 300) -> bool:
         """Extend the lease from now. No-op (False) unless the job is still leased with this
         fence; a lapsed lease nobody reclaimed can still be renewed."""
@@ -141,8 +181,8 @@ class JobQueue:
         there is no such job or it is still queued or leased."""
         cur = self._conn.execute(
             "UPDATE jobs SET state='queued', attempts=0, last_error=NULL, lease_owner=NULL,"
-            " lease_expires_at=NULL WHERE source=? AND key=? AND revision=? AND stage=?"
-            " AND state IN ('done', 'dead')",
+            " lease_expires_at=NULL, not_before=NULL"
+            " WHERE source=? AND key=? AND revision=? AND stage=? AND state IN ('done', 'dead')",
             (source, key, revision, stage),
         )
         return cur.rowcount == 1
@@ -150,6 +190,7 @@ class JobQueue:
     def requeue_dead(self) -> int:
         """Return every dead job to the queue with a fresh attempt budget."""
         cur = self._conn.execute(
-            "UPDATE jobs SET state='queued', attempts=0, last_error=NULL WHERE state='dead'"
+            "UPDATE jobs SET state='queued', attempts=0, last_error=NULL, not_before=NULL"
+            " WHERE state='dead'"
         )
         return cur.rowcount

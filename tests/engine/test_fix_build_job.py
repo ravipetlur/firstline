@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
+import tempfile
 import threading
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, cast
 
@@ -16,6 +19,7 @@ from fix_support import (
     KEY,
     REPO,
     SHA,
+    T0,
     BuildEnv,
     CallbackBuildAgent,
     build_report,
@@ -43,10 +47,12 @@ from firstline.lanes.fix import WORD_JOINER
 from firstline.ports.agent import BuildRequest, BuildResult, Evidence, ToolError
 from firstline.ports.codehost import NotSentError
 from firstline.ports.tests import TestRun
+from firstline.store.db import iso
 from firstline.store.fixes import FixStatus
 
 D = Decimal
 SENTINEL = "ticket-sentinel-7f3a"
+NEXT_DAY = datetime(2026, 1, 2, tzinfo=UTC)
 
 
 def test_stage_constants() -> None:
@@ -349,15 +355,20 @@ def test_build_terminal_or_missing_report_fails(result: BuildResult, reason: str
     assert out["test_runs"]["output"][0]["passed"] is True  # what ran is still recorded
 
 
-def test_build_agent_not_started_is_released_and_fails_the_spec() -> None:
+def test_build_agent_not_started_is_released_and_deferred() -> None:
+    # Nothing was spent: the spec goes back to approved and the job waits a few minutes.
     result = build_result(started=False, terminal="error", spend=[], sdk_cost_usd=None)
     env = BuildEnv(builds={KEY: ScriptedBuild(edits=[], test_runs=0, result=result)})
-    env.run_build()
+    exc = env.work("fix_build")
+    assert isinstance(exc, RetryableError) and "agent_not_started" in str(exc)
+    assert exc.retry_at == T0 + timedelta(minutes=5)
     run_id, status, out = env.build_run()
-    assert (status, out["reason"]) == ("skipped", "agent_not_started")
+    assert (status, out["reason"]) == ("failed", "agent_not_started")
     assert [r["status"] for r in env.ledger_rows(run_id)] == ["released"]
-    assert (env.spec().status, env.spec().reasons) == (FixStatus.FAILED, ["agent_not_started"])
+    assert env.spec().status is FixStatus.APPROVED
     assert env.outbox_rows() == []
+    row = env.job_row("fix_build")
+    assert (row["state"], row["attempts"]) == ("queued", 0)
 
 
 def test_build_exception_from_the_agent_fails_the_spec() -> None:
@@ -378,19 +389,18 @@ def test_build_exception_from_the_agent_fails_the_spec() -> None:
 
 
 def test_no_retry_after_the_build_agent_ran() -> None:
-    # Auto mode; the code host refuses before sending (retryable). The agent was paid for, so
-    # the job is never retried: the spec fails and a requeued job builds nothing.
-    env = BuildEnv(draft_pr_mode=Mode.AUTO)
-    env.host.fail = NotSentError("rate limited", retryable=True)
-    job = env.claim_stage("fix_build")
-    case, redactor = env.prepared(job)
-    with pytest.raises(PermanentError, match="after the agent ran"):
-        env.build_job.run(job, case, redactor)
-    env.queue.fail(job, "failed after the agent ran", retryable=False)
-    spec = env.spec()
-    assert spec.status is FixStatus.FAILED
-    assert spec.reasons and spec.reasons[0].startswith("draft PR not sent")
-    assert [r["outcome"] for r in env.outbox_rows()] == ["error"]
+    # The agent was called (and paid for), then a retryable error: the job is never retried,
+    # the spec fails, and a requeued job builds nothing and charges nothing.
+    def overloaded(req: BuildRequest) -> BuildResult:
+        req.tools.edit_file(GOOD_EDIT.path, GOOD_EDIT.old_text, GOOD_EDIT.new_text)
+        raise RetryableError("model overloaded")
+
+    agent = CallbackBuildAgent(overloaded)
+    env = BuildEnv(agent=agent)
+    exc = env.work("fix_build")
+    assert isinstance(exc, PermanentError) and "after the agent ran" in str(exc)
+    assert env.job_row("fix_build")["state"] == "dead"
+    assert (env.spec().status, env.spec().reasons) == (FixStatus.FAILED, ["error:RetryableError"])
     # An operator requeues the dead job: nothing runs or is charged a second time.
     assert env.queue.requeue_dead() == 1
     env.run_build()
@@ -399,7 +409,7 @@ def test_no_retry_after_the_build_agent_ran() -> None:
         ("failed", None),
         ("skipped", "not_approved"),
     ]
-    assert len(env.build_agent.build_requests) == 1
+    assert len(agent.build_requests) == 1
     assert env.ledger.runs_reserved(lane=LANE) == 1
     assert len(env.conn.execute("SELECT * FROM ledger").fetchall()) == 1
 
@@ -420,10 +430,25 @@ def test_build_closed_ticket_skipped() -> None:
 
 @pytest.mark.parametrize(
     "status",
-    [FixStatus.PENDING, FixStatus.REJECTED, FixStatus.BUILT, FixStatus.FAILED, None],
+    [
+        FixStatus.PENDING,
+        FixStatus.REJECTED,
+        FixStatus.BUILT,  # with its draft_pr row: a finished build
+        FixStatus.OPENED,
+        FixStatus.FAILED,
+        None,
+    ],
 )
 def test_build_not_approved_skipped(status: FixStatus | None) -> None:
     env = BuildEnv(spec_status=status)
+    if status is FixStatus.BUILT:
+        row = env.conn.execute(
+            "INSERT INTO outbox (kind, source, key, outcome, payload_json)"
+            " VALUES ('draft_pr', 'fake', ?, 'shadowed', '{}')",
+            (KEY,),
+        )
+        assert row.lastrowid is not None and env.spec_id is not None
+        env.fixes.set_outbox(env.spec_id, row.lastrowid)
     env.run_build()
     run_id, run_status, out = env.build_run()
     assert (run_status, out["reason"]) == ("skipped", "not_approved")
@@ -433,23 +458,30 @@ def test_build_not_approved_skipped(status: FixStatus | None) -> None:
         assert env.spec().status is status
 
 
-def _refused(env: BuildEnv, reason: str) -> dict[str, Any]:
-    """A refusal before the build starts: retryable, the spec stays approved, nothing ran."""
-    job = env.claim_stage("fix_build")
-    case, redactor = env.prepared(job)
-    with pytest.raises(RetryableError, match=reason):
-        env.build_job.run(job, case, redactor)
+def _refused(
+    env: BuildEnv, reason: str, until: datetime, ledger: tuple[str, ...] = ()
+) -> dict[str, Any]:
+    """A refusal before the build starts: the spec stays approved, nothing ran, and the job is
+    deferred to `until` without using an attempt (claimable again from then on)."""
+    exc = env.work("fix_build")
+    assert isinstance(exc, RetryableError) and reason in str(exc)
+    assert exc.retry_at == until
     run_id, status, out = env.build_run()
     assert (status, out["reason"]) == ("failed", reason)
     assert env.spec().status is FixStatus.APPROVED
     assert env.build_agent.build_requests == []
-    assert env.ledger_rows(run_id) == []
+    assert tuple(r["status"] for r in env.ledger_rows(run_id)) == ledger
+    row = env.job_row("fix_build")
+    assert (row["state"], row["attempts"]) == ("queued", 0)
+    assert env.queue.claim("w1", lease_seconds=900) is None  # not before `until`
+    env.clock.now = until
+    assert env.claim_stage("fix_build").attempts == 1
     return out
 
 
 def test_build_daily_cap() -> None:
     env = BuildEnv(cfg=FixConfig(enabled=True, max_builds_per_day=0))
-    out = _refused(env, "max_builds_per_day")
+    out = _refused(env, "max_builds_per_day", NEXT_DAY)
     assert out["max_builds_per_day"] == 0
 
 
@@ -468,41 +500,126 @@ def test_build_daily_cap_counts_earlier_builds() -> None:
         spec=fix_spec().model_dump(mode="json"),
     )
     env.fixes.approve(env.spec_id, APPROVER, env.queue)
-    job = env.claim_stage("fix_build")
-    case, redactor = env.prepared(job)
-    with pytest.raises(RetryableError, match="max_builds_per_day"):
-        env.build_job.run(job, case, redactor)
+    exc = env.work("fix_build")
+    assert isinstance(exc, RetryableError) and "max_builds_per_day" in str(exc)
+    assert exc.retry_at == NEXT_DAY
     assert env.spec().status is FixStatus.APPROVED
     assert len(env.build_agent.build_requests) == 1
+    env.clock.now = NEXT_DAY  # a new day: the build runs
+    env.run_build()
+    assert env.spec().status is FixStatus.BUILT
+    assert len(env.build_agent.build_requests) == 2
 
 
 def test_build_kill_switch_refused_before_building() -> None:
     env = BuildEnv()
     env.settings.set_kill_switch(True, actor="test")
-    _refused(env, "kill_switch")
+    _refused(env, "kill_switch", T0 + timedelta(minutes=5))
 
 
 def test_build_config_kill_switch_refused_before_building() -> None:
-    _refused(BuildEnv(config_kill_switch=True), "kill_switch")
+    _refused(BuildEnv(config_kill_switch=True), "kill_switch", T0 + timedelta(minutes=5))
 
 
-def test_build_budget_refused_before_building() -> None:
-    out = _refused(BuildEnv(budget=BudgetConfig(per_day_usd=D("2"))), "budget")
+def test_build_kill_switch_during_the_export_defers(monkeypatch: pytest.MonkeyPatch) -> None:
+    env = BuildEnv()
+    export = env.reader.export_snapshot
+
+    def export_then_kill(*args: Any, **kwargs: Any) -> Any:
+        info = export(*args, **kwargs)
+        env.settings.set_kill_switch(True, actor="test")
+        return info
+
+    monkeypatch.setattr(env.reader, "export_snapshot", export_then_kill)
+    _refused(env, "kill_switch", T0 + timedelta(minutes=5), ("released",))
+
+
+def test_build_day_budget_refused_until_the_next_day() -> None:
+    out = _refused(BuildEnv(budget=BudgetConfig(per_day_usd=D("2"))), "budget", NEXT_DAY)
     assert out["scope"] == "day"
 
 
-def test_build_mirror_unavailable_is_retryable_and_released() -> None:
+def test_build_month_budget_refused_until_the_next_month() -> None:
+    env = BuildEnv(budget=BudgetConfig(per_month_usd=D("2")))
+    out = _refused(env, "budget", datetime(2026, 2, 1, tzinfo=UTC))
+    assert out["scope"] == "month"
+
+
+def test_build_mirror_unavailable_is_deferred_and_released() -> None:
     env = BuildEnv()
     env.repo.synced = False
-    job = env.claim_stage("fix_build")
-    case, redactor = env.prepared(job)
-    with pytest.raises(RetryableError, match="not available"):
-        env.build_job.run(job, case, redactor)
+    exc = env.work("fix_build")
+    assert isinstance(exc, RetryableError) and "not available" in str(exc)
+    assert exc.retry_at == T0 + timedelta(minutes=3)
     run_id, status, _ = env.build_run()
     assert status == "failed"
     assert env.spec().status is FixStatus.APPROVED
     assert [r["status"] for r in env.ledger_rows(run_id)] == ["released"]
     assert env.build_agent.build_requests == []
+    assert env.job_row("fix_build")["attempts"] == 0
+
+
+def test_build_transition_failure_releases_the_reservation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env = BuildEnv()
+    transition = env.fixes.transition
+
+    def broken(spec_id: int, to: FixStatus, **kw: Any) -> bool:
+        if to is FixStatus.BUILDING:
+            raise sqlite3.OperationalError("database is locked")
+        return transition(spec_id, to, **kw)
+
+    monkeypatch.setattr(env.fixes, "transition", broken)
+    exc = env.work("fix_build")
+    assert isinstance(exc, sqlite3.OperationalError)
+    run_id, _, _ = env.build_run()
+    assert [r["status"] for r in env.ledger_rows(run_id)] == ["released"]
+    assert env.spec().status is FixStatus.APPROVED
+    assert env.build_agent.build_requests == []
+
+
+# -- a build that was interrupted ------------------------------------------------------------
+
+
+@pytest.mark.parametrize("left", [FixStatus.BUILDING, FixStatus.BUILT])
+def test_build_interrupted_by_a_crash_fails_the_spec(left: FixStatus) -> None:
+    # The previous holder died after `building` (or after `built`, before its draft_pr row):
+    # the job comes back, and the spec is failed without a second agent run or charge.
+    env = BuildEnv()
+    assert env.spec_id is not None
+    env.conn.execute("UPDATE fix_specs SET status=? WHERE id=?", (left.value, env.spec_id))
+    env.run_build()
+    run_id, status, out = env.build_run()
+    assert (status, out["reason"]) == ("skipped", "interrupted")
+    assert (env.spec().status, env.spec().reasons) == (FixStatus.FAILED, ["interrupted"])
+    assert env.build_agent.build_requests == []
+    assert env.ledger_rows(run_id) == []
+    assert env.fixes.blocking("fake", KEY) is None
+
+
+def test_build_crash_then_the_job_comes_back() -> None:
+    class Crash(BaseException):
+        """The process dies (not an Exception: nothing handles it)."""
+
+    def die(req: BuildRequest) -> BuildResult:
+        req.tools.edit_file(GOOD_EDIT.path, GOOD_EDIT.old_text, GOOD_EDIT.new_text)
+        raise Crash()
+
+    agent = CallbackBuildAgent(die)
+    env = BuildEnv(agent=agent)
+    # As if the process died before the spec could be marked: undo what the handler did.
+    job = env.claim_stage("fix_build")
+    case, redactor = env.prepared(job)
+    with pytest.raises(Crash):
+        env.build_job.run(job, case, redactor)
+    assert env.spec_id is not None
+    env.conn.execute("UPDATE fix_specs SET status='building' WHERE id=?", (env.spec_id,))
+    env.clock.advance(LEASE_SECONDS + 1)  # the lease lapses; another worker takes the job
+    env.run_build()
+    assert (env.spec().status, env.spec().reasons) == (FixStatus.FAILED, ["interrupted"])
+    assert len(agent.build_requests) == 1
+    assert len(env.conn.execute("SELECT * FROM ledger").fetchall()) == 1
 
 
 def test_build_kill_switch_stops_test_run() -> None:
@@ -547,6 +664,118 @@ def test_build_lost_lease_stops_the_checkpoint() -> None:
     env.run_build()
     assert seen == [False]
     _failed(env, ["terminal:aborted"])
+
+
+# -- the draft PR after the build --------------------------------------------------------------
+
+
+def test_build_pr_text_failing_the_scrub_fails_the_spec_before_submitting() -> None:
+    # A link to a host outside allowed_hosts in the summary: Writeback would refuse the PR
+    # before linking the spec, so the text is checked while the spec is still building.
+    report = build_report(summary="Details at https://evil.example.net/retries")
+    env = BuildEnv(
+        builds={KEY: ScriptedBuild(edits=[GOOD_EDIT], result=build_result(report=report))},
+        draft_pr_mode=Mode.AUTO,
+    )
+    env.run_build()
+    out = _failed(env, ["draft PR text fails the scrub"])
+    assert out["pr_text"] == {"withheld": "scrub", "violations": ["link"]}
+    assert "evil.example.net" not in json.dumps(out)
+
+
+def test_build_pr_refused_by_writeback_before_the_link_fails_the_spec() -> None:
+    # The output scrub allows the host but Writeback's does not: Writeback refuses before it
+    # links the spec, which would leave a built spec no click can reach.
+    report = build_report(summary="Details at https://docs.acme.example/retries")
+    env = BuildEnv(
+        builds={KEY: ScriptedBuild(edits=[GOOD_EDIT], result=build_result(report=report))},
+        stored_hosts=frozenset({"example.com", "docs.acme.example"}),
+    )
+    env.run_build()
+    run_id, status, out = env.build_run()
+    assert (status, out["outcomes"]) == ("failed", ["refused_scrub"])
+    assert [r["outcome"] for r in env.outbox_rows()] == ["refused_scrub"]
+    spec = env.spec()
+    assert (spec.status, spec.reasons, spec.outbox_id) == (
+        FixStatus.FAILED,
+        ["draft PR refused_scrub"],
+        None,
+    )
+    assert env.fixes.blocking("fake", KEY) is None
+
+
+def test_build_auto_pr_over_the_daily_cap_waits_for_fix_pr() -> None:
+    # Defaults (3 PRs a day per repo): three PRs went out today, so this is the fourth build of
+    # the day on the repo. The paid-for change is kept; a fix_pr job retries it tomorrow.
+    env = BuildEnv(draft_pr_mode=Mode.AUTO)
+    _three_prs_today(env)
+    assert env.work("fix_build") is None
+    _, status, out = env.build_run()
+    assert (status, out["outcomes"]) == ("done", ["refused_cap"])
+    assert out["pr_retry_at"] == iso(NEXT_DAY)
+    [mine] = [r for r in env.outbox_rows() if r["key"] == KEY]
+    spec = env.spec()
+    assert (spec.status, spec.outbox_id) == (FixStatus.BUILT, mine["id"])
+    row = env.job_row("fix_pr")
+    assert (row["state"], row["not_before"]) == ("queued", iso(NEXT_DAY))
+    assert env.queue.claim("w1", lease_seconds=900) is None
+    env.clock.now = NEXT_DAY
+    env.run_pr()
+    assert env.spec().status is FixStatus.OPENED
+    assert len(env.host.opened) == 1
+    assert len(env.build_agent.build_requests) == 1  # built once, opened the next day
+
+
+def test_build_auto_retryable_not_sent_waits_for_fix_pr() -> None:
+    env = BuildEnv(draft_pr_mode=Mode.AUTO)
+    env.host.fail = NotSentError("rate limited", retryable=True)
+    assert env.work("fix_build") is None  # the build itself is done and acked
+    _, status, out = env.build_run()
+    assert (status, out["outcomes"]) == ("done", ["error"])
+    assert env.spec().status is FixStatus.BUILT
+    assert env.job_row("fix_pr")["not_before"] == iso(T0 + timedelta(minutes=2))
+    env.host.fail = None
+    env.clock.advance(120)
+    env.run_pr()
+    assert env.spec().status is FixStatus.OPENED
+    assert len(env.build_agent.build_requests) == 1
+
+
+def test_build_auto_stale_fence_waits_for_fix_pr() -> None:
+    env_ref: list[BuildEnv] = []
+
+    def reclaimed(req: BuildRequest) -> BuildResult:
+        req.tools.edit_file(GOOD_EDIT.path, GOOD_EDIT.old_text, GOOD_EDIT.new_text)
+        env_ref[0].conn.execute("UPDATE jobs SET fence=fence+1 WHERE stage='fix_build'")
+        return build_result()
+
+    env = BuildEnv(agent=CallbackBuildAgent(reclaimed), draft_pr_mode=Mode.AUTO)
+    env_ref.append(env)
+    env.run_build()
+    _, status, out = env.build_run()
+    assert (status, out["outcomes"]) == ("done", ["refused_stale_fence"])
+    assert env.spec().status is FixStatus.BUILT
+    assert env.job_row("fix_pr")["not_before"] == iso(T0 + timedelta(minutes=2))
+    assert env.host.opened == []
+
+
+def test_build_survives_a_test_tree_it_cannot_remove(monkeypatch: pytest.MonkeyPatch) -> None:
+    # On Linux a container user's files can resist removal; the build must not fail for that.
+    real = tempfile.TemporaryDirectory._rmtree  # pyright: ignore[reportPrivateUsage]
+    seen: list[bool] = []
+
+    def stubborn(cls: type, name: str, ignore_errors: bool = False, **kw: Any) -> None:
+        seen.append(ignore_errors)
+        if not ignore_errors:
+            raise PermissionError(13, "Permission denied")
+        real(name, ignore_errors=True, **kw)
+
+    monkeypatch.setattr(tempfile.TemporaryDirectory, "_rmtree", classmethod(stubborn))
+    env = BuildEnv()
+    env.run_build()
+    assert env.build_run()[1] == "done"
+    assert env.spec().status is FixStatus.BUILT
+    assert seen and all(seen)
 
 
 # -- fix_pr: the suggest-mode resubmission ---------------------------------------------------
@@ -629,9 +858,7 @@ def test_fix_pr_second_click_after_an_unopened_run_opens() -> None:
     assert len(env.host.opened) == 1
 
 
-def test_fix_pr_daily_cap_is_retryable_and_keeps_the_spec_built() -> None:
-    env = _suggested()
-    env.approve_pr()
+def _three_prs_today(env: BuildEnv) -> None:
     for i in range(3):
         env.conn.execute(
             "INSERT INTO outbox (kind, source, key, outcome, payload_json, created_at, updated_at)"
@@ -643,13 +870,26 @@ def test_fix_pr_daily_cap_is_retryable_and_keeps_the_spec_built() -> None:
                 "2026-01-01T01:00:00.000000Z",
             ),
         )
-    job = env.claim_stage("fix_pr")
-    case, redactor = env.prepared(job)
-    with pytest.raises(RetryableError, match="daily cap") as refused:
-        env.build_job.run_pr(job, case, redactor)
-    assert "2026-01-02T00:00:00Z" in str(refused.value)
+
+
+def test_fix_pr_daily_cap_is_retryable_and_keeps_the_spec_built() -> None:
+    env = _suggested()
+    env.approve_pr()
+    _three_prs_today(env)
+    exc = env.work("fix_pr")
+    assert isinstance(exc, RetryableError) and "daily cap" in str(exc)
+    assert "2026-01-02T00:00:00Z" in str(exc)
+    assert exc.retry_at == NEXT_DAY
     assert env.spec().status is FixStatus.BUILT
     assert env.host.opened == []
+    # Deferred, not dead, no attempt used; tomorrow the PR opens.
+    row = env.job_row("fix_pr")
+    assert (row["state"], row["attempts"]) == ("queued", 0)
+    assert env.queue.claim("w1", lease_seconds=900) is None
+    env.clock.now = NEXT_DAY
+    env.run_pr()
+    assert env.spec().status is FixStatus.OPENED
+    assert len(env.host.opened) == 1
 
 
 def test_fix_pr_permanent_error_fails_the_spec() -> None:
@@ -670,11 +910,12 @@ def test_fix_pr_retryable_error_keeps_the_spec_built() -> None:
     env = _suggested()
     env.approve_pr()
     env.host.fail = NotSentError("rate limited", retryable=True)
-    job = env.claim_stage("fix_pr")
-    case, redactor = env.prepared(job)
-    with pytest.raises(RetryableError, match="rate limited"):
-        env.build_job.run_pr(job, case, redactor)
+    exc = env.work("fix_pr")
+    assert isinstance(exc, RetryableError) and "rate limited" in str(exc)
+    assert exc.retry_at == T0 + timedelta(minutes=2)  # shortly, not at once
     assert env.spec().status is FixStatus.BUILT
+    row = env.job_row("fix_pr")
+    assert (row["state"], row["attempts"]) == ("queued", 0)
 
 
 @pytest.mark.parametrize("status", [FixStatus.APPROVED, FixStatus.OPENED, FixStatus.FAILED])

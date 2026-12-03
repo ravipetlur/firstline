@@ -28,3 +28,6 @@ CREATE TABLE fix_approvals (
     approver TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+
+-- A job deferred until a time (a refusal that cannot succeed sooner); NULL: claimable now.
+ALTER TABLE jobs ADD COLUMN not_before TEXT;

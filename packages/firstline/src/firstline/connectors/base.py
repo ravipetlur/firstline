@@ -14,7 +14,15 @@ SOURCES_WITHOUT_INTERNAL_NOTES: frozenset[str] = frozenset({"github"})
 
 
 class RetryableError(Exception):
-    """Transient failure; the caller may retry."""
+    """Transient failure; the caller may retry.
+
+    `retry_at` (timezone-aware), when set, is the earliest time a retry can succeed (a kill
+    switch, a daily cap): the worker defers the job until then without using an attempt.
+    """
+
+    def __init__(self, *args: object, retry_at: datetime | None = None) -> None:
+        super().__init__(*args)
+        self.retry_at = retry_at
 
 
 class PermanentError(Exception):

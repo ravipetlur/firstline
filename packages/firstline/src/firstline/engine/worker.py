@@ -91,6 +91,16 @@ def _short(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {str(exc)[:200]}"
 
 
+def retry_later(queue: JobQueue, job: Job, exc: BaseException, error: str) -> None:
+    """Hand a retryable failure back to the queue: deferred until the error's `retry_at`
+    without using an attempt when it names one, else queued again (an attempt used)."""
+    retry_at = exc.retry_at if isinstance(exc, RetryableError) else None
+    if retry_at is not None:
+        queue.defer(job, retry_at, error)
+    else:
+        queue.fail(job, error, retryable=True)
+
+
 class Worker:
     def __init__(
         self,
@@ -184,7 +194,7 @@ class Worker:
         except (RetryableError, LLMRetryable) as exc:
             error = self._safe_error(exc)
             self._finish_open(open_runs, RunStatus.FAILED, {"error": error})
-            self._queue.fail(job, error, retryable=True)
+            retry_later(self._queue, job, exc, error)
         except (PermanentError, ValidationError) as exc:
             error = self._safe_error(exc)
             self._finish_open(open_runs, RunStatus.FAILED, {"error": error})

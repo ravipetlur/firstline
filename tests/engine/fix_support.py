@@ -27,6 +27,7 @@ from firstline.agents.fake import FakeCodeAgent, ScriptedBuild, ScriptedEdit
 from firstline.autonomy import ActionKind, Mode
 from firstline.case import Case, Comment, case_revision
 from firstline.config import BudgetConfig, FixConfig
+from firstline.connectors.base import RetryableError
 from firstline.connectors.code.catalog import FixRepoSpec, RepoSpec
 from firstline.connectors.code.fake import FakeCodeReader, FakeRepo
 from firstline.connectors.container_fake import FakeTestRunner
@@ -34,6 +35,7 @@ from firstline.connectors.fake import FAKE_BOT_ID, FakeNotifier, FakeTicketSourc
 from firstline.engine.fix_build_job import FixBuildJob
 from firstline.engine.fix_spec_job import FixSpecJob
 from firstline.engine.investigate_job import StageHooks
+from firstline.engine.worker import retry_later
 from firstline.lanes.investigate import CheckedFinding
 from firstline.llm.ledger import Ledger
 from firstline.llm.pricing import Pricing
@@ -600,6 +602,24 @@ class BuildEnv(FixEnv):
         self.queue.ack(job)
         return job
 
+    def work(self, stage: str) -> BaseException | None:
+        """Claim the next job (it must be `stage`) and finish it as the worker does: acked when
+        the run returns, a retryable error retried (deferred when it names a time), anything
+        else dead. Returns the error, if any."""
+        job = self.claim_stage(stage)
+        case, redactor = self.prepared(job)
+        run = self.build_job.run if stage == "fix_build" else self.build_job.run_pr
+        try:
+            run(job, case, redactor)
+        except RetryableError as exc:
+            retry_later(self.queue, job, exc, str(exc))
+            return exc
+        except Exception as exc:
+            self.queue.fail(job, str(exc), retryable=False)
+            return exc
+        self.queue.ack(job)
+        return None
+
     def run_pr(self) -> Job:
         job = self.claim_stage("fix_pr")
         case, redactor = self.prepared(job)
@@ -637,6 +657,13 @@ class BuildEnv(FixEnv):
 
     def outbox_rows(self) -> list[sqlite3.Row]:
         return self.conn.execute("SELECT * FROM outbox ORDER BY id").fetchall()
+
+    def job_row(self, stage: str) -> sqlite3.Row:
+        row = self.conn.execute(
+            "SELECT state, attempts, not_before, last_error FROM jobs WHERE stage=?", (stage,)
+        ).fetchone()
+        assert row is not None, stage
+        return row
 
     def proposal(self, row: sqlite3.Row) -> ActionProposal:
         return ActionProposal.model_validate_json(row["payload_json"])

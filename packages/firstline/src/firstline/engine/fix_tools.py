@@ -108,7 +108,6 @@ class BuildTools:
                     "not enough time left in this build for another test run (each may take "
                     f"{self._timeout_s} s)"
                 )
-            self._started += 1
             try:
                 dest = self._new_dest()
             except OSError:
@@ -117,7 +116,8 @@ class BuildTools:
                 tree = self._workspace.test_tree(dest, self._real)
             except (CodeReaderError, OSError):
                 shutil.rmtree(dest, ignore_errors=True)
-                raise ToolError(COPY_FAILED, retryable=True) from None
+                raise ToolError(COPY_FAILED, retryable=True) from None  # no run was used
+            self._started += 1
         try:
             run = self._runner.run(tree, self._repo, timeout_s=self._timeout_s, stop=self.stop)
         finally:
