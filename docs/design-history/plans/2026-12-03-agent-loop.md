@@ -80,7 +80,6 @@
   - `uv run ruff check .` and `uv run ruff format --check .`;
   - `uv run pyright` (0 errors) and `uv run lint-imports`;
   - the four replays in `CONTRIBUTING.md`, and from Task 13 the fifth.
-- Set `UV_CACHE_DIR=$TMPDIR/uvcache`.
 - Every existing `tests/agents/test_claude_sdk*.py` test passes unchanged throughout.
 - Commits: one per task, trailer `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`, never amend. No local paths or agent-process notes in committed files; ledgers go in the gitignored `.superpowers/`.
 
