@@ -293,7 +293,10 @@ Known limits:
   are out of reach for now.
 - Tests the agent writes can read the real binary files copied into the test tree and print
   them into test output, which goes back to the model. Redaction cannot catch a hex or base64
-  dump of a binary. Keep binary files out of repos you enable, or out of `paths`.
+  dump of a binary. `paths` does not help here: it only limits which files the agent may edit,
+  while the test tree holds every file the code catalog takes for the repo. Keep binary files
+  out of repos you enable, or leave them out of the catalog with the repo's `include` and
+  `exclude` in `repos.yaml`.
 - Docker: a `proxies` entry in the Docker client config is refused, because it would put
   environment variables into the container. Podman's `containers.conf` settings for `env`,
   `volumes` and `devices`, and the Docker daemon's own logging, are outside Firstline's
@@ -307,8 +310,9 @@ Known limits:
   for a click in `suggest`), expire after `spec_ttl_days`; a build job that dies fails its
   spec; and an approver can withdraw any blocking spec but an opened one (`W`, in the Review
   Inbox or on the ticket's timeline).
-- Anything that has to wait (the kill switch, a spend cap, a missing GitHub token, a source or
-  mirror outage) is retried later. It never gives up on its own.
+- Anything that has to wait (the kill switch, a spend cap or daily limit, a missing GitHub
+  token or a token GitHub refuses, a source or mirror outage) is retried later, and a wait
+  costs nothing toward the daily limits. It never gives up on its own.
 - The server-managed Claude Code settings limit from the investigate lane applies here too.
 
 ## Development

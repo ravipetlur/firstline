@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -27,9 +28,11 @@ from firstline.connectors.base import PermanentError, RetryableError
 from firstline.engine.fix_spec_job import LANE, LEASE_SECONDS, PROMPT_TAG, STAGE, stored_finding
 from firstline.ports.agent import PlannedChange, SpecRequest, SpecResult
 from firstline.ports.code import RepoUnavailableError
+from firstline.store.db import iso
 from firstline.store.fixes import BLOCKING, FixStatus
 
 D = Decimal
+NEXT_DAY = datetime(2026, 1, 2, tzinfo=UTC)
 
 
 def test_stage_constants() -> None:
@@ -280,18 +283,47 @@ def test_spec_not_blocked_by_finished_specs(status: FixStatus) -> None:
 
 
 def test_spec_daily_cap() -> None:
+    """A candidate over the daily cap waits for the next UTC day: never acked away."""
     env = FixEnv(keys=("SUP-1", "SUP-2"), cfg=FixConfig(enabled=True, max_specs_per_day=1))
     env.run()
-    env.run()
+    exc = env.work()
+    assert isinstance(exc, RetryableError) and "max_specs_per_day" in str(exc)
+    assert exc.retry_at == NEXT_DAY
     runs = env.spec_runs()
     assert [(s, o.get("reason")) for _, s, o in runs] == [
         ("done", None),
-        ("skipped", "max_specs_per_day"),
+        ("skipped", "deferred: max_specs_per_day"),
     ]
     assert runs[1][2]["max_specs_per_day"] == 1
     assert env.ledger_rows(runs[1][0]) == []
     assert [r.case_key for r in env.fake_agent.spec_requests] == ["SUP-1"]
     assert env.ledger.runs_reserved(lane="fix_spec") == 1
+    row = env.conn.execute(
+        "SELECT state, attempts, not_before FROM jobs WHERE key='SUP-2' AND stage='fix_spec'"
+    ).fetchone()
+    assert (row["state"], row["attempts"], row["not_before"]) == ("queued", 0, iso(NEXT_DAY))
+    env.clock.now = NEXT_DAY
+    assert env.work() is None
+    assert [r.case_key for r in env.fake_agent.spec_requests] == ["SUP-1", "SUP-2"]
+
+
+def test_spec_deferral_uses_no_daily_slot() -> None:
+    """A run released without spending (the agent never started) does not use a slot."""
+    agent = FakeCodeAgent(
+        {},
+        specs={
+            "SUP-1": spec_result(started=False, terminal="error", spend=[], sdk_cost_usd=None),
+            "SUP-2": spec_result(),
+        },
+    )
+    env = FixEnv(
+        agent=agent, keys=("SUP-1", "SUP-2"), cfg=FixConfig(enabled=True, max_specs_per_day=1)
+    )
+    env.run()
+    assert env.spec_runs()[0][2]["reason"] == "agent_not_started"
+    env.run()
+    assert [r.case_key for r in agent.spec_requests] == ["SUP-1", "SUP-2"]
+    assert env.spec_rows()[-1].status is FixStatus.PENDING
 
 
 def test_spec_kill_switch() -> None:
@@ -334,13 +366,22 @@ def test_spec_kill_switch_stops_the_agent_at_its_checkpoint() -> None:
 
 def test_spec_budget_refused() -> None:
     env = FixEnv(budget=BudgetConfig(per_day_usd=D("0.5")))
-    env.run()
+    exc = env.work()
+    assert isinstance(exc, RetryableError) and exc.retry_at == NEXT_DAY
     run_id, status, out = env.spec_run()
-    assert status == "refused"
-    assert (out["reason"], out["scope"]) == ("budget", "day")
+    assert status == "skipped"
+    assert (out["reason"], out["scope"]) == ("deferred: budget", "day")
     assert env.ledger_rows(run_id) == []
     assert env.fake_agent.spec_requests == []
     assert env.spec_rows() == []
+
+
+def test_spec_month_budget_waits_for_the_next_month() -> None:
+    env = FixEnv(budget=BudgetConfig(per_month_usd=D("0.5")))
+    exc = env.work()
+    assert isinstance(exc, RetryableError)
+    assert exc.retry_at == datetime(2026, 2, 1, tzinfo=UTC)
+    assert env.spec_run()[2]["scope"] == "month"
 
 
 def test_spec_skipped_without_a_stored_finding() -> None:
@@ -487,8 +528,9 @@ def test_unavailable_mirror_before_the_agent_is_retryable_and_released() -> None
     env.repo.synced = False
     with pytest.raises(RetryableError):
         env.run()
-    run_id, status, _ = env.spec_run()
-    assert status == "failed"
+    run_id, status, out = env.spec_run()
+    assert status == "skipped"  # deferred, nothing spent
+    assert out["reason"].startswith("deferred: ")
     assert [r["status"] for r in env.ledger_rows(run_id)] == ["released"]
     assert env.fake_agent.spec_requests == []
 
@@ -504,8 +546,9 @@ def test_mirror_gone_before_the_real_tree_is_read_is_retryable_and_released(
     monkeypatch.setattr(env.reader, "real_paths", gone)
     with pytest.raises(RetryableError):
         env.run()
-    run_id, status, _ = env.spec_run()
-    assert status == "failed"
+    run_id, status, out = env.spec_run()
+    assert status == "skipped"  # deferred, nothing spent
+    assert out["reason"].startswith("deferred: ")
     assert [r["status"] for r in env.ledger_rows(run_id)] == ["released"]
     assert env.fake_agent.spec_requests == []
 

@@ -14,7 +14,7 @@ file per visible text file, line for line), for tools that only read plain files
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Literal, Protocol
@@ -200,9 +200,10 @@ class SnapshotExporter(Protocol):
 
 @dataclass(frozen=True)
 class RealFile:
-    """A file's raw bytes at a commit, and whether git marks it executable."""
+    """A file's raw bytes at a commit, and whether git marks it executable. The bytes are
+    real (unredacted): they never appear in a repr, a log line or an error."""
 
-    data: bytes
+    data: bytes = field(repr=False)
     executable: bool
 
 

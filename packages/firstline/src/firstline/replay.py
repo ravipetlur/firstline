@@ -162,7 +162,8 @@ def run_replay(
         app.run_until_idle()
         if fix:
             # The replay approves every pending spec itself (audited as `replay`), then builds.
-            assert app.fixes is not None
+            if app.fixes is None:  # never skipped, unlike an assert under `python -O`
+                raise RuntimeError("replay: the fix lane is on but the app has no fix store")
             for spec_id in _pending_specs(app.conn):
                 app.fixes.approve(spec_id, REPLAY_APPROVER, app.queue, actor=REPLAY_APPROVER)
             app.run_until_idle()

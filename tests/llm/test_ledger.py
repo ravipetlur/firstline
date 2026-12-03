@@ -285,3 +285,21 @@ def test_runs_reserved_is_per_utc_day() -> None:
     assert led.runs_reserved(lane="investigate") == 1
     t[0] = datetime(2026, 12, 2, 0, 1, tzinfo=UTC)
     assert led.runs_reserved(lane="investigate") == 0
+
+
+def test_runs_reserved_without_released_counts_only_spent_or_open_runs() -> None:
+    """The fix lanes' daily caps: a run whose reservation was released (a deferral, nothing
+    spent) does not use a slot; investigate keeps counting every run that reserved."""
+    conn, led = _ledger()
+    conn.execute(
+        "INSERT INTO jobs (id, source, key, revision, created_at) VALUES (1,'s','k','r','t')"
+    )
+    for run_id in ("a", "b", "c"):
+        conn.execute(
+            "INSERT INTO runs (run_id, job_id, lane) VALUES (?, 1, 'fix_build')", (run_id,)
+        )
+    _settle(led, led.reserve("a", D("1"), essential=False), "0.5")  # spent
+    led.release(led.reserve("b", D("1"), essential=False))  # deferred: nothing spent
+    led.reserve("c", D("1"), essential=False)  # open
+    assert led.runs_reserved(lane="fix_build") == 3
+    assert led.runs_reserved(lane="fix_build", include_released=False) == 2

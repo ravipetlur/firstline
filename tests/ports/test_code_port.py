@@ -43,3 +43,11 @@ def test_commit_info_has_no_author_fields() -> None:
 )
 def test_errors_share_base(error: type[Exception]) -> None:
     assert issubclass(error, CodeReaderError)
+
+
+def test_real_file_repr_never_prints_its_bytes() -> None:
+    from firstline.ports.code import RealFile
+
+    shown = repr(RealFile(data=b"password = hunter2-synthetic", executable=False))
+    assert "hunter2" not in shown
+    assert "executable=False" in shown

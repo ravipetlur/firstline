@@ -6,10 +6,17 @@ rules (investigate keeps its own copy):
 - `run`: extends the lease to the stage's lease, never reviving a lapsed one (a lost lease
   before the start is a retryable error), records the run, lends the Redactor to the worker,
   and stores the outcome. A failure after the agent was called (`Progress.spent`) is never
-  retried: a retry would pay for a second run of the same job.
+  retried: a retry would pay for a second run of the same job. A deferral where nothing was
+  spent (a retryable error naming its `retry_at`) is recorded SKIPPED, reason
+  `deferred: <why>`, not FAILED.
 - `admit`: the kill switch (the config's `safety.kill_switch` or the settings switch), then
-  the stage's daily cap (runs that reached a reservation today, whatever their outcome), then
-  the reservation of the stage's own per-run cap (day and month caps still apply).
+  the stage's daily cap (runs with a settled or open reservation today: a released one, a
+  deferral that spent nothing, uses no slot), then the reservation of the stage's own per-run
+  cap (day and month caps still apply).
+- `refusal_retry`: when a refused run can next succeed: the kill switch KILL_SWITCH_RETRY on,
+  doubling for each consecutive kill-switch deferral of the same job up to
+  KILL_SWITCH_MAX_RETRY; the daily cap and the day budget the next UTC day; the month budget
+  the next month.
 - `export`: a snapshot of one repo; then the lease is extended again (never revived) and the
   kill switch re-read, so the agent starts with a full lease. A mirror that is not available
   is a retryable error (the agent never ran), here and in `real_paths`, deferred by
@@ -22,11 +29,12 @@ rules (investigate keeps its own copy):
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -48,12 +56,37 @@ from firstline.ports.code import (
 from firstline.safety.redact import Redactor
 from firstline.store import Job, JobQueue, RunStatus, RunStore, SettingsStore
 
-__all__ = ["MIRROR_RETRY", "AgentStage", "Progress", "Refusal"]
+__all__ = [
+    "KILL_SWITCH_MAX_RETRY",
+    "KILL_SWITCH_RETRY",
+    "MIRROR_RETRY",
+    "AgentStage",
+    "Progress",
+    "Refusal",
+    "next_utc_day",
+    "next_utc_month",
+]
 
 log = logging.getLogger(__name__)
 
 # A mirror that is not available (mid-sync, say) is tried again after this, not at once.
 MIRROR_RETRY = timedelta(minutes=3)
+# The kill switch: the first deferral waits this long, each consecutive one twice as long, up
+# to the cap (a switch left on for a day costs a run record an hour, not every five minutes).
+KILL_SWITCH_RETRY = timedelta(minutes=5)
+KILL_SWITCH_MAX_RETRY = timedelta(hours=1)
+_KILL_SWITCH_DEFERRED = "deferred: kill_switch"
+
+
+def next_utc_day(now: datetime) -> datetime:
+    start = now.astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+    return start + timedelta(days=1)
+
+
+def next_utc_month(now: datetime) -> datetime:
+    utc = now.astimezone(UTC)
+    year, month = (utc.year + 1, 1) if utc.month == 12 else (utc.year, utc.month + 1)
+    return datetime(year, month, 1, tzinfo=UTC)
 
 
 @dataclass
@@ -121,8 +154,15 @@ class AgentStage:
         try:
             status = body(run_id, progress)
         except BaseException as exc:
-            progress.output["error"] = hooks.safe_error(exc, redactor)
-            self._runs.finish(run_id, RunStatus.FAILED, progress.output)
+            out = progress.output
+            out["error"] = hooks.safe_error(exc, redactor)
+            if not progress.spent and isinstance(exc, RetryableError) and exc.retry_at is not None:
+                # Deferred, nothing spent: a skip until `retry_at`, not a failure.
+                why = out.get("reason")
+                out["reason"] = f"deferred: {why if isinstance(why, str) and why else out['error']}"
+                self._runs.finish(run_id, RunStatus.SKIPPED, out)
+                raise
+            self._runs.finish(run_id, RunStatus.FAILED, out)
             if progress.spent and isinstance(exc, RetryableError | LLMRetryable):
                 raise PermanentError(
                     f"{self.lane} failed after the agent ran: {type(exc).__name__}"
@@ -163,12 +203,42 @@ class AgentStage:
         `usd` as this run's own cap, in that order: the reservation id, or why not."""
         if self.kill_switch_on():
             return Refusal(RunStatus.SKIPPED, {"reason": "kill_switch"})
-        if self._ledger.runs_reserved(lane=self.lane) >= max_per_day:
+        if self._ledger.runs_reserved(lane=self.lane, include_released=False) >= max_per_day:
             return Refusal(RunStatus.SKIPPED, {"reason": cap, cap: max_per_day})
         try:
             return self._ledger.reserve(run_id, usd, essential=False, per_run_cap=usd)
         except BudgetExceeded as exc:
             return Refusal(RunStatus.REFUSED, {"reason": "budget", "scope": exc.scope})
+
+    def refusal_retry(self, job: Job, run_id: str, detail: Mapping[str, Any]) -> datetime:
+        """When a run `admit` refused can next succeed: the kill switch `kill_switch_retry`;
+        the daily cap and the day budget the next UTC day; the month budget the next month."""
+        now = self._clock()
+        if detail.get("reason") == "kill_switch":
+            return self.kill_switch_retry(job, run_id)
+        if detail.get("scope") == "month":
+            return next_utc_month(now)
+        return next_utc_day(now)
+
+    def kill_switch_retry(self, job: Job, run_id: str) -> datetime:
+        """KILL_SWITCH_RETRY from now, doubled for each run of this job just before this one
+        that was deferred by the kill switch too, capped at KILL_SWITCH_MAX_RETRY."""
+        rows = self._conn.execute(
+            "SELECT status, output_json FROM runs WHERE job_id=? AND run_id != ?"
+            " ORDER BY rowid DESC LIMIT 8",
+            (job.id, run_id),
+        ).fetchall()
+        streak = 0
+        for r in rows:
+            try:
+                reason = json.loads(r["output_json"] or "{}").get("reason")
+            except (ValueError, AttributeError):
+                reason = None
+            if r["status"] != RunStatus.SKIPPED.value or reason != _KILL_SWITCH_DEFERRED:
+                break
+            streak += 1
+        wait = min(KILL_SWITCH_RETRY * (2**streak), KILL_SWITCH_MAX_RETRY)
+        return self._clock() + wait
 
     # -- snapshot and agent ------------------------------------------------------------------
 

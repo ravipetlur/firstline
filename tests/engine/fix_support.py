@@ -366,6 +366,19 @@ class FixEnv:
         self.queue.ack(job)
         return job
 
+    def work(self) -> BaseException | None:
+        """Claim the next fix_spec job and finish it as the worker does: acked when the run
+        returns, a retryable error deferred (or retried). Returns the error, if any."""
+        job = self.claim()
+        case, redactor = self.prepared(job)
+        try:
+            self.spec_job.run(job, case, redactor)
+        except RetryableError as exc:
+            retry_later(self.queue, job, exc, str(exc))
+            return exc
+        self.queue.ack(job)
+        return None
+
     # -- reading -----------------------------------------------------------------------------
 
     def spec_runs(self) -> list[tuple[str, str, dict[str, Any]]]:

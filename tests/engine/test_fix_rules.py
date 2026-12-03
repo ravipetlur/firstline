@@ -398,3 +398,25 @@ def test_validate_spec_never_echoes_a_refused_path() -> None:
     assert reasons
     assert all(ORIGINAL not in r and "jane.doe" not in r for r in reasons)
     assert any(r.startswith("<change #1>") for r in reasons)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "src/a‮b.py",  # right-to-left override (Cf)
+        "src/a​b.py",  # zero-width space (Cf)
+        "src/a⁦b.py",  # isolate (Cf)
+        "src/a﻿b.py",  # BOM in a name (Cf)
+        "src/a b.py",  # line separator (Zl)
+        "src/a b.py",  # paragraph separator (Zp)
+        "src/a\x07b.py",  # control (Cc)
+        "src/a\x85b.py",  # next line (Cc)
+        "src/café.py",  # not NFC
+    ],
+)
+def test_path_with_bidi_format_or_control_characters_refused(path: str) -> None:
+    assert RULES.refusal(path) is not None
+
+
+def test_nfc_non_ascii_path_allowed() -> None:
+    assert RULES.refusal("src/café.py") is None

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import difflib
 import re
+import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
@@ -57,6 +58,9 @@ PLACEHOLDER = re.compile(r"<[A-Z]+_[0-9a-f]{6}>")
 _REDACTED_MARKER = "<REDACTED_"
 # A spec's prose is checked for copied ticket text at the assist-note shingle (12 words).
 TICKET_QUOTE_WORDS = 12
+# Unicode categories a changed path may never contain: control (Cc), format (Cf: bidi
+# overrides, zero-width characters), line and paragraph separators (Zl, Zp).
+_UNSAFE_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
 
 
 def _matches_any(patterns: Sequence[str], path: str) -> bool:
@@ -70,6 +74,12 @@ class PathRules:
     allow_manifests: bool
 
     def refusal(self, path: str) -> str | None:
+        if any(unicodedata.category(ch) in _UNSAFE_CATEGORIES for ch in path):
+            # Bidi overrides, zero-width and other format characters make a path read as
+            # another one in a diff or a review.
+            return "path has a control, format or line separator character"
+        if unicodedata.normalize("NFC", path) != path:
+            return "path is not in Unicode normal form (NFC)"
         try:
             clean = normalize_path(path)
         except PathNotAllowedError:

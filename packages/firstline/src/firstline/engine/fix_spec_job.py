@@ -13,8 +13,12 @@ agent was called is never retried.
 3. `wants` again, short of the kill switch: the lane on, `draft_pr` not off (the settings
    override beats the configured mode, as Writeback reads it), the candidate rules
    (`lanes.fix.fix_candidate`) and no blocking spec for the ticket; else SKIPPED.
-4. The kill switch, then `max_specs_per_day`: SKIPPED. Reserves `max_usd_per_spec` as the
-   run's own cap; BudgetExceeded is REFUSED with its scope.
+4. The kill switch: SKIPPED (no spec is drafted while it is on; the investigation's handoff
+   checks it too). Then `max_specs_per_day` (runs that spent or still hold a reservation
+   today) and the reservation of `max_usd_per_spec` as the run's own cap: a refusal is a
+   `RetryableError` with `retry_at` (the next UTC day; the next month for the month budget),
+   so the worker defers the candidate without using an attempt and the run is SKIPPED
+   (`deferred: <why>`).
 5. Exports a snapshot of the one repo into a fresh temporary directory (removed afterwards);
    then the lease is extended and the kill switch re-read (SKIPPED, the reservation
    released). Reads the real tree's paths at the snapshot's commit. A mirror that is not
@@ -54,6 +58,7 @@ from firstline.autonomy import ActionKind, Mode, effective_mode
 from firstline.case import Case
 from firstline.clock import utcnow
 from firstline.config import FixConfig
+from firstline.connectors.base import RetryableError
 from firstline.connectors.code.catalog import RepoSpec
 from firstline.engine import investigate_job as investigate
 from firstline.engine.agent_spend import SDK_BUDGET_SHARE
@@ -282,7 +287,13 @@ class FixSpecJob:
         )
         if isinstance(admitted, Refusal):
             out.update(admitted.detail)
-            return admitted.status
+            if admitted.detail.get("reason") == "kill_switch":
+                return admitted.status
+            # The daily cap or the budget: the candidate waits for its slot, never dropped.
+            raise RetryableError(
+                f"{LANE} not admitted: {admitted.detail['reason']}",
+                retry_at=self._stage.refusal_retry(job, run_id, admitted.detail),
+            )
         rid, reserved = admitted, cfg.max_usd_per_spec
         out.update(reserved_usd=str(reserved), repo=repo)
 

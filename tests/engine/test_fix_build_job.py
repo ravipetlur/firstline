@@ -363,7 +363,7 @@ def test_build_agent_not_started_is_released_and_deferred() -> None:
     assert isinstance(exc, RetryableError) and "agent_not_started" in str(exc)
     assert exc.retry_at == T0 + timedelta(minutes=5)
     run_id, status, out = env.build_run()
-    assert (status, out["reason"]) == ("failed", "agent_not_started")
+    assert (status, out["reason"]) == ("skipped", "deferred: agent_not_started")
     assert [r["status"] for r in env.ledger_rows(run_id)] == ["released"]
     assert env.spec().status is FixStatus.APPROVED
     assert env.outbox_rows() == []
@@ -467,7 +467,8 @@ def _refused(
     assert isinstance(exc, RetryableError) and reason in str(exc)
     assert exc.retry_at == until
     run_id, status, out = env.build_run()
-    assert (status, out["reason"]) == ("failed", reason)
+    # A deferral where nothing was spent is a skip, not a failure.
+    assert (status, out["reason"]) == ("skipped", f"deferred: {reason}")
     assert env.spec().status is FixStatus.APPROVED
     assert env.build_agent.build_requests == []
     assert tuple(r["status"] for r in env.ledger_rows(run_id)) == ledger
@@ -551,8 +552,9 @@ def test_build_mirror_unavailable_is_deferred_and_released() -> None:
     exc = env.work("fix_build")
     assert isinstance(exc, RetryableError) and "not available" in str(exc)
     assert exc.retry_at == T0 + timedelta(minutes=3)
-    run_id, status, _ = env.build_run()
-    assert status == "failed"
+    run_id, status, out = env.build_run()
+    assert status == "skipped"
+    assert out["reason"].startswith("deferred: ") and "not available" in out["reason"]
     assert env.spec().status is FixStatus.APPROVED
     assert [r["status"] for r in env.ledger_rows(run_id)] == ["released"]
     assert env.build_agent.build_requests == []
@@ -1035,3 +1037,88 @@ def test_auto_moved_to_suggest_before_a_deferred_pr_opens_by_a_click() -> None:
     assert env.spec().status is FixStatus.OPENED
     assert len(env.host.opened) == 1
     assert len(env.build_agent.build_requests) == 1  # built once
+
+
+# -- minors: deferrals spend no cap slot, are skips, and back off; the lease survives prep ----
+
+
+def test_build_deferral_uses_no_daily_slot() -> None:
+    """A deferral released its reservation: it must not count toward max_builds_per_day."""
+    env = BuildEnv(cfg=FixConfig(enabled=True, max_builds_per_day=1))
+    env.repo.synced = False  # the mirror is mid-sync: deferred, the reservation released
+    exc = env.work("fix_build")
+    assert isinstance(exc, RetryableError) and exc.retry_at is not None
+    env.repo.synced = True
+    env.clock.now = exc.retry_at
+    assert env.work("fix_build") is None
+    assert env.spec().status is FixStatus.BUILT
+    assert len(env.build_agent.build_requests) == 1
+
+
+def test_kill_switch_deferral_backs_off_to_an_hour() -> None:
+    env = BuildEnv()
+    env.settings.set_kill_switch(True, actor="test")
+    waits: list[timedelta] = []
+    for _ in range(7):
+        start = env.clock()
+        exc = env.work("fix_build")
+        assert isinstance(exc, RetryableError) and exc.retry_at is not None
+        waits.append(exc.retry_at - start)
+        env.clock.now = exc.retry_at
+    minutes = [int(w.total_seconds() // 60) for w in waits]
+    assert minutes == [5, 10, 20, 40, 60, 60, 60]
+    assert [s for _, s, _ in env.lane_runs("fix_build")] == ["skipped"] * 7
+    assert env.job_row("fix_build")["attempts"] == 0
+    env.settings.set_kill_switch(False, actor="test")
+    assert env.work("fix_build") is None
+    assert env.spec().status is FixStatus.BUILT
+
+
+def test_lease_renewed_after_the_workspace_is_prepared(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A big repo's clean-line map can take minutes: the agent still starts with a full
+    lease."""
+    import firstline.engine.fix_build_job as fb
+
+    env_ref: list[BuildEnv] = []
+    real = fb.CleanMap.build
+    seen: list[str] = []
+
+    def slow(*args: Any, **kwargs: Any) -> Any:
+        env_ref[0].clock.advance(800)
+        return real(*args, **kwargs)
+
+    def started(req: BuildRequest) -> BuildResult:
+        env = env_ref[0]
+        row = env.conn.execute("SELECT lease_expires_at FROM jobs WHERE stage='fix_build'")
+        seen.append(row.fetchone()["lease_expires_at"])
+        seen.append(iso(env.clock() + timedelta(seconds=900)))
+        req.tools.edit_file(GOOD_EDIT.path, GOOD_EDIT.old_text, GOOD_EDIT.new_text)
+        return build_result()
+
+    monkeypatch.setattr(fb.CleanMap, "build", staticmethod(slow))
+    env = BuildEnv(agent=CallbackBuildAgent(started))
+    env_ref.append(env)
+    env.run_build()
+    assert seen[0] == seen[1]
+    assert env.spec().status is FixStatus.BUILT
+
+
+def test_lease_lost_while_preparing_defers_and_releases(monkeypatch: pytest.MonkeyPatch) -> None:
+    import firstline.engine.fix_build_job as fb
+
+    env_ref: list[BuildEnv] = []
+    real = fb.CleanMap.build
+
+    def too_slow(*args: Any, **kwargs: Any) -> Any:
+        env_ref[0].clock.advance(901)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(fb.CleanMap, "build", staticmethod(too_slow))
+    env = BuildEnv()
+    env_ref.append(env)
+    exc = env.work("fix_build")
+    assert isinstance(exc, RetryableError) and "lease" in str(exc)
+    run_id, _, _ = env.build_run()
+    assert [r["status"] for r in env.ledger_rows(run_id)] == ["released"]
+    assert env.spec().status is FixStatus.APPROVED
+    assert env.build_agent.build_requests == []
