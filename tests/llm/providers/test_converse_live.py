@@ -26,6 +26,7 @@ from firstline.llm.converse import (
 
 _ANTHROPIC_KEY_ENV = "FIRSTLINE_LIVE_ANTHROPIC_KEY"
 _OPENAI_KEY_ENV = "FIRSTLINE_LIVE_OPENAI_KEY"
+_GEMINI_KEY_ENV = "FIRSTLINE_LIVE_GEMINI_KEY"
 
 
 def _request(model: str, turns: tuple[Turn, ...]) -> ConverseRequest:
@@ -70,5 +71,17 @@ def test_openai_tool_loop_live() -> None:
 
     provider = OpenAIProvider(api_key=os.environ[_OPENAI_KEY_ENV])
     model = os.environ.get("FIRSTLINE_LIVE_OPENAI_MODEL", "gpt-5")
+    assert provider.model_available(model) is True
+    _two_turn_loop(provider, model)
+
+
+@pytest.mark.live
+@pytest.mark.enable_socket
+@pytest.mark.skipif(not os.environ.get(_GEMINI_KEY_ENV), reason=f"set {_GEMINI_KEY_ENV}")
+def test_gemini_tool_loop_live() -> None:
+    from firstline.llm.providers.gemini import GeminiProvider
+
+    provider = GeminiProvider(api_key=os.environ[_GEMINI_KEY_ENV])
+    model = os.environ.get("FIRSTLINE_LIVE_GEMINI_MODEL", "gemini-3-pro-preview")
     assert provider.model_available(model) is True
     _two_turn_loop(provider, model)

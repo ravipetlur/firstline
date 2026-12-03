@@ -12,27 +12,86 @@ PROHIBITED_CONTENT, BLOCKLIST, SPII) become `LLMRefusal`. `effort` maps to
 built with an explicit timeout (milliseconds) and no SDK retries (`retry_options` unset); the
 engine owns retries. 429 and 5xx (`ClientError` 429, `ServerError`) and transport errors are
 `LLMRetryable`.
+
+Tool calling (`converse`) is `models.generate_content` with `config` (a dict the SDK validates into
+`GenerateContentConfig`):
+
+- `tools=[Tool(function_declarations=[FunctionDeclaration(name, description,
+  parameters_json_schema), ...])]` (the SDK writes `parameters_json_schema` snake_case on the wire,
+  as it does `thinking_level`; the API accepts proto field names).
+  A strict tool's schema comes from `model_json_schema()` or the given dict with `$ref`s inlined,
+  every object closed (`additionalProperties: false`) and `default` dropped; Gemini has no strict
+  flag and supports bounds such as `minLength`, so those stay. A non-strict tool's schema is sent
+  as given.
+- `automatic_function_calling={"disable": True}`; no `tool_config` (tool choice is never forced).
+- `system_instruction`, `max_output_tokens`, and `thinking_config` from the same mapping as
+  `complete` (`gemini-3*` only; `low`, `medium` and `high` pass through; `xhigh` and `max` become
+  HIGH, the highest level `ThinkingLevel` has).
+- `http_options={"timeout": <milliseconds>}`, the SDK's per-request override of the client timeout.
+
+`contents`: a `UserTurn` is a user content with one text part. An `AssistantTurn` goes back as the
+candidate's `types.Content` object exactly as received (thought signatures on the parts included;
+`AssistantTurn.state`); a turn made elsewhere is rebuilt from its text and calls. A
+`ToolResultsTurn` is one user content: a `function_response` part per result in call order
+(`name`, `response={"output": text}`, or `{"error": text}` for an error result; `id` only when the
+call part carried one), then the note as a text part.
+
+Response: the first candidate's `content.parts`. A part with `function_call` is a call (`name`,
+`args`); a call without an `id` is named `call-<turn>-<n>`, where `<turn>` counts the assistant
+turns before this one and `<n>` is the call's 0-based position. Text is the parts that are text and
+not `thought`. A call at the end of a response whose `finish_reason` is MAX_TOKENS is cut off: it is
+returned with no arguments and a fixed error. Stop: MAX_TOKENS is `max_tokens`; otherwise calls
+give `tool_use`, STOP `end_turn`, anything else `other`. A blocked prompt (`prompt_feedback.
+block_reason`) or a blocked finish reason raises `LLMRefusal` (fixed text, with usage per model).
+Usage is `usage_metadata` under `model_version`.
+
+Errors: `ServerError` and a 429 `ClientError` raise `LLMRetryable(maybe_billed=False)`, any other
+4xx `LLMRejected(status)`. The SDK does not wrap transport errors: the `httpx`/`httpx2` exception
+propagates as is, so a transport error is `LLMRetryable`, with `maybe_billed=False` only when it is
+a `ConnectError` or `ConnectTimeout` (nothing was sent). Messages carry the exception's type name
+only, raised `from None`.
+
+`model_available` calls `models.get(model=...)`: a model gives True, a 404 False, any other error
+None.
 """
 
 from __future__ import annotations
 
-from typing import Any
+import copy
+from collections.abc import Sequence
+from typing import Any, Literal
 
 from google import genai
 from google.genai import errors, types
 
+from firstline.llm.converse import (
+    AssistantTurn,
+    ConverseRequest,
+    ConverseResponse,
+    ToolCall,
+    ToolResultsTurn,
+    ToolSpec,
+    Turn,
+    UserTurn,
+)
 from firstline.llm.types import (
     LLMOutputInvalid,
     LLMRefusal,
+    LLMRejected,
     LLMRequest,
     LLMResponse,
     LLMRetryable,
+    ModelUsage,
     Usage,
 )
 
 _TIMEOUT_MS = 120_000
 _BLOCKED = {"SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "IMAGE_SAFETY"}
-_LEVELS = {"low": "LOW", "medium": "MEDIUM", "high": "HIGH"}
+# `xhigh` and `max` map to the highest level Gemini accepts.
+_LEVELS = {"low": "LOW", "medium": "MEDIUM", "high": "HIGH", "xhigh": "HIGH", "max": "HIGH"}
+_Stop = Literal["tool_use", "end_turn", "max_tokens", "other"]
+_CUT_OFF = "the call was cut off at the output token limit"
+_REFUSED = "the model refused the request"
 
 
 def _name(value: Any) -> str:
@@ -42,6 +101,20 @@ def _name(value: Any) -> str:
 def _is_transport_error(exc: Exception) -> bool:
     return any(
         c.__name__ == "TransportError" and c.__module__.startswith("httpx")
+        for c in type(exc).__mro__
+    )
+
+
+def _thinking_config(model: str, effort: str) -> types.ThinkingConfig | None:
+    """The thinking level for `effort`, shared by `complete` and `converse` (`gemini-3*` only)."""
+    if model.startswith("gemini-3") and effort in _LEVELS:
+        return types.ThinkingConfig(thinking_level=_LEVELS[effort])  # type: ignore[arg-type]
+    return None
+
+
+def _never_connected(exc: Exception) -> bool:
+    return any(
+        c.__name__ in ("ConnectError", "ConnectTimeout") and c.__module__.startswith("httpx")
         for c in type(exc).__mro__
     )
 
@@ -75,6 +148,123 @@ def _contents(req: LLMRequest) -> list[dict[str, Any]]:
     return out
 
 
+def _inline_refs(node: Any, defs: dict[str, Any], depth: int = 0) -> Any:
+    if isinstance(node, list):
+        return [_inline_refs(n, defs, depth) for n in node]  # pyright: ignore[reportUnknownVariableType]
+    if not isinstance(node, dict):
+        return node
+    schema: dict[str, Any] = node  # pyright: ignore[reportUnknownVariableType]
+    ref = schema.get("$ref")
+    if isinstance(ref, str) and ref.rsplit("/", 1)[-1] in defs and depth < 16:
+        return _inline_refs(defs[ref.rsplit("/", 1)[-1]], defs, depth + 1)
+    return {
+        k: _inline_refs(v, defs, depth) for k, v in schema.items() if k not in ("$defs", "default")
+    }
+
+
+def _close(node: Any) -> None:
+    """Close every object schema (`additionalProperties: false`) in place."""
+    if isinstance(node, list):
+        for n in node:  # pyright: ignore[reportUnknownVariableType]
+            _close(n)
+    elif isinstance(node, dict):
+        schema: dict[str, Any] = node  # pyright: ignore[reportUnknownVariableType]
+        if schema.get("type") == "object" and "properties" in schema:
+            schema.setdefault("additionalProperties", False)
+        for key, value in schema.items():
+            if key != "properties":
+                _close(value)
+        props = schema.get("properties")
+        if isinstance(props, dict):
+            for sub in props.values():  # pyright: ignore[reportUnknownVariableType]
+                _close(sub)
+
+
+def _declaration(spec: ToolSpec) -> types.FunctionDeclaration:
+    if spec.input_model is not None:
+        schema: dict[str, Any] = spec.input_model.model_json_schema()
+    else:
+        schema = copy.deepcopy(dict(spec.input_schema or {}))
+    if spec.strict:
+        schema = _inline_refs(schema, dict(schema.get("$defs") or {}))
+        _close(schema)
+    # A typed object, so the SDK writes the wire name `parametersJsonSchema` and leaves the
+    # schema's own keys (property names included) untouched.
+    return types.FunctionDeclaration(
+        name=spec.name, description=spec.description, parameters_json_schema=schema
+    )
+
+
+def _call_ids(content: types.Content) -> set[str]:
+    return {
+        p.function_call.id for p in content.parts or () if p.function_call and p.function_call.id
+    }
+
+
+def _contents_for(turns: Sequence[Turn]) -> list[Any]:
+    out: list[Any] = []
+    native: set[str] = set()  # call ids the vendor made (the rest are ours: never sent back)
+    for turn in turns:
+        if isinstance(turn, UserTurn):
+            out.append({"role": "user", "parts": [{"text": turn.text}]})
+        elif isinstance(turn, AssistantTurn):
+            if isinstance(turn.state, types.Content):
+                native = _call_ids(turn.state)
+                out.append(turn.state)
+                continue
+            native = set()
+            parts: list[dict[str, Any]] = [{"text": turn.text}] if turn.text else []
+            for call in turn.tool_calls:
+                args = dict(call.arguments) if call.arguments is not None else {}
+                parts.append({"function_call": {"name": call.name, "args": args}})
+            out.append({"role": "model", "parts": parts})
+        else:
+            out.append(_results(turn, native))
+    return out
+
+
+def _results(turn: ToolResultsTurn, native: set[str]) -> dict[str, Any]:
+    parts: list[dict[str, Any]] = []
+    for r in turn.results:
+        response = {"error": r.content} if r.is_error else {"output": r.content}
+        part: dict[str, Any] = {"name": r.name, "response": response}
+        if r.call_id in native:
+            part["id"] = r.call_id
+        parts.append({"function_response": part})
+    if turn.note:
+        parts.append({"text": turn.note})
+    return {"role": "user", "parts": parts}
+
+
+def _tool_calls(parts: Sequence[types.Part], turn_index: int, cut: bool) -> tuple[ToolCall, ...]:
+    calls: list[ToolCall] = []
+    for i, part in enumerate(parts):
+        fc = part.function_call
+        if fc is None:
+            continue
+        call_id = fc.id or f"call-{turn_index}-{len(calls)}"
+        name = fc.name or ""
+        if cut and i == len(parts) - 1:
+            calls.append(ToolCall(call_id, name, None, error=_CUT_OFF))
+        else:
+            calls.append(ToolCall(call_id, name, dict(fc.args or {})))
+    return tuple(calls)
+
+
+def _map_error(exc: Exception) -> Exception | None:
+    """The neutral error for a vendor or transport failure, or None to propagate it."""
+    if isinstance(exc, errors.APIError):
+        code = int(exc.code or 0)
+        if isinstance(exc, errors.ServerError) or code == 429 or code >= 500:
+            return LLMRetryable(type(exc).__name__, maybe_billed=False)
+        if 400 <= code < 500:
+            return LLMRejected(code)
+        return None
+    if _is_transport_error(exc):
+        return LLMRetryable(type(exc).__name__, maybe_billed=not _never_connected(exc))
+    return None
+
+
 class GeminiProvider:
     name = "gemini"
 
@@ -91,8 +281,9 @@ class GeminiProvider:
         if req.output_schema is not None:
             config["response_mime_type"] = "application/json"
             config["response_schema"] = req.output_schema
-        if req.model.startswith("gemini-3") and req.effort in _LEVELS:
-            config["thinking_config"] = types.ThinkingConfig(thinking_level=_LEVELS[req.effort])  # type: ignore[arg-type]
+        thinking = _thinking_config(req.model, req.effort)
+        if thinking is not None:
+            config["thinking_config"] = thinking
         try:
             response = self._client.models.generate_content(  # pyright: ignore[reportUnknownMemberType]
                 model=req.model,
@@ -143,3 +334,74 @@ class GeminiProvider:
                 raise LLMRetryable(f"{type(exc).__name__}: {exc}") from exc
             raise
         return result.total_tokens or 0
+
+    def converse(self, req: ConverseRequest) -> ConverseResponse:
+        config: dict[str, Any] = {
+            "system_instruction": req.system,
+            "max_output_tokens": req.max_tokens,
+            "automatic_function_calling": {"disable": True},
+            "http_options": {"timeout": int(req.timeout_s * 1000)},
+        }
+        if req.tools:
+            config["tools"] = [
+                types.Tool(function_declarations=[_declaration(t) for t in req.tools])
+            ]
+        thinking = _thinking_config(req.model, req.effort)
+        if thinking is not None:
+            config["thinking_config"] = thinking
+        try:
+            response = self._client.models.generate_content(  # pyright: ignore[reportUnknownMemberType]
+                model=req.model,
+                contents=_contents_for(req.turns),
+                config=config,  # type: ignore[arg-type]
+            )
+        except Exception as exc:
+            mapped = _map_error(exc)
+            if mapped is None:
+                raise
+            raise mapped from None
+
+        raw = _usage(response.usage_metadata)
+        usage = (
+            ModelUsage(
+                response.model_version or req.model, raw or Usage(input_tokens=0, output_tokens=0)
+            ),
+        )
+        feedback = response.prompt_feedback
+        candidate = response.candidates[0] if response.candidates else None
+        finish = _name(candidate.finish_reason) if candidate else ""
+        blocked = (feedback is not None and feedback.block_reason is not None) or finish in _BLOCKED
+        if blocked:
+            raise LLMRefusal(_REFUSED, usage=raw, model_usage=usage if raw else ())
+
+        content = candidate.content if candidate else None
+        parts = list(content.parts or ()) if content else []
+        cut = finish == "MAX_TOKENS"
+        turn_index = sum(isinstance(t, AssistantTurn) for t in req.turns)
+        calls = _tool_calls(parts, turn_index, cut)
+        stop: _Stop
+        if cut:
+            stop = "max_tokens"
+        elif calls:
+            stop = "tool_use"
+        elif finish == "STOP":
+            stop = "end_turn"
+        else:
+            stop = "other"
+        turn = AssistantTurn(
+            text="".join(p.text for p in parts if p.text and not p.thought),
+            tool_calls=calls,
+            state=content,
+        )
+        return ConverseResponse(turn=turn, usage=usage, stop=stop, usage_missing=raw is None)
+
+    def model_available(self, model: str) -> bool | None:
+        try:
+            self._client.models.get(model=model)
+        except errors.APIError as exc:
+            return False if exc.code == 404 else None
+        except Exception as exc:
+            if _is_transport_error(exc):
+                return None
+            raise
+        return True
