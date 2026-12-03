@@ -367,14 +367,21 @@ The owner decided these for Firstline's own agent loop. Spec: [design-history/sp
 
 | # | Decision |
 | --- | --- |
-| L1 | `code_agent.backend` is `local` (default) or `claude_sdk`. One setting for every agent lane, no per-lane override |
-| L2 | The local loop runs on Claude, OpenAI or Gemini through a new `converse` method on each provider |
-| L3 | Every guard around the SDK backend carries over unchanged: tool allowlists, path confinement, redaction and cap of every result, spend and kill switch |
-| L4 | `code_agent.api_key` and `base_url` default together from the `llm` block, and only for the same provider. Under `local`, per-lane keys are refused |
-| L5 | OpenAI calls send `store: false` |
-| L6 | `doctor` self-tests the local backend for free, and `doctor --live` makes one small paid tool call per model |
-| L7 | No change to the released prompts: `investigate@1`, `fix_spec@1` and `fix_build@1` are reused |
-| L8 | F13 is closed with this project: byte-dump-shaped test output is withheld on both backends |
+| L1 | Both backends behind one interface (D4): `local` (default) and `claude_sdk`, picked by `code_agent.backend`. Firstline owns the tool allowlists and every guard around either |
+| L2 | Three providers (D5): Claude, OpenAI (with `base_url` for compatible servers) and Gemini; vendor SDKs only under `llm/providers/` |
+| L3 | One neutral tool-calling method on the provider interface, and one loop that is the same for every provider |
+| L4 | One backend for all agent stages. No per-lane override in v0.5; each lane keeps its own `model` |
+| L5 | `firstline doctor --live`: an opt-in check that makes one small paid tool call per lane model. Without the flag, doctor never spends money |
+| L6 | `store: false` on every OpenAI call, triage and assist included, not just the loop |
+| L7 | F13 is closed with this project: byte dumps are held back from test output, for both backends |
+
+Defaults chosen during the build (the owner can change these):
+
+- `code_agent.api_key` and `base_url` default together from the `llm` block, and only when `code_agent` sets neither and the provider is the same.
+- Under `local`, per-lane keys (`lanes.*.api_key`) are refused, with a hint to move the key to `code_agent.api_key`.
+- When the agent's provider is unavailable before anything was billed, the agent jobs wait 5 minutes without using an attempt, and `investigate` does not count the wait toward `max_per_day`.
+- The loop prices every call under the configured lane model.
+- The released prompts (`investigate@1`, `fix_spec@1`, `fix_build@1`) are reused unchanged.
 
 ### Decided by constraint or review
 
