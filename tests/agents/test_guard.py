@@ -1,4 +1,4 @@
-"""ToolGuard: the PreToolUse / PostToolUse boundary around the investigate agent's tools."""
+"""ToolGuard: the PreToolUse / PostToolUse boundary around the agent's tools, per profile."""
 
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
@@ -11,11 +11,15 @@ import pytest
 from firstline.agents.guard import (
     ALLOWED_BUILTINS,
     ALLOWED_MCP,
+    BUILD_PROFILE,
     DEFAULT_PATH_SHAPE,
+    INVESTIGATE_PROFILE,
+    SPEC_PROFILE,
     TRUNCATED_MARKER,
     WITHHELD_MARKER,
     GuardDecision,
     ToolGuard,
+    ToolProfile,
 )
 from firstline.ports.agent import AgentLimits
 from firstline.safety.redact import RedactionError, Redactor
@@ -104,6 +108,193 @@ def test_allowlists_are_exact() -> None:
             "mcp__firstline__similar_tickets",
         }
     )
+
+
+# --- profiles ----------------------------------------------------------------------------
+
+_EDIT = "mcp__firstline__edit_file"
+_CREATE = "mcp__firstline__create_file"
+_RUN_TESTS = "mcp__firstline__run_tests"
+_VIEW_DIFF = "mcp__firstline__view_diff"
+_FIX_CALLS: list[tuple[str, dict[str, object]]] = [
+    (_EDIT, {"path": "src/app.py", "old_text": "return 'ok'", "new_text": "return 'fixed'"}),
+    (_CREATE, {"path": "tests/test_retry.py", "content": "def test_retry():\n    pass\n"}),
+    (_RUN_TESTS, {}),
+    (_VIEW_DIFF, {}),
+]
+_INVESTIGATE_CALLS: list[tuple[str, dict[str, object]]] = [
+    ("mcp__firstline__logs_summarize", {"query_name": "errors_by_route"}),
+    ("mcp__firstline__recent_changes", {"repo": "acme-api"}),
+    ("mcp__firstline__kb_search", {"query": "retries"}),
+    ("mcp__firstline__similar_tickets", {}),
+]
+_BUILTIN_CALLS: list[tuple[str, dict[str, object]]] = [
+    ("Read", {"file_path": _APP}),
+    ("Grep", {"pattern": "handler", "path": "acme-api"}),
+    ("Glob", {"pattern": "**/*.py"}),
+]
+
+
+def _profile_guard(root: Path, profile: ToolProfile) -> ToolGuard:
+    return ToolGuard(root, _limits(), _Checkpoint(), _Clock(), profile=profile)
+
+
+def test_investigate_profile_unchanged(root: Path) -> None:
+    """Today's investigate tables, compared exactly; the spec profile is the same object."""
+    assert INVESTIGATE_PROFILE.name == "investigate"
+    assert dict(INVESTIGATE_PROFILE.mcp_args) == {
+        "mcp__firstline__logs_summarize": frozenset({"query_name", "args", "window_hours"}),
+        "mcp__firstline__recent_changes": frozenset({"repo", "path", "since_days"}),
+        "mcp__firstline__kb_search": frozenset({"query"}),
+        "mcp__firstline__similar_tickets": frozenset(),
+    }
+    assert dict(INVESTIGATE_PROFILE.name_args) == {
+        "mcp__firstline__recent_changes": ("repo",),
+        "mcp__firstline__logs_summarize": ("query_name",),
+    }
+    assert INVESTIGATE_PROFILE.relative_paths == frozenset({"mcp__firstline__recent_changes"})
+    assert INVESTIGATE_PROFILE.write_paths == frozenset()
+    assert ALLOWED_MCP == frozenset(INVESTIGATE_PROFILE.mcp_args)
+    assert SPEC_PROFILE is INVESTIGATE_PROFILE
+    assert _guard(root).profile is INVESTIGATE_PROFILE  # the default
+    with pytest.raises(TypeError):
+        INVESTIGATE_PROFILE.mcp_args[_EDIT] = frozenset()  # type: ignore[index]
+    # The build profile's path rules do not reach investigate: a recent_changes path with a
+    # backslash is still left to the tool, as before.
+    assert _guard(root).pre(_CHANGES, {"repo": "acme-api", "path": "src\\app.py"}).allow
+
+
+def test_build_profile_allows_edit_tools_only_there(root: Path) -> None:
+    assert BUILD_PROFILE.name == "build"
+    assert dict(BUILD_PROFILE.mcp_args) == {
+        _EDIT: frozenset({"path", "old_text", "new_text"}),
+        _CREATE: frozenset({"path", "content"}),
+        _RUN_TESTS: frozenset(),
+        _VIEW_DIFF: frozenset(),
+    }
+    assert dict(BUILD_PROFILE.name_args) == {}
+    assert BUILD_PROFILE.relative_paths == frozenset({_EDIT, _CREATE})
+    assert BUILD_PROFILE.write_paths == frozenset({_EDIT, _CREATE})
+
+    build = _profile_guard(root, BUILD_PROFILE)
+    for tool, tool_input in _FIX_CALLS + _BUILTIN_CALLS:
+        assert build.pre(tool, tool_input).allow, tool
+    for tool, tool_input in [
+        *_INVESTIGATE_CALLS,
+        ("Bash", {"command": "pytest"}),
+        ("Edit", {"file_path": _APP, "old_string": "a", "new_string": "b"}),
+        ("Write", {"file_path": _APP, "content": "x"}),
+        ("mcp__firstline__run_tests_all", {}),
+    ]:
+        decision = build.pre(tool, tool_input)
+        assert not decision.allow, tool
+        assert decision.reason is not None and "not allowed" in decision.reason
+
+    for other in (_guard(root), _profile_guard(root, SPEC_PROFILE)):
+        for tool, tool_input in _FIX_CALLS:
+            decision = other.pre(tool, tool_input)
+            assert not decision.allow, tool
+            assert decision.reason is not None and "not allowed" in decision.reason
+        for tool, tool_input in _INVESTIGATE_CALLS + _BUILTIN_CALLS:
+            assert other.pre(tool, tool_input).allow, tool
+
+    # The fix tools take fixed arguments: run_tests cannot be handed a command.
+    for tool, tool_input in [
+        (_RUN_TESTS, {"command": "rm -rf /"}),
+        (_RUN_TESTS, {"args": ["-k", "retry"]}),
+        (_VIEW_DIFF, {"path": "src"}),
+        (_EDIT, {"path": "src/app.py", "old_text": "a", "new_text": "b", "replace_all": True}),
+        (_CREATE, {"path": "src/new.py", "content": "", "mode": "0755"}),
+    ]:
+        decision = _profile_guard(root, BUILD_PROFILE).pre(tool, tool_input)
+        assert not decision.allow, tool_input
+        assert decision.reason is not None and "unexpected argument" in decision.reason
+
+
+@pytest.mark.parametrize("tool", [_EDIT, _CREATE])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/etc/passwd",
+        "/",
+        "..",
+        "../outside/secret.txt",
+        "src/../../outside/secret.txt",
+        "src\\app.py",
+        "..\\outside\\secret.txt",
+        "C:\\Windows\\win.ini",
+        "C:/Windows/win.ini",
+        "\\\\server\\share\\x",
+        "~/x",
+        "$HOME/x",
+        "src/`id`.py",
+        "\uff0e\uff0e/outside/secret.txt",  # fullwidth dots
+        "\uff0fetc/passwd",  # fullwidth solidus: absolute once normalised
+        "src\uff3capp.py",  # fullwidth reverse solidus
+        "src/app.py\x00",
+        "src/\u202eyp.ppa",
+        " src/app.py",
+        "",
+        "x" * 5000,
+    ],
+)
+def test_edit_file_path_must_be_relative_and_clean(root: Path, tool: str, path: str) -> None:
+    args: dict[str, object] = (
+        {"path": path, "old_text": "a", "new_text": "b"}
+        if tool == _EDIT
+        else {"path": path, "content": "x"}
+    )
+    decision = _profile_guard(root, BUILD_PROFILE).pre(tool, args)
+    assert not decision.allow, path
+    assert decision.reason
+
+
+@pytest.mark.parametrize("tool", [_EDIT, _CREATE])
+def test_edit_file_path_is_required_relative_and_allowed_when_clean(root: Path, tool: str) -> None:
+    extra: dict[str, object] = (
+        {"old_text": "a", "new_text": "b"} if tool == _EDIT else {"content": "x"}
+    )
+    guard = _profile_guard(root, BUILD_PROFILE)
+    inside = str(root / "acme-api" / "src" / "app.py")  # absolute, even inside the root
+    for args, reason in [
+        ({**extra}, "path: required"),
+        ({"path": None, **extra}, "path: required"),
+        ({"path": 5, **extra}, "path: must be a string"),
+        ({"path": inside, **extra}, "path: must be a relative path"),
+        ({"path": "src\\app.py", **extra}, "backslash"),
+    ]:
+        decision = guard.pre(tool, args)
+        assert not decision.allow, args
+        assert decision.reason is not None and reason in decision.reason, decision.reason
+    for path in ["src/app.py", "tests/test_retry.py", "README.md", "src/app.py.orig"]:
+        assert guard.pre(tool, {"path": path, **extra}).allow, path
+
+
+def test_build_profile_records_shapes_not_contents(root: Path) -> None:
+    guard = _profile_guard(root, BUILD_PROFILE)
+    guard.pre(_EDIT, {"path": "src/app.py", "old_text": "TOPSECRETOLD", "new_text": "NEWBODY!"})
+    guard.pre(_CREATE, {"path": "src/new.py", "content": "TOPSECRETBODY"})
+    guard.pre(_RUN_TESTS, {})
+    guard.pre(_VIEW_DIFF, {})
+    guard.pre(_EDIT, {"path": "../../etc/passwd", "old_text": "PASSWDLINE", "new_text": "x"})
+    edit, create, run, diff, denied = (r.arg_shape for r in guard.records)
+    assert edit == {"path": "src/app.py", "old_text": "<str len=12>", "new_text": "<str len=8>"}
+    assert create == {"path": "src/new.py", "content": "<str len=13>"}
+    assert run == {} and diff == {}
+    assert denied["path"] == "../../etc/passwd"
+    blob = "".join(r.model_dump_json() for r in guard.records)
+    for leaked in ["TOPSECRET", "NEWBODY", "PASSWDLINE"]:
+        assert leaked not in blob
+
+
+def test_build_profile_post_redacts_tool_output(root: Path) -> None:
+    guard = _profile_guard(root, BUILD_PROFILE)
+    assert guard.pre(_RUN_TESTS, {}, "toolu_7").allow
+    out = guard.post(
+        _RUN_TESTS, f"exit=1 duration=3s\nFAILED: key {_KEY}\n", _redactor(), "toolu_7"
+    )
+    assert _KEY not in out and out.startswith("exit=1 duration=3s")
+    assert guard.records[0].result_chars > 0
 
 
 @pytest.mark.parametrize("tool", ["Bash", "Write", "WebFetch", "mcp__other__x"])

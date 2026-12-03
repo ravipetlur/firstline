@@ -1,22 +1,29 @@
-"""Tool guard for the investigate agent: allowlist, path confinement, call cap, output redaction.
+"""Tool guard for an agent run: allowlist, path confinement, call cap, output redaction.
 
 The SDK adapter calls `ToolGuard.pre` from a PreToolUse hook on every tool call and
 `ToolGuard.post` from a PostToolUse hook on every result. This module must not import
 `claude_agent_sdk`, so it is testable without the SDK. Neither method raises: any internal
 error denies the call (`pre`) or withholds the output (`post`).
 
+Profiles. The built-in tools are Read, Grep and Glob in every run. A `ToolProfile` adds the
+run's MCP tools with their argument lists and rules: `INVESTIGATE_PROFILE` (the four
+read-only tools of `AgentTools`), `SPEC_PROFILE` (the same object: drafting a fix spec is
+read-only and uses the same tools) and `BUILD_PROFILE` (the four tools of `FixTools`:
+`edit_file`, `create_file`, `run_tests`, `view_diff`). The root is the snapshot root, or the
+scratch root for a build; "snapshot root" below means whichever root the guard was given.
+
 `pre` denies, in this order: every call once the run is aborted; a call when the checkpoint
 (run on the first call, every 5th call, and when 60 s have passed since the last check)
 returns False or raises, which also sets `aborted`; every call past `max_tool_calls` (denied
-calls count too); a tool not in the allowlist (exact name match); an argument the tool does
-not take (per-tool lists; the MCP ones are fixed by `AgentTools`); a `recent_changes.repo`
-or `logs_summarize.query_name` that is missing or not a plain name (`_NAME`, no ".."); and
-a path-like argument that fails the path rules below.
+calls count too); a tool not in the profile's allowlist (exact name match); an argument the
+tool does not take (per-tool lists; the MCP ones are fixed by the ports); a name argument
+(`recent_changes.repo`, `logs_summarize.query_name`) that is missing or not a plain name
+(`_NAME`, no ".."); and a path-like argument that fails the path rules below.
 
-Path-like arguments are Read's `file_path`, `path` (Grep, Glob, `recent_changes`), Glob's
-`pattern` and Grep's `glob`. Each is denied when it is not a string or is empty, or when its
-raw value or its NFKC form (so look-alikes such as fullwidth dots, solidus or tilde are
-caught):
+Path-like arguments are Read's `file_path`, `path` (Grep, Glob, `recent_changes`, and the
+build's `edit_file` and `create_file`), Glob's `pattern` and Grep's `glob`. Each is denied
+when it is not a string or is empty, or when its raw value or its NFKC form (so look-alikes
+such as fullwidth dots, solidus or tilde are caught):
 - is longer than MAX_PATH_CHARS;
 - holds a control, format (invisible), surrogate, private-use, unassigned or line/paragraph
   separator character (this covers NUL), or starts or ends with whitespace;
@@ -30,7 +37,10 @@ caught):
   which would have been checked on its own;
 - is an absolute Glob `pattern` or Grep `glob` (the tool glob-expands a pattern's absolute
   prefix, so resolving it literally proves nothing; the directory belongs in `path`), or an
-  absolute `recent_changes.path` (relative to a repo, never to the host);
+  absolute `path` of a tool whose path is relative to a repo (the profile's
+  `relative_paths`: `recent_changes`, `edit_file`, `create_file`), never to the host;
+- holds a backslash, for a tool that writes the file it names (the profile's
+  `write_paths`: `edit_file`, `create_file`), whose `path` is also required;
 - cannot be resolved (a symlink loop) or does not resolve, with `Path.resolve(strict=False)`
   (which follows symlinks), under the resolved snapshot root (`is_relative_to`, a
   path-component comparison, so a sibling such as `<root>2/f` is outside).
@@ -40,7 +50,10 @@ takes absolute paths). A relative one resolves against the root, except that Glo
 
 A missing, null or empty `path` for Grep or Glob means the tool's working directory, which
 the adapter sets to the snapshot root, so it is allowed and recorded as DEFAULT_PATH_SHAPE.
-Read's `file_path` and Glob's `pattern` are required; other empty paths are denied.
+Read's `file_path`, Glob's `pattern` and a writing tool's `path` are required; other empty
+paths are denied. A writing tool's `path` is relative to the repository, not the root, so
+the guard proves only that it is a clean relative path that stays under the root; the tool
+itself (`Workspace`) holds it to the repository and its fix path rules.
 
 Directory searches (Glob, and Grep on anything but a regular file) cannot be checked file by
 file. The first one scans the snapshot for symlinks that resolve outside it; if there is one
@@ -78,6 +91,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from types import MappingProxyType
 from typing import cast
 
 from firstline.clock import utcnow
@@ -85,56 +99,38 @@ from firstline.ports.agent import AgentLimits, ToolCallRecord
 from firstline.safety.redact import MAX_INPUT, Redactor
 
 ALLOWED_BUILTINS = frozenset({"Read", "Grep", "Glob"})
-ALLOWED_MCP = frozenset(
+
+# Arguments each built-in tool takes. Any other key is denied, so a new SDK argument fails
+# closed (with its name in the reason) instead of slipping past the path rules. The MCP
+# tools' lists are per profile (below).
+_BUILTIN_ARGS: Mapping[str, frozenset[str]] = MappingProxyType(
     {
-        "mcp__firstline__logs_summarize",
-        "mcp__firstline__recent_changes",
-        "mcp__firstline__kb_search",
-        "mcp__firstline__similar_tickets",
+        "Read": frozenset({"file_path", "offset", "limit", "pages"}),
+        "Grep": frozenset(
+            {
+                "pattern",
+                "path",
+                "glob",
+                "type",
+                "output_mode",
+                "-A",
+                "-B",
+                "-C",
+                "context",
+                "-n",
+                "-i",
+                "head_limit",
+                "offset",
+                "multiline",
+            }
+        ),
+        "Glob": frozenset({"pattern", "path"}),
     }
 )
-_ALLOWED = ALLOWED_BUILTINS | ALLOWED_MCP
-
-# Arguments each allowed tool takes. Any other key is denied, so a new SDK argument fails
-# closed (with its name in the reason) instead of slipping past the path rules. The MCP
-# names are fixed by `AgentTools` (ports/agent.py).
-_ARG_KEYS: dict[str, frozenset[str]] = {
-    "Read": frozenset({"file_path", "offset", "limit", "pages"}),
-    "Grep": frozenset(
-        {
-            "pattern",
-            "path",
-            "glob",
-            "type",
-            "output_mode",
-            "-A",
-            "-B",
-            "-C",
-            "context",
-            "-n",
-            "-i",
-            "head_limit",
-            "offset",
-            "multiline",
-        }
-    ),
-    "Glob": frozenset({"pattern", "path"}),
-    "mcp__firstline__logs_summarize": frozenset({"query_name", "args", "window_hours"}),
-    "mcp__firstline__recent_changes": frozenset({"repo", "path", "since_days"}),
-    "mcp__firstline__kb_search": frozenset({"query"}),
-    "mcp__firstline__similar_tickets": frozenset(),
-}
 _REQUIRED = {"Read": "file_path", "Glob": "pattern"}
 _SEARCH_TOOLS = frozenset({"Grep", "Glob"})
 # Path-like fields per tool, besides `path`, which is checked for every tool that takes it.
 _PATH_FIELDS = {"Read": ("file_path",), "Glob": ("pattern",), "Grep": ("glob",)}
-# `path` values that are relative to a repo, not the snapshot: absolute is meaningless.
-_RELATIVE_ONLY = frozenset({"mcp__firstline__recent_changes"})
-# Required name arguments, matched against _NAME (repo and log query names come from config).
-_NAME_ARGS = {
-    "mcp__firstline__recent_changes": ("repo",),
-    "mcp__firstline__logs_summarize": ("query_name",),
-}
 # Recorded verbatim in arg_shape: names chosen from config or the tool schema, not content.
 _VERBATIM_KEYS = frozenset({"repo", "query_name", "output_mode", "type"})
 
@@ -164,6 +160,76 @@ class _Denied(Exception):
     """A rule denied the call; the message is the reason shown to the model."""
 
 
+@dataclass(frozen=True, eq=False)
+class ToolProfile:
+    """The MCP half of the allowlist for one kind of run (the built-ins are always the same).
+
+    `mcp_args`: each MCP tool and the arguments it takes (its whole input schema).
+    `name_args`: required arguments that must be plain names (`_NAME`).
+    `relative_paths`: tools whose `path` is relative to a repository: an absolute one is denied.
+    `write_paths`: tools whose `path` names the file they write: required, relative, and
+    without a backslash. The tables are read-only, and profiles compare by identity.
+    """
+
+    name: str
+    mcp_args: Mapping[str, frozenset[str]]
+    name_args: Mapping[str, tuple[str, ...]]
+    relative_paths: frozenset[str]
+    write_paths: frozenset[str] = frozenset()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "mcp_args", MappingProxyType(dict(self.mcp_args)))
+        object.__setattr__(self, "name_args", MappingProxyType(dict(self.name_args)))
+        tools = frozenset(self.mcp_args)
+        if tools & ALLOWED_BUILTINS:
+            raise ValueError("a profile cannot redefine a built-in tool")
+        for tool, fields in self.name_args.items():
+            if tool not in tools or not set(fields) <= self.mcp_args[tool]:
+                raise ValueError(f"name arguments of {tool} are not among its arguments")
+        if not self.write_paths <= self.relative_paths:
+            raise ValueError("a tool that writes a path must also take it as relative")
+        for tool in self.relative_paths:
+            if "path" not in self.mcp_args.get(tool, frozenset()):
+                raise ValueError(f"{tool} takes no path")
+
+
+INVESTIGATE_PROFILE = ToolProfile(
+    name="investigate",
+    # Fixed by `AgentTools` (ports/agent.py).
+    mcp_args={
+        "mcp__firstline__logs_summarize": frozenset({"query_name", "args", "window_hours"}),
+        "mcp__firstline__recent_changes": frozenset({"repo", "path", "since_days"}),
+        "mcp__firstline__kb_search": frozenset({"query"}),
+        "mcp__firstline__similar_tickets": frozenset(),
+    },
+    # Repo and log query names come from config.
+    name_args={
+        "mcp__firstline__recent_changes": ("repo",),
+        "mcp__firstline__logs_summarize": ("query_name",),
+    },
+    relative_paths=frozenset({"mcp__firstline__recent_changes"}),
+)
+# Drafting a fix spec is read-only and uses investigate's four tools.
+SPEC_PROFILE = INVESTIGATE_PROFILE
+_EDIT_FILE = "mcp__firstline__edit_file"
+_CREATE_FILE = "mcp__firstline__create_file"
+BUILD_PROFILE = ToolProfile(
+    name="build",
+    # Fixed by `FixTools` (ports/agent.py). `run_tests` takes no argument: the image and the
+    # test command come from the repo's config, never from the model.
+    mcp_args={
+        _EDIT_FILE: frozenset({"path", "old_text", "new_text"}),
+        _CREATE_FILE: frozenset({"path", "content"}),
+        "mcp__firstline__run_tests": frozenset(),
+        "mcp__firstline__view_diff": frozenset(),
+    },
+    name_args={},
+    relative_paths=frozenset({_EDIT_FILE, _CREATE_FILE}),
+    write_paths=frozenset({_EDIT_FILE, _CREATE_FILE}),
+)
+ALLOWED_MCP = frozenset(INVESTIGATE_PROFILE.mcp_args)
+
+
 class ToolGuard:
     def __init__(
         self,
@@ -171,6 +237,8 @@ class ToolGuard:
         limits: AgentLimits,
         checkpoint: Callable[[], bool],
         clock: Callable[[], datetime] = utcnow,
+        *,
+        profile: ToolProfile = INVESTIGATE_PROFILE,
     ) -> None:
         try:
             resolved = root.resolve(strict=True)
@@ -179,6 +247,9 @@ class ToolGuard:
         if not resolved.is_dir():
             raise ValueError(f"snapshot root is not a directory: {root}")
         self._root = resolved
+        self.profile = profile
+        self._allowed = ALLOWED_BUILTINS | frozenset(profile.mcp_args)
+        self._arg_keys: Mapping[str, frozenset[str]] = {**_BUILTIN_ARGS, **profile.mcp_args}
         self._limits = limits
         self._checkpoint = checkpoint
         self._clock = clock
@@ -224,21 +295,21 @@ class ToolGuard:
         raw_input = cast(object, tool_input)  # the hook passes whatever JSON the model sent
         args = cast(Mapping[object, object], raw_input) if isinstance(raw_input, Mapping) else None
         if args is not None:
-            shape.update(_shape(tool, args))
+            shape.update(_shape(tool, args, self._allowed))
         self._run_checkpoint()  # before any other rule, so every call counts toward it
         if self._calls > self._limits.max_tool_calls:
             raise _Denied(f"tool call limit reached ({self._limits.max_tool_calls})")
-        if tool not in _ALLOWED:
+        if tool not in self._allowed:
             raise _Denied(f"tool {_clip(tool)!r} is not allowed")
         if args is None:
             raise _Denied("tool input must be an object")
         for key in args:
             if not isinstance(key, str):
                 raise _Denied("argument names must be strings")
-            if key not in _ARG_KEYS[tool]:
+            if key not in self._arg_keys[tool]:
                 raise _Denied(f"unexpected argument {_clip(key)!r} for {tool}")
         str_args = cast(Mapping[str, object], args)
-        for field in _NAME_ARGS.get(tool, ()):
+        for field in self.profile.name_args.get(tool, ()):
             value = str_args.get(field)
             if not (isinstance(value, str) and _NAME.fullmatch(value) and ".." not in value):
                 raise _Denied(
@@ -270,14 +341,21 @@ class ToolGuard:
     def _check_paths(self, tool: str, args: Mapping[str, object], shape: dict[str, str]) -> None:
         base = self._root
         search_path = args.get("path")
+        writes = tool in self.profile.write_paths
+        if search_path is None and writes:
+            raise _Denied("path: required")
         if search_path is None or (search_path == "" and tool in _SEARCH_TOOLS):
             if tool in _SEARCH_TOOLS:
                 shape["path"] = DEFAULT_PATH_SHAPE  # tool's cwd, which is the snapshot root
         else:
-            if tool in _RELATIVE_ONLY and isinstance(search_path, str):
+            if tool in self.profile.relative_paths and isinstance(search_path, str):
                 forms = (search_path, unicodedata.normalize("NFKC", search_path))
                 if any(PurePosixPath(form).is_absolute() for form in forms):
                     raise _Denied("path: must be a relative path")
+                if writes and any("\\" in form for form in forms):
+                    raise _Denied(
+                        "path: backslashes are not allowed; separate directories with '/'"
+                    )
             base = self._resolve("path", search_path, self._root)
             shape["path"] = _clip(self._relative(base))
         for field in _PATH_FIELDS.get(tool, ()):
@@ -436,7 +514,7 @@ def _has_escaping_symlink(root: Path) -> bool:
     return False
 
 
-def _shape(tool: str, args: Mapping[object, object]) -> dict[str, str]:
+def _shape(tool: str, args: Mapping[object, object], allowed: frozenset[str]) -> dict[str, str]:
     """Argument shape for the audit: keys, names and sizes, never free text or contents."""
     shape: dict[str, str] = {}
     for i, (key, value) in enumerate(args.items()):
@@ -444,7 +522,7 @@ def _shape(tool: str, args: Mapping[object, object]) -> dict[str, str]:
             shape["<more>"] = f"{len(args) - i} more keys"
             break
         name = _clip(key if isinstance(key, str) else repr(key))
-        if tool not in _ALLOWED or not isinstance(value, str):
+        if tool not in allowed or not isinstance(value, str):
             shape[name] = _value_shape(value)
         elif key in _VERBATIM_KEYS and _IDENTIFIER.fullmatch(value):
             shape[name] = value

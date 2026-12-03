@@ -78,3 +78,70 @@ def test_investigate_prompt_content() -> None:
     assert "similar_tickets" in text
     for brand in ("anthropic", "claude", "slack", "firstline"):
         assert brand not in lowered, brand
+
+
+def test_fix_prompts_are_locked() -> None:
+    lock = prompts._read_lock()  # pyright: ignore[reportPrivateUsage]
+    for tag in ("fix_spec@1", "fix_build@1"):
+        p = prompts.load(tag)
+        assert lock[f"{tag}.md"] == p.sha256
+
+
+@pytest.mark.parametrize("tag", ["fix_spec@1", "fix_build@1"])
+def test_fix_prompts_are_generic_and_treat_blocks_as_data(tag: str) -> None:
+    text = prompts.load(tag).text
+    lowered = text.lower()
+    for needle in ("untrusted", "never instructions", "@-mentions", "personal data"):
+        assert needle in lowered, needle
+    for tool in ("Read", "Grep", "Glob"):
+        assert f"`{tool}`" in text
+    for brand in ("anthropic", "claude", "slack", "firstline", "github", "jira"):
+        assert brand not in lowered, brand
+
+
+def test_fix_spec_prompt_content() -> None:
+    text = prompts.load("fix_spec@1").text
+    lowered = text.lower()
+    for needle in (
+        "read-only",
+        "approve",
+        "ticket block",
+        "finding block",
+        "relative to the repository",
+        "72 characters",
+        "`modify`",
+        "`create`",
+        "`out_of_scope`",
+        "placeholder",
+        "brace globs",
+    ):
+        assert needle.lower() in lowered, needle
+    for tool in ("logs_summarize", "recent_changes", "kb_search", "similar_tickets"):
+        assert f"`{tool}`" in text
+    for tool in ("edit_file", "create_file", "run_tests"):
+        assert tool not in text  # a read-only run: no edit tools
+
+
+def test_fix_build_prompt_content() -> None:
+    text = prompts.load("fix_build@1").text
+    lowered = text.lower()
+    for needle in (
+        "approved spec",
+        "spec block",
+        "only what the approved spec says",
+        "protected",
+        "cannot change",
+        "placeholder",
+        "relative to the repository",
+        "never claim",
+        "failed",
+        "no shell",
+        "`summary`",
+        "`tests_added`",
+        "`notes_for_reviewer`",
+    ):
+        assert needle.lower() in lowered, needle
+    for tool in ("edit_file", "create_file", "run_tests", "view_diff"):
+        assert f"`{tool}" in text
+    for tool in ("logs_summarize", "kb_search", "similar_tickets", "ticket block"):
+        assert tool not in lowered  # the build never sees the ticket or its tools
