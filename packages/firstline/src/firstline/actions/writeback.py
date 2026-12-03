@@ -11,8 +11,8 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
-from collections.abc import Callable
-from datetime import datetime
+from collections.abc import Callable, Mapping
+from datetime import UTC, datetime
 from enum import StrEnum
 
 from firstline.actions.models import ActionProposal
@@ -24,12 +24,17 @@ from firstline.connectors.base import (
     NoteCapability,
     NoteWriter,
     Notifier,
+    PermanentError,
+    RetryableError,
     TicketReader,
     VisibilityNotConfirmedError,
 )
+from firstline.connectors.code.catalog import FixRepoSpec
+from firstline.ports.codehost import CodeHostWriter, NotSentError
 from firstline.safety.scrub import scrub
 from firstline.store import Job, JobQueue, SettingsStore, audit
 from firstline.store.db import iso, transaction
+from firstline.store.fixes import FixStatus, FixStore
 
 log = logging.getLogger(__name__)
 
@@ -46,6 +51,8 @@ class WriteOutcome(StrEnum):
     REFUSED_UNSUPPORTED = "refused_unsupported"
     REFUSED_STALE_FENCE = "refused_stale_fence"
     REFUSED_SCRUB = "refused_scrub"
+    REFUSED_CAP = "refused_cap"
+    REFUSED_NOT_APPROVED = "refused_not_approved"
     UNCERTAIN = "uncertain"
 
 
@@ -72,6 +79,11 @@ def _render(proposal: ActionProposal) -> str:
         return "\n".join(
             [proposal.slack.text, *([proposal.slack.link] if proposal.slack.link else [])]
         )
+    if proposal.kind == ActionKind.DRAFT_PR:
+        if proposal.pr is None:
+            raise ValueError("DRAFT_PR proposal requires a pull request")
+        # The code diff is checked by the fix rules, not here; this is the text a human reads.
+        return "\n".join([proposal.pr.title, proposal.pr.body, proposal.pr.branch])
     return "\n".join(proposal.payload.values())
 
 
@@ -96,6 +108,10 @@ class Writeback:
         allowed_hosts: frozenset[str],
         clock: Callable[[], datetime] = utcnow,
         config_kill_switch: bool = False,
+        code_host: CodeHostWriter | None = None,
+        fix_repos: Mapping[str, FixRepoSpec] | None = None,
+        fixes: FixStore | None = None,
+        approvers: frozenset[str] = frozenset(),
     ) -> None:
         # A source whose comments are public must never be given an internal-note writer.
         for name in note_writers:
@@ -114,6 +130,10 @@ class Writeback:
         self._allowed_hosts = allowed_hosts
         self._clock = clock
         self._config_kill_switch = config_kill_switch
+        self._code_host = code_host
+        self._fix_repos: Mapping[str, FixRepoSpec] = fix_repos or {}
+        self._fixes = fixes
+        self._approvers = approvers
 
     # -- bookkeeping -------------------------------------------------------------------
 
@@ -245,6 +265,9 @@ class Writeback:
         # (3) intent
         row_id = self._insert(proposal, mode, "intent", proposal.model_dump(mode="json"))
 
+        if proposal.kind == ActionKind.DRAFT_PR and not self._link_spec(row_id, proposal):
+            return self._done(row_id, proposal, WriteOutcome.REFUSED_NOT_APPROVED)
+
         # (3b) a public-only source (GitHub) never receives a note of any kind (internal or
         # investigation): every mode but off
         if (
@@ -254,8 +277,9 @@ class Writeback:
         ):
             return self._done(row_id, proposal, WriteOutcome.REFUSED_UNSUPPORTED)
 
-        # (4) nothing leaves the system below AUTO
-        if mode != Mode.AUTO:
+        # (4) nothing leaves the system below AUTO; a draft PR also goes out in SUGGEST mode
+        # once a current approver has approved the suggested row
+        if mode != Mode.AUTO and not self._approved_suggestion(mode, proposal):
             return self._done(row_id, proposal, _MODE_OUTCOME[mode])
 
         try:
@@ -280,6 +304,10 @@ class Writeback:
             return self._done(row_id, proposal, WriteOutcome.REFUSED_STALE_FENCE)
         if not self._queue.is_current(job):
             return self._done(row_id, proposal, WriteOutcome.REFUSED_STALE_FENCE)
+
+        if proposal.kind == ActionKind.DRAFT_PR:
+            # No ticket-revision re-hash: an edit after approval does not cancel the PR.
+            return self._write_pr(proposal, job, row_id)
 
         reader = self._readers.get(proposal.source)
         if reader is None:
@@ -332,6 +360,112 @@ class Writeback:
             raise
         return self._done(row_id, proposal, WriteOutcome.WRITTEN, external_id)
 
+    # -- draft_pr ----------------------------------------------------------------------
+
+    def _link_spec(self, row_id: int, proposal: ActionProposal) -> bool:
+        """Point the built spec at this intent row. False only when the spec exists but the
+        pointer could not be set (a bug: the row vanished); the write is then refused."""
+        if self._fixes is None:
+            return True
+        spec = self._fixes.for_revision(proposal.source, proposal.key, proposal.revision)
+        if spec is None or spec.status is not FixStatus.BUILT:
+            return True
+        if self._fixes.set_outbox(spec.id, row_id):
+            return True
+        log.error("could not link fix spec %s to outbox row %s", spec.id, row_id)
+        return False
+
+    def _approved_suggestion(self, mode: Mode, proposal: ActionProposal) -> bool:
+        """A suggest-mode resubmission of an approved suggestion: the approver recorded
+        against the suggested row must still be on the configured list."""
+        if mode != Mode.SUGGEST or proposal.kind != ActionKind.DRAFT_PR or self._fixes is None:
+            return False
+        raw = proposal.payload.get("suggested_outbox_id", "")
+        if not raw.isdigit():
+            return False
+        suggested = self._conn.execute(
+            "SELECT 1 FROM outbox WHERE id=? AND kind=? AND source=? AND key=?"
+            " AND json_extract(payload_json, '$.revision')=?",
+            (
+                int(raw),
+                ActionKind.DRAFT_PR.value,
+                proposal.source,
+                proposal.key,
+                proposal.revision,
+            ),
+        ).fetchone()
+        if suggested is None:
+            return False
+        approver = self._fixes.pr_approver(int(raw))
+        return approver is not None and approver in self._approvers
+
+    def _written_today(self, repo: str) -> int:
+        start = self._clock().astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+        row = self._conn.execute(
+            "SELECT COUNT(*) AS n FROM outbox WHERE kind=? AND outcome='written'"
+            " AND json_extract(payload_json, '$.pr.repo')=? AND updated_at >= ?",
+            (ActionKind.DRAFT_PR.value, repo, iso(start)),
+        ).fetchone()
+        return int(row["n"])
+
+    def _write_pr(self, proposal: ActionProposal, job: Job, row_id: int) -> WriteOutcome:
+        assert proposal.pr is not None
+        draft = proposal.pr
+        fixes = self._fixes
+        if fixes is None or self._code_host is None:
+            return self._done(row_id, proposal, WriteOutcome.REFUSED_UNSUPPORTED)
+        spec = fixes.for_revision(proposal.source, proposal.key, proposal.revision)
+        if spec is None or spec.status is not FixStatus.BUILT:
+            return self._done(row_id, proposal, WriteOutcome.REFUSED_NOT_APPROVED)
+        repo = self._fix_repos.get(draft.repo)
+        if repo is None:
+            return self._done(row_id, proposal, WriteOutcome.REFUSED_UNSUPPORTED)
+        if self._written_today(draft.repo) >= repo.daily_pr_cap:
+            return self._done(row_id, proposal, WriteOutcome.REFUSED_CAP)
+
+        prior = self._claim_posting(row_id, proposal)
+        if prior is not None:
+            return self._done(row_id, proposal, prior[0], prior[1])
+
+        existing = self._code_host.find_pr(draft)
+        if existing is not None:
+            return self._opened(
+                row_id, proposal, spec.id, WriteOutcome.ALREADY_WRITTEN, existing.url
+            )
+
+        if not self._queue.is_current(job):
+            return self._done(row_id, proposal, WriteOutcome.REFUSED_STALE_FENCE)
+
+        try:
+            opened = self._code_host.open_draft_pr(draft)
+        except NotSentError as exc:
+            # The create request never went out: an error, not an uncertain write.
+            self._finish(row_id, proposal, "error", error=_short(exc))
+            if exc.retryable:
+                raise RetryableError(str(exc)) from exc
+            raise PermanentError(str(exc)) from exc
+        except BaseException as exc:
+            # The host may have created the PR: never retry it blindly.
+            self._finish(row_id, proposal, WriteOutcome.UNCERTAIN.value, error=_short(exc))
+            raise
+        return self._opened(row_id, proposal, spec.id, WriteOutcome.WRITTEN, opened.url)
+
+    def _opened(
+        self,
+        row_id: int,
+        proposal: ActionProposal,
+        spec_id: int,
+        outcome: WriteOutcome,
+        url: str,
+    ) -> WriteOutcome:
+        self._done(row_id, proposal, outcome, url)
+        assert self._fixes is not None
+        if not self._fixes.transition(
+            spec_id, FixStatus.OPENED, expect={FixStatus.BUILT}, outbox_id=row_id
+        ):
+            log.error("fix spec %s was not built when its pull request opened", spec_id)
+        return outcome
+
     def _trip_kill_switch(self, row_id: int, proposal: ActionProposal, exc: BaseException) -> None:
         """A note may have gone out public: stop every further write until an operator looks."""
         log.error("kill switch tripped: %s", _short(exc))
@@ -361,16 +495,19 @@ class Writeback:
         posting, or None when this row may post."""
         with transaction(self._conn):
             self._update_outbox(row_id, "posting", None)
+            # A draft PR is deduped across stages: one PR per (source, key, revision).
+            any_stage = proposal.kind == ActionKind.DRAFT_PR
             rows = self._conn.execute(
                 "SELECT outcome, external_id FROM outbox WHERE id != ? AND kind=? AND source=?"
-                " AND key=? AND stage=? AND outcome IN ('written', 'posting', 'uncertain')"
+                f" AND key=? AND {'1=1' if any_stage else 'stage=?'}"
+                " AND outcome IN ('written', 'posting', 'uncertain')"
                 " AND json_extract(payload_json, '$.revision')=? ORDER BY id",
                 (
                     row_id,
                     proposal.kind.value,
                     proposal.source,
                     proposal.key,
-                    proposal.stage,
+                    *(() if any_stage else (proposal.stage,)),
                     proposal.revision,
                 ),
             ).fetchall()

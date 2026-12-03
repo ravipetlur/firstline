@@ -1,0 +1,388 @@
+import sqlite3
+from datetime import UTC, datetime
+from typing import Any
+
+import pytest
+
+from firstline.actions.models import ActionProposal
+from firstline.actions.writeback import Writeback, WriteOutcome
+from firstline.autonomy import ActionKind, Mode
+from firstline.case import Case, case_revision
+from firstline.connectors.base import PermanentError, RetryableError
+from firstline.connectors.code.catalog import FixRepoSpec
+from firstline.connectors.fake import FAKE_BOT_ID, FakeNotifier, FakeTicketSource
+from firstline.ports.codehost import (
+    Change,
+    FileChange,
+    Hunk,
+    NotSentError,
+    OpenedPr,
+    PullRequestDraft,
+)
+from firstline.store import Job, JobQueue, SettingsStore, open_db
+from firstline.store.fixes import FixStatus, FixStore
+
+BOTS = frozenset({FAKE_BOT_ID})
+KEY = "SUP-1"
+REPO = "web"
+NOW = datetime(2026, 12, 3, 10, 0, tzinfo=UTC)
+BASE = "a" * 40
+
+
+class FakeCodeHost:
+    def __init__(self) -> None:
+        self.found: OpenedPr | None = None
+        self.fail: BaseException | None = None
+        self.opened: list[PullRequestDraft] = []
+
+    def find_pr(self, draft: PullRequestDraft) -> OpenedPr | None:
+        return self.found
+
+    def open_draft_pr(self, draft: PullRequestDraft) -> OpenedPr:
+        if self.fail is not None:
+            raise self.fail
+        self.opened.append(draft)
+        return OpenedPr(number=7, url="https://github.example.com/acme/web/pull/7", head="h")
+
+
+def _draft(
+    title: str = "Fix the null check",
+    body: str = "Guards the empty list.",
+    branch: str = "firstline/sup-1-abcd1234",
+) -> PullRequestDraft:
+    return PullRequestDraft(
+        repo=REPO,
+        upstream="acme/web",
+        fork="firstline-bot/web",
+        base_branch="main",
+        branch=branch,
+        title=title,
+        body=body,
+        change=Change(
+            repo=REPO,
+            base_commit=BASE,
+            files=[
+                FileChange(
+                    path="src/a.py",
+                    action="modify",
+                    hunks=[Hunk(start=1, old=["x = 1"], new=["x = 2"])],
+                )
+            ],
+        ),
+        marker="firstline:fix=r1",
+    )
+
+
+def _fix_repo() -> FixRepoSpec:
+    return FixRepoSpec(
+        github="acme/web",
+        fork="firstline-bot/web",
+        image="example.com/acme/test:1",
+        test_command=("pytest",),
+    )
+
+
+class Env:
+    def __init__(
+        self,
+        mode: Mode = Mode.AUTO,
+        *,
+        approvers: frozenset[str] = frozenset({"maya"}),
+        spec_status: FixStatus | None = FixStatus.BUILT,
+        code_host: bool = True,
+        repos: bool = True,
+    ) -> None:
+        self.conn: sqlite3.Connection = open_db(":memory:")
+        self.settings = SettingsStore(self.conn, clock=lambda: NOW)
+        self.queue = JobQueue(self.conn, clock=lambda: NOW)
+        self.fixes = FixStore(self.conn, clock=lambda: NOW)
+        self.source = FakeTicketSource(
+            [
+                Case(
+                    source="fake",
+                    key=KEY,
+                    title="Crash",
+                    body="It crashes",
+                    status="open",
+                    updated=NOW,
+                    comments=[],
+                )
+            ]
+        )
+        self.host = FakeCodeHost()
+        self.revision = case_revision(self.source.get_case(KEY), bot_account_ids=BOTS)
+        self.spec_id: int | None = None
+        if spec_status is not None:
+            self.spec_id = self.fixes.add(
+                source="fake",
+                key=KEY,
+                revision=self.revision,
+                run_id="r1",
+                repo=REPO,
+                status=spec_status,
+                spec={"title": "fix"},
+            )
+        self.wb = Writeback(
+            self.conn,
+            settings=self.settings,
+            queue=self.queue,
+            autonomy={ActionKind.DRAFT_PR: mode},
+            readers={"fake": self.source},
+            note_writers={"fake": self.source},
+            notifier=FakeNotifier(),
+            slack_channel="#support",
+            bot_account_ids=BOTS,
+            originals=lambda _run: frozenset(),
+            allowed_hosts=frozenset({"example.com"}),
+            clock=lambda: NOW,
+            code_host=self.host if code_host else None,
+            fix_repos={REPO: _fix_repo()} if repos else {},
+            fixes=self.fixes,
+            approvers=approvers,
+        )
+
+    def job(self, stage: str = "fix_pr") -> Job:
+        self.queue.enqueue("fake", KEY, self.revision, stage=stage)
+        job = self.queue.claim("w1")
+        assert job is not None and job.stage == stage
+        return job
+
+    def proposal(
+        self, draft: PullRequestDraft | None = None, *, stage: str = "fix_pr", **payload: str
+    ) -> ActionProposal:
+        return ActionProposal(
+            kind=ActionKind.DRAFT_PR,
+            run_id="r1",
+            source="fake",
+            key=KEY,
+            revision=self.revision,
+            stage=stage,
+            pr=draft or _draft(),
+            payload=payload,
+        )
+
+    def outbox(self) -> list[sqlite3.Row]:
+        return self.conn.execute("SELECT * FROM outbox ORDER BY id").fetchall()
+
+    def spec(self) -> Any:
+        assert self.spec_id is not None
+        row = self.fixes.get(self.spec_id)
+        assert row is not None
+        return row
+
+
+def test_draft_pr_shadow_by_default_nothing_sent() -> None:
+    env = Env(Mode.SHADOW)
+    assert env.wb.submit(env.proposal(), job=env.job()) == WriteOutcome.SHADOWED
+    assert env.host.opened == []
+    spec = env.spec()
+    assert spec.status is FixStatus.BUILT
+    assert spec.outbox_id == env.outbox()[0]["id"]
+
+
+def test_draft_pr_auto_opens_and_marks_spec_opened() -> None:
+    env = Env()
+    assert env.wb.submit(env.proposal(), job=env.job()) == WriteOutcome.WRITTEN
+    assert [d.branch for d in env.host.opened] == ["firstline/sup-1-abcd1234"]
+    row = env.outbox()[0]
+    assert row["outcome"] == "written"
+    assert row["external_id"] == "https://github.example.com/acme/web/pull/7"
+    spec = env.spec()
+    assert spec.status is FixStatus.OPENED
+    assert spec.outbox_id == row["id"]
+
+
+def test_draft_pr_suggest_without_approval_is_suggested() -> None:
+    env = Env(Mode.SUGGEST)
+    assert env.wb.submit(env.proposal(), job=env.job("fix_build")) == WriteOutcome.SUGGESTED
+    assert env.host.opened == []
+    assert env.spec().outbox_id == env.outbox()[0]["id"]
+    assert env.spec().status is FixStatus.BUILT
+
+
+def _suggest_then_approve(env: Env, approver: str = "maya") -> int:
+    env.wb.submit(env.proposal(), job=env.job("fix_build"))
+    oid = int(env.outbox()[0]["id"])
+    env.fixes.approve_pr(oid, approver, env.queue)
+    return oid
+
+
+def test_draft_pr_suggest_with_current_approver_opens() -> None:
+    env = Env(Mode.SUGGEST)
+    oid = _suggest_then_approve(env)
+    out = env.wb.submit(env.proposal(suggested_outbox_id=str(oid)), job=env.job("fix_pr"))
+    assert out == WriteOutcome.WRITTEN
+    assert len(env.host.opened) == 1
+    assert env.spec().status is FixStatus.OPENED
+
+
+def test_draft_pr_suggest_removed_approver_refused() -> None:
+    env = Env(Mode.SUGGEST, approvers=frozenset({"omar"}))  # maya is no longer an approver
+    oid = _suggest_then_approve(env, "maya")
+    out = env.wb.submit(env.proposal(suggested_outbox_id=str(oid)), job=env.job("fix_pr"))
+    assert out == WriteOutcome.SUGGESTED
+    assert env.host.opened == []
+    assert env.spec().status is FixStatus.BUILT
+
+
+def test_draft_pr_suggest_ignores_a_row_of_another_ticket_or_a_bad_id() -> None:
+    env = Env(Mode.SUGGEST)
+    _suggest_then_approve(env)
+    for bad in ("999", "abc", ""):
+        out = env.wb.submit(env.proposal(suggested_outbox_id=bad), job=env.job("fix_pr"))
+        assert out == WriteOutcome.SUGGESTED
+        env.conn.execute("DELETE FROM jobs WHERE stage='fix_pr'")
+    assert env.host.opened == []
+
+
+def test_draft_pr_daily_cap() -> None:
+    env = Env()
+    for i in range(3):
+        env.conn.execute(
+            "INSERT INTO outbox (kind, source, key, outcome, payload_json, created_at, updated_at)"
+            " VALUES ('draft_pr', 'fake', ?, 'written', '{\"pr\": {\"repo\": \"web\"}}', ?, ?)",
+            (f"OLD-{i}", "2026-12-03T01:00:00.000000Z", "2026-12-03T01:00:00.000000Z"),
+        )
+    assert env.wb.submit(env.proposal(), job=env.job()) == WriteOutcome.REFUSED_CAP
+    assert env.host.opened == []
+    assert env.spec().status is FixStatus.BUILT
+
+
+def test_draft_pr_cap_counts_only_today_and_only_this_repo() -> None:
+    env = Env()
+    rows = [
+        ("web", "2026-12-02T23:00:00.000000Z"),  # yesterday
+        ("other", "2026-12-03T01:00:00.000000Z"),  # another repo
+        ("other", "2026-12-03T02:00:00.000000Z"),
+        ("web", "2026-12-03T03:00:00.000000Z"),
+        ("web", "2026-12-03T04:00:00.000000Z"),
+    ]
+    for i, (repo, at) in enumerate(rows):
+        env.conn.execute(
+            "INSERT INTO outbox (kind, source, key, outcome, payload_json, created_at, updated_at)"
+            " VALUES ('draft_pr', 'fake', ?, 'written', ?, ?, ?)",
+            (f"OLD-{i}", f'{{"pr": {{"repo": "{repo}"}}}}', at, at),
+        )
+    assert env.wb.submit(env.proposal(), job=env.job()) == WriteOutcome.WRITTEN
+
+
+def test_draft_pr_spec_not_built_refused() -> None:
+    for status in (FixStatus.PENDING, FixStatus.OPENED, None):
+        env = Env(spec_status=status)
+        out = env.wb.submit(env.proposal(), job=env.job())
+        assert out == WriteOutcome.REFUSED_NOT_APPROVED
+        assert env.host.opened == []
+
+
+def test_draft_pr_unsupported_without_code_host_or_fix_block() -> None:
+    for env in (Env(code_host=False), Env(repos=False)):
+        assert env.wb.submit(env.proposal(), job=env.job()) == WriteOutcome.REFUSED_UNSUPPORTED
+        assert env.host.opened == []
+
+
+def test_draft_pr_kill_switch_shadows() -> None:
+    env = Env()
+    env.settings.set_kill_switch(True, actor="test")
+    assert env.wb.submit(env.proposal(), job=env.job()) == WriteOutcome.SHADOWED
+    assert env.host.opened == []
+
+
+def test_draft_pr_scrub_refuses_email_in_body() -> None:
+    env = Env()
+    p = env.proposal(_draft(body="Reported by jane.doe@acme.example"))
+    assert env.wb.submit(p, job=env.job()) == WriteOutcome.REFUSED_SCRUB
+    assert env.host.opened == []
+
+
+def test_draft_pr_scrub_refuses_email_in_title() -> None:
+    env = Env()
+    p = env.proposal(_draft(title="Fix for jane.doe@acme.example"))
+    assert env.wb.submit(p, job=env.job()) == WriteOutcome.REFUSED_SCRUB
+    assert env.host.opened == []
+
+
+def test_draft_pr_scrub_refuses_email_in_branch() -> None:
+    env = Env()
+    p = env.proposal(_draft(branch="firstline/jane.doe@acme.example"))
+    assert env.wb.submit(p, job=env.job()) == WriteOutcome.REFUSED_SCRUB
+    assert env.host.opened == []
+
+
+def test_draft_pr_ticket_edit_does_not_supersede() -> None:
+    env = Env()
+    job = env.job()
+    env.source.edit(KEY, body="The customer changed their mind")
+    assert env.wb.submit(env.proposal(), job=job) == WriteOutcome.WRITTEN
+    assert len(env.host.opened) == 1
+
+
+def test_draft_pr_stale_fence_refused() -> None:
+    env = Env()
+    job = env.job()
+    env.conn.execute("UPDATE jobs SET lease_expires_at='2000-01-01T00:00:00.000000Z'")
+    assert env.wb.submit(env.proposal(), job=job) == WriteOutcome.REFUSED_STALE_FENCE
+    assert env.host.opened == []
+
+
+def test_draft_pr_already_open_found() -> None:
+    env = Env()
+    env.host.found = OpenedPr(number=3, url="https://github.example.com/acme/web/pull/3", head="h")
+    assert env.wb.submit(env.proposal(), job=env.job()) == WriteOutcome.ALREADY_WRITTEN
+    assert env.host.opened == []
+    assert env.spec().status is FixStatus.OPENED
+    assert env.outbox()[0]["external_id"].endswith("/pull/3")
+
+
+def test_draft_pr_error_after_send_uncertain_not_retried() -> None:
+    env = Env()
+    env.host.fail = RuntimeError("connection reset after send")
+    with pytest.raises(RuntimeError):
+        env.wb.submit(env.proposal(), job=env.job())
+    assert env.outbox()[0]["outcome"] == "uncertain"
+    assert env.spec().status is FixStatus.BUILT
+    assert env.spec().outbox_id == env.outbox()[0]["id"]
+    # a later attempt, even from another stage, never calls the host again
+    env.host.fail = None
+    out = env.wb.submit(env.proposal(stage="again"), job=env.job("again"))
+    assert out == WriteOutcome.UNCERTAIN
+    assert env.host.opened == []
+    assert env.spec().status is FixStatus.BUILT
+
+
+def test_draft_pr_not_sent_error_is_error_and_permanent() -> None:
+    env = Env()
+    env.host.fail = NotSentError("fork missing")
+    with pytest.raises(PermanentError, match="fork missing"):
+        env.wb.submit(env.proposal(), job=env.job())
+    assert env.outbox()[0]["outcome"] == "error"
+    assert env.spec().status is FixStatus.BUILT
+
+
+def test_draft_pr_not_sent_error_retryable_raises_retryable() -> None:
+    env = Env()
+    env.host.fail = NotSentError("rate limited", retryable=True)
+    job = env.job()
+    with pytest.raises(RetryableError, match="rate limited"):
+        env.wb.submit(env.proposal(), job=job)
+    assert env.outbox()[0]["outcome"] == "error"
+    # an error row does not block the retry
+    env.host.fail = None
+    assert env.wb.submit(env.proposal(), job=job) == WriteOutcome.WRITTEN
+
+
+def test_draft_pr_set_outbox_failure_refuses_without_sending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env = Env()
+    monkeypatch.setattr(env.fixes, "set_outbox", lambda *_a: False)
+    assert env.wb.submit(env.proposal(), job=env.job()) == WriteOutcome.REFUSED_NOT_APPROVED
+    assert env.host.opened == []
+
+
+def test_draft_pr_proposal_requires_pr() -> None:
+    env = Env()
+    p = ActionProposal(
+        kind=ActionKind.DRAFT_PR, run_id="r1", source="fake", key=KEY, revision=env.revision
+    )
+    with pytest.raises(ValueError, match="DRAFT_PR"):
+        env.wb.submit(p, job=env.job())

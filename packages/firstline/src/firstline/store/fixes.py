@@ -175,11 +175,13 @@ class FixStore:
         )
         return cur.rowcount == 1
 
-    def set_outbox(self, spec_id: int, outbox_id: int) -> None:
-        self._conn.execute(
+    def set_outbox(self, spec_id: int, outbox_id: int) -> bool:
+        """Point the spec at its `draft_pr` outbox row; True when exactly one row changed."""
+        cur = self._conn.execute(
             "UPDATE fix_specs SET outbox_id=?, updated_at=? WHERE id=?",
             (outbox_id, iso(self._clock()), spec_id),
         )
+        return cur.rowcount == 1
 
     def _decide(
         self, spec_id: int, to: FixStatus, approver: str, reason: str | None
@@ -200,7 +202,8 @@ class FixStore:
     ) -> None:
         with transaction(self._conn):
             row = self._decide(spec_id, FixStatus.APPROVED, approver, None)
-            queue.enqueue(row["source"], row["key"], row["revision"], stage="fix_build")
+            if not queue.enqueue(row["source"], row["key"], row["revision"], stage="fix_build"):
+                raise FixStateError("a build job already exists for this spec")
             audit(
                 self._conn,
                 actor=actor or f"ui:{approver}",
@@ -254,7 +257,8 @@ class FixStore:
                 )
             except sqlite3.IntegrityError as exc:
                 raise FixStateError("pull request already approved") from exc
-            queue.enqueue(r["source"], r["key"], r["revision"], stage="fix_pr")
+            if not queue.enqueue(r["source"], r["key"], r["revision"], stage="fix_pr"):
+                raise FixStateError("a pull request job already exists for this spec")
             audit(
                 self._conn,
                 actor=f"ui:{approver}",

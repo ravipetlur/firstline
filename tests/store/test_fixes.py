@@ -210,3 +210,36 @@ def test_approve_pr_requires_built_and_is_unique() -> None:
         store.approve_pr(oid, "omar", queue)
     assert store.pr_approver(oid) == "maya"
     assert _jobs(conn, "fix_pr") == 1
+
+
+def test_set_outbox_reports_whether_a_row_changed() -> None:
+    conn, store, _ = _store()
+    sid = _add(store)
+    assert store.set_outbox(sid, _outbox(conn)) is True
+    assert store.set_outbox(sid + 100, _outbox(conn)) is False
+
+
+def test_approve_rolls_back_when_a_build_job_already_exists() -> None:
+    conn, store, queue = _store()
+    sid = _add(store)
+    assert queue.enqueue("jira", "ACME-1", "r1", stage="fix_build")
+    with pytest.raises(FixStateError, match="job already exists"):
+        store.approve(sid, "maya", queue)
+    row = store.get(sid)
+    assert row is not None
+    assert row.status is FixStatus.PENDING
+    assert row.decided_by is None
+    assert _audits(conn, "fix.approved") == []
+
+
+def test_approve_pr_rolls_back_when_a_pr_job_already_exists() -> None:
+    conn, store, queue = _store()
+    sid = _add(store)
+    oid = _outbox(conn)
+    store.set_outbox(sid, oid)
+    store.transition(sid, FixStatus.BUILT, expect={FixStatus.PENDING})
+    assert queue.enqueue("jira", "ACME-1", "r1", stage="fix_pr")
+    with pytest.raises(FixStateError, match="job already exists"):
+        store.approve_pr(oid, "maya", queue)
+    assert store.pr_approver(oid) is None
+    assert _audits(conn, "fix.pr_approved") == []
