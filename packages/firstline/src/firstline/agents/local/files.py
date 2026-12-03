@@ -425,13 +425,20 @@ class FileTools:
             else:
                 new = [[shown]]
                 matched += 1
-            size_new = sum(len(line) + 1 for group in new for line in group) + 3
-            if used + size_new > budget:
-                stopped = "size"
-                break
-            used += size_new
-            groups.extend(new)
-            if more:
+            for group in new:
+                kept: list[str] = []
+                for line in group:  # fill the budget line by line, never drop a file whole
+                    if used + len(line) + 1 > budget:
+                        stopped = "size"
+                        break
+                    kept.append(line)
+                    used += len(line) + 1
+                if kept:
+                    groups.append(kept)
+                    used += 3
+                if stopped == "size":
+                    break
+            if stopped == "size" or more:
                 break
         if not groups and not stopped:
             return "No matches found."

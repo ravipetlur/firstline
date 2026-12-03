@@ -431,3 +431,21 @@ def test_grep_output_respects_max_chars(root: Path) -> None:
         put(root, f"{'n' * 60}{i}.txt", "hit\n")
     out = FileTools(root, max_chars=500).grep({"pattern": "hit"})
     assert len(out) <= 500 and "[stopped at the size limit" in out
+
+
+def test_grep_content_fills_size_budget_line_by_line(root: Path) -> None:
+    big = "".join(f"hit{i:03} {'q' * 250}\n" for i in range(150))
+    put(root, "b_big.txt", big)
+    t = FileTools(root, max_chars=20_000)
+    out = t.grep({"pattern": "hit", "output_mode": "content", "head_limit": 500})
+    lines = out.splitlines()
+    assert len(out) <= 20_000
+    assert lines[0].startswith("b_big.txt:1:hit000")
+    assert lines[-1] == "[stopped at the size limit; results are partial]"
+    assert 30 < len(lines) < 100
+    put(root, "a_small.txt", "hit small\n")
+    out = t.grep({"pattern": "hit", "output_mode": "content", "head_limit": 500})
+    lines = out.splitlines()
+    assert lines[0] == "a_small.txt:1:hit small"
+    assert lines[1].startswith("b_big.txt:1:hit000")
+    assert len(out) <= 20_000 and lines[-1].startswith("[stopped at the size")
