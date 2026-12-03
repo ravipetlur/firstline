@@ -14,6 +14,7 @@ file per visible text file, line for line), for tools that only read plain files
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Literal, Protocol
@@ -195,3 +196,28 @@ class SnapshotExporter(Protocol):
         ref: str | None = None,
         max_total_bytes: int = 256 * 1024 * 1024,
     ) -> SnapshotInfo: ...
+
+
+@dataclass(frozen=True)
+class RealFile:
+    """A file's raw bytes at a commit, and whether git marks it executable."""
+
+    data: bytes
+    executable: bool
+
+
+class RealCodeReader(Protocol):
+    """Reads the real (unredacted) tree of a catalog repo at a pinned commit.
+
+    For the fix lane's own checks only: nothing it returns may reach a model. A denied
+    path raises `PathNotAllowedError`; a commit the mirror does not hold raises
+    `RepoUnavailableError`.
+    """
+
+    def real_file(self, repo: str, commit: str, path: str) -> RealFile | None:
+        """The file's bytes at `commit`, or None when no regular file is at `path`."""
+        ...
+
+    def real_paths(self, repo: str, commit: str) -> frozenset[str]:
+        """Every tree entry at `commit` (files, symlinks and submodules; skipped ones too)."""
+        ...

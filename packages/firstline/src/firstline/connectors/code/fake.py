@@ -33,6 +33,7 @@ class FakeRepo:
     commits: list[RawCommit] = field(default_factory=lambda: list[RawCommit]())  # newest first
     commit: str = "f" * 40
     synced: bool = True
+    executable: set[str] = field(default_factory=lambda: set[str]())  # paths with mode 100755
 
 
 def _as_bytes(content: bytes | str) -> bytes:
@@ -69,11 +70,24 @@ class InMemoryBackend:
         entries: dict[str, Entry] = {}
         for path, content in repo.files.items():
             data = _as_bytes(content)
-            entries[path] = Entry(path=path, kind="file", size=len(data), oid=_oid(data))
+            entries[path] = Entry(
+                path=path,
+                kind="file",
+                size=len(data),
+                oid=_oid(data),
+                executable=path in repo.executable,
+            )
         for path, target in repo.symlinks.items():
             data = target.encode()
             entries[path] = Entry(path=path, kind="symlink", size=len(data), oid=_oid(data))
         return Snapshot(commit=repo.commit, entries=entries)
+
+    def tree_at(self, spec: RepoSpec, commit: str) -> Snapshot:
+        """Only the repo's current commit is held."""
+        snap = self.snapshot(spec)
+        if commit != snap.commit:
+            raise RepoUnavailableError(f"repo {spec.name!r} does not hold that commit")
+        return snap
 
     def blob(self, spec: RepoSpec, oid: str) -> bytes:
         data = self._objects(self._repo(spec)).get(oid)
