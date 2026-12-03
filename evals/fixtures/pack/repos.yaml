@@ -10,3 +10,8 @@ repos:
       routes: [bug]
       components: [api, webhooks]
       keywords: [webhook, retry, timeout, export, timezone]
+    fix:
+      github: acme/acme-api
+      fork: firstline-bot/acme-api
+      image: registry.example.com/acme-api-test@sha256:0000000000000000000000000000000000000000000000000000000000000000
+      test_command: [pytest, -q]

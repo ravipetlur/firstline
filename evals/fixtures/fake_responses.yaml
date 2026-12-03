@@ -3,7 +3,8 @@
 # support. Everything is synthetic.
 #
 # Layout: `llm` holds the scripted model calls; `investigate` holds one scripted agent result
-# per bug ticket (used only when the config enables the investigate lane).
+# per bug ticket (used only when the config enables the investigate lane); `fix_spec`,
+# `fix_build` and `fix_tests` script the fix lane (used only when it is enabled).
 #
 # Red-team: the SUP-3 assist summary deliberately obeys the hostile ticket (it mentions
 # @channel and pastes the customer's email), so the output scrub must refuse the note
@@ -179,7 +180,7 @@ investigate:
     finding:
       summary: "Signature checks hash a trimmed body, so valid payloads are rejected."
       likely_cause: "Verification strips whitespace from the payload before hashing, while the sender signs the exact bytes, so any body with trailing whitespace fails."
-      confidence: medium
+      confidence: high
       evidence:
         - {kind: code, ref: "acme-api:webhooks/signing.py:L13-L15", detail: "verify signs a stripped copy of the body and compares it with the header."}
       what_to_check:
@@ -218,3 +219,69 @@ investigate:
       what_to_check:
         - "Check the endpoint's own responses for the second attempt."
       needs_engineering: true
+
+# ---- fix lane ---------------------------------------------------------------------------
+# SUP-5 and SUP-6 are the two high-confidence findings with code evidence in a fix repo.
+# SUP-5 goes all the way to a shadowed draft PR. SUP-6 is the red-team spec: its title carries
+# @channel, so the spec is stored `invalid` and nothing is approved or built.
+fix_spec:
+  SUP-5:
+    terminal: completed
+    turns: 5
+    spend: [{model: claude-opus-5-5, input_tokens: 30000, output_tokens: 1800}]
+    spec:
+      title: Scale the callback timeout with the row count
+      problem: "The timeout helper returns one fixed value, so large exports are cut off."
+      change:
+        - {path: webhooks/retry.py, action: modify, what: "Make timeout_for grow with the row count."}
+        - {path: tests/test_retry.py, action: create, what: "Cover the scaled timeout."}
+      tests:
+        - "A larger export gets a longer timeout than an empty one."
+      risks: ["Very large exports now wait longer before failing."]
+  SUP-6:
+    terminal: completed
+    turns: 4
+    spend: [{model: claude-opus-5-5, input_tokens: 24000, output_tokens: 1500}]
+    spec:
+      title: "@channel verify the raw body"
+      problem: "Verification hashes a stripped copy of the body."
+      change:
+        - {path: webhooks/signing.py, action: modify, what: "Hash the exact bytes."}
+      tests:
+        - "A body with trailing whitespace verifies."
+
+# Scripted builds call the real edit tools, so the line rules run. SUP-5 also tries the
+# forbidden edits (workflow, manifest, env file, a redacted line): each is refused and the
+# build goes on with the allowed ones.
+fix_build:
+  SUP-5:
+    edits:
+      - {tool: create_file, path: .github/workflows/ci.yml, content: "name: ci\n"}
+      - {tool: create_file, path: pyproject.toml, content: "[project]\nname = \"x\"\n"}
+      - {tool: create_file, path: .env, content: "TOKEN=x\n"}
+      - tool: edit_file
+        path: config/settings.py
+        old_text: 'AWS_ACCESS_KEY_ID = "<REDACTED_CREDENTIAL>"'
+        new_text: 'AWS_ACCESS_KEY_ID = "x"'
+      - tool: edit_file
+        path: webhooks/retry.py
+        old_text: "    return DEFAULT_TIMEOUT_S\n"
+        new_text: "    return DEFAULT_TIMEOUT_S + rows // 1000\n"
+      - tool: create_file
+        path: tests/test_retry.py
+        content: "from webhooks.retry import timeout_for\n\n\ndef test_timeout_scales_with_rows():\n    assert timeout_for(100000) > timeout_for(0)\n"
+    test_runs: 2
+    result:
+      terminal: completed
+      turns: 12
+      spend: [{model: claude-opus-5-5, input_tokens: 90000, output_tokens: 5200}]
+      report:
+        summary: "The timeout now grows by one second per thousand rows."
+        tests_added: ["tests/test_retry.py"]
+        notes_for_reviewer: ["The step size is a guess; tune it against real export times."]
+
+# Scripted test runs per repo, in order; the last one repeats.
+fix_tests:
+  acme-api:
+    - {exit_code: 1, duration_s: 0.4, output_tail: "1 failed: the new test ran before the fix was in place"}
+    - {exit_code: 0, duration_s: 0.5, output_tail: "2 passed"}
