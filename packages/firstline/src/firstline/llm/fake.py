@@ -190,7 +190,7 @@ class FakeProvider:
                 sum(m.usage.cache_read_tokens for m in usage),
                 sum(m.usage.cache_write_tokens for m in usage),
             )
-            raise LLMRefusal(msg, usage=total)
+            raise LLMRefusal(msg, usage=total, model_usage=usage)
         calls = tuple(
             ToolCall(
                 id=c.id if c.id is not None else f"fake-{cursor}-{n}",

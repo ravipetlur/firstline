@@ -13,7 +13,7 @@ from firstline.llm.converse import (
     ToolSpec,
     UserTurn,
 )
-from firstline.llm.types import LLMRejected, LLMRetryable
+from firstline.llm.types import LLMRejected, LLMRetryable, Usage
 from firstline.ports.agent import AgentEffort
 
 
@@ -82,3 +82,20 @@ def test_retryable_default_maybe_billed_true() -> None:
 
 def test_rejected_keeps_status() -> None:
     assert LLMRejected(422, "nope").status == 422
+
+
+def test_model_usage_lives_in_types_and_is_reexported() -> None:
+    from firstline.llm import converse, types
+
+    assert converse.ModelUsage is types.ModelUsage
+    assert types.ModelUsage("m", Usage(1, 2)).usage == Usage(1, 2)
+
+
+def test_refusal_model_usage_defaults_empty_and_is_kept() -> None:
+    from firstline.llm.types import LLMRefusal, ModelUsage
+
+    assert LLMRefusal("x").model_usage == ()
+    assert LLMRefusal("x", usage=Usage(1, 1)).model_usage == ()
+    per_model = (ModelUsage("a", Usage(1, 1)), ModelUsage("b", Usage(2, 2)))
+    refusal = LLMRefusal("x", usage=Usage(3, 3), model_usage=per_model)
+    assert (refusal.usage, refusal.model_usage) == (Usage(3, 3), per_model)

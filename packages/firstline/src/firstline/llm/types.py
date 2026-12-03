@@ -31,6 +31,14 @@ class Usage:
 
 
 @dataclass(frozen=True)
+class ModelUsage:
+    """What one model billed for a call (a call can run on several: a refusal fallback)."""
+
+    model: str
+    usage: Usage
+
+
+@dataclass(frozen=True)
 class LLMRequest:
     model: str
     system: str
@@ -82,11 +90,23 @@ class Provider(Protocol):
 
 
 class LLMRefusal(Exception):
-    """The model refused to answer. `usage` is set when the provider reported the call's cost."""
+    """The model refused to answer. `usage` is set when the provider reported the call's cost.
 
-    def __init__(self, message: str = "", *, usage: Usage | None = None) -> None:
+    `model_usage` splits that cost by the model that billed it (one entry per model, normally one;
+    several when a refusal fallback ran), so the caller can price it; `usage` is their sum. It is
+    empty when the provider does not report it (`complete`).
+    """
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        usage: Usage | None = None,
+        model_usage: tuple[ModelUsage, ...] = (),
+    ) -> None:
         super().__init__(message)
         self.usage = usage
+        self.model_usage = model_usage
 
 
 class LLMRetryable(Exception):

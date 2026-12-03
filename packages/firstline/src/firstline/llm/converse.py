@@ -9,7 +9,9 @@ from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel
 
-from firstline.llm.types import Provider, Usage
+# `ModelUsage` lives in `llm.types` (refusals carry it too) and is re-exported here.
+from firstline.llm.types import ModelUsage as ModelUsage
+from firstline.llm.types import Provider
 
 ConverseEffort = Literal["low", "medium", "high", "xhigh", "max"]
 
@@ -67,12 +69,6 @@ class ToolResultsTurn:
 
 
 Turn = UserTurn | AssistantTurn | ToolResultsTurn
-
-
-@dataclass(frozen=True)
-class ModelUsage:
-    model: str
-    usage: Usage
 
 
 @dataclass(frozen=True)

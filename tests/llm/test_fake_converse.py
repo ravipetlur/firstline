@@ -81,7 +81,21 @@ def test_fake_converse_scripted_errors() -> None:
     with pytest.raises(LLMRefusal) as e4:
         fake.converse(_req())
     assert e4.value.usage == Usage(7, 3)
+    assert e4.value.model_usage == u
     assert fake.converse(_req()).turn.text == "ok"
+
+
+def test_fake_refusal_keeps_usage_per_model() -> None:
+    # A model-less entry (as YAML scripts it) is stamped with the request's model.
+    u = (ModelUsage("", Usage(7, 3)), ModelUsage("fallback-model", Usage(5, 2, 1)))
+    fake = FakeProvider({}, turns={KEY: [FakeTurn(error="refusal", usage=u)]})
+    with pytest.raises(LLMRefusal) as info:
+        fake.converse(_req())
+    assert info.value.model_usage == (
+        ModelUsage("m1", Usage(7, 3)),
+        ModelUsage("fallback-model", Usage(5, 2, 1)),
+    )
+    assert info.value.usage == Usage(12, 5, 1)
 
 
 def test_fake_invalid_json_call() -> None:

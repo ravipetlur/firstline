@@ -121,6 +121,10 @@ class AnthropicConverseMock:
     def respond_timeout(self) -> None:
         self.route.mock(side_effect=httpx.ReadTimeout("timed out"))
 
+    def respond_unreachable(self, how: str = "refused") -> None:
+        error = {"refused": httpx.ConnectError, "timeout": httpx.ConnectTimeout}[how]
+        self.route.mock(side_effect=error("cannot connect"))
+
     def respond_refusal(self) -> None:
         body = _message([], "refusal", Usage(11, 7))
         body["stop_details"] = {"type": "refusal", "category": "cyber", "explanation": None}
@@ -463,7 +467,7 @@ def test_usage_without_fallback_is_top_level_under_served_model(
     assert resp.usage == (ModelUsage("claude-opus-5-5", Usage(100, 20, 5, 3)),)
 
 
-def test_refusal_after_fallback_carries_all_usage(
+def test_refusal_after_fallback_keeps_usage_per_model(
     anthropic_mock: AnthropicConverseMock, provider: AnthropicProvider
 ) -> None:
     from firstline.llm.types import LLMRefusal
@@ -479,7 +483,11 @@ def test_refusal_after_fallback_carries_all_usage(
     anthropic_mock.serve(body)
     with pytest.raises(LLMRefusal, match="cyber") as info:
         provider.converse(make_converse_request())
-    assert info.value.usage == Usage(50, 14)
+    assert info.value.model_usage == (
+        ModelUsage(MODEL, Usage(20, 5)),
+        ModelUsage("claude-opus-4-8", Usage(30, 9)),
+    )
+    assert info.value.usage == Usage(50, 14)  # the sum, as before
 
 
 @pytest.mark.parametrize("code", [400, 404, 429, 500, 529])
@@ -502,13 +510,27 @@ def test_overloaded_is_retryable_unbilled(
     assert info.value.maybe_billed is False
 
 
-def test_dropped_connection_is_retryable_maybe_billed(
-    anthropic_mock: AnthropicConverseMock, provider: AnthropicProvider
+@pytest.mark.parametrize("error", [httpx.ReadError, httpx.RemoteProtocolError, httpx.WriteError])
+def test_connection_dropped_after_connecting_is_maybe_billed(
+    anthropic_mock: AnthropicConverseMock, provider: AnthropicProvider, error: type[Exception]
 ) -> None:
-    anthropic_mock.route.mock(side_effect=httpx.ConnectError("reset"))
+    anthropic_mock.route.mock(side_effect=error("connection reset"))
     with pytest.raises(LLMRetryable) as info:
         provider.converse(make_converse_request())
     assert info.value.maybe_billed is True
+    assert info.value.__cause__ is None and info.value.__suppress_context__
+
+
+@pytest.mark.parametrize("how", ["refused", "timeout"])
+def test_unreachable_host_is_not_billed_and_names_no_vendor_text(
+    anthropic_mock: AnthropicConverseMock, provider: AnthropicProvider, how: str
+) -> None:
+    anthropic_mock.respond_unreachable(how)
+    with pytest.raises(LLMRetryable) as info:
+        provider.converse(make_converse_request())
+    assert info.value.maybe_billed is False
+    assert str(info.value) in ("APIConnectionError", "APITimeoutError")
+    assert info.value.__cause__ is None and info.value.__suppress_context__
 
 
 def test_model_available_connection_error_is_unknown(

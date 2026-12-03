@@ -37,20 +37,24 @@ of `tool_result` blocks (`tool_use_id`, `content`, `is_error`) in call order, th
 `text` block.
 
 Response: the `text` blocks give the turn's text and the `tool_use` blocks (`id`, `name`,
-`input`) its calls. `stop_reason` maps `tool_use` and `end_turn` to themselves,
-`max_tokens` and `model_context_window_exceeded` to `max_tokens`, and anything else to `other`;
-`refusal` raises `LLMRefusal`. At `max_tokens`, a `tool_use` block that ends the content was cut
-off (its `input` may still parse as a valid but partial object), so it comes back as a
-`ToolCall` with an error and no arguments. Usage: when a fallback served the response (a
-`fallback_message` entry in `usage.iterations`), top-level `usage` covers only the serving
-attempt, so the iterations are summed per `model` (an entry without a model ran on the requested
-model). Otherwise the top-level `usage` is reported under `message.model`, as `complete` does.
+`input`) its calls. `stop_reason` maps `tool_use` and `end_turn` to themselves, `max_tokens` and
+`model_context_window_exceeded` to `max_tokens`, and anything else to `other`; `refusal` raises
+`LLMRefusal`, whose `model_usage` is the per-model usage below and whose `usage` is its sum. At
+`max_tokens`, a `tool_use` block that ends the content was cut off (its `input` may still parse
+as a valid but partial object), so it comes back as a `ToolCall` with an error and no arguments.
+Usage: when a fallback served the response (a `fallback_message` entry in `usage.iterations`),
+top-level `usage` covers only the serving attempt, so the iterations are summed per `model` (an
+entry without a model ran on the requested model). Otherwise the top-level `usage` is reported
+under `message.model`, as `complete` does.
 
-Errors: an `APIStatusError` with status 429 or 5xx (`RateLimitError`, `InternalServerError`,
-529 overloaded) raises `LLMRetryable(maybe_billed=False)`, and any other 4xx raises
+Errors: an `APIStatusError` with status 429 or 5xx (`RateLimitError`, `InternalServerError`, 529
+overloaded) raises `LLMRetryable(maybe_billed=False)`, and any other 4xx raises
 `LLMRejected(status)`; `APIConnectionError` (which includes `APITimeoutError`) raises
-`LLMRetryable(maybe_billed=True)`. Their messages carry the exception's type name only, and the
-vendor exception is not chained, so vendor text (which can echo the request) never reaches a log.
+`LLMRetryable`, with `maybe_billed=False` when the connection was never made (the SDK chains the
+`httpx2.ConnectError` or `httpx2.ConnectTimeout` as `__cause__`) and True otherwise (a read
+timeout or a connection dropped after the request went out). Their messages carry the
+exception's type name only, and the vendor exception is not chained, so vendor text (which can
+echo the request) never reaches a log.
 
 `model_available` calls `models.retrieve(model)` (`GET /v1/models/{model_id}`): a model gives
 True, `NotFoundError` False, and any other `APIError` None.
@@ -64,6 +68,7 @@ from dataclasses import dataclass
 from typing import Any, Literal, cast
 
 import anthropic
+import httpx2
 
 from firstline.llm.converse import (
     AssistantTurn,
@@ -301,7 +306,9 @@ class AnthropicProvider:
                 timeout=req.timeout_s,
             )
         except anthropic.APIConnectionError as exc:  # includes APITimeoutError
-            raise LLMRetryable(type(exc).__name__, maybe_billed=True) from None
+            # A connection that was never made (refused, or the connect timed out) sent nothing.
+            unsent = isinstance(exc.__cause__, httpx2.ConnectError | httpx2.ConnectTimeout)
+            raise LLMRetryable(type(exc).__name__, maybe_billed=not unsent) from None
         except anthropic.APIStatusError as exc:
             status = exc.status_code
             if status == 429 or status >= 500:
@@ -314,7 +321,7 @@ class AnthropicProvider:
         if message.stop_reason == "refusal":
             details = getattr(message, "stop_details", None)
             category = getattr(details, "category", None) or "unspecified"
-            raise LLMRefusal(category, usage=_summed(usage))
+            raise LLMRefusal(category, usage=_summed(usage), model_usage=usage)
 
         stop: _Stop = _STOPS.get(message.stop_reason or "", "other")
         content = list(message.content)

@@ -16,7 +16,10 @@ Subclass `ToolProviderContract`, set `__test__ = True`, and provide two fixtures
 - `respond_max_tokens_partial_call()`: a turn cut off at the output limit inside one `echo`
   call.
 - `respond_status(code)`: the vendor's error response with that HTTP status.
-- `respond_timeout()`: the transport times out.
+- `respond_timeout()`: the transport times out after connecting (a read timeout): the request
+  may have reached the vendor.
+- `respond_unreachable(how="refused")`: the client cannot connect, because the connection is
+  refused (`how="refused"`) or the connect times out (`how="timeout"`): the request never left.
 - `respond_refusal()`: a refusal that reports usage.
 - `respond_model(found)`: the model lookup finds `MODEL` (True), answers 404 (False), or fails
   some other way (None).
@@ -135,8 +138,9 @@ class SpyClient:
     timeout the SDK set on it.
 
     respx cannot patch `httpx2`; this bridges the way `httpx2_bridge.bridge_client` does, and
-    also turns an `httpx` timeout or connect error raised by a route into the `httpx2` one the
-    SDK expects.
+    also turns an `httpx` transport error raised by a route (`ConnectError`, `ConnectTimeout`,
+    `ReadTimeout`, `ReadError`, ...) into the `httpx2` error of the same name, which the SDK
+    expects.
     """
 
     def __init__(self, router: respx.MockRouter) -> None:
@@ -152,10 +156,9 @@ class SpyClient:
         )
         try:
             response = self._router.handler(forwarded)
-        except httpx.TimeoutException as exc:
-            raise httpx2.ReadTimeout(str(exc), request=request) from exc
-        except httpx.ConnectError as exc:
-            raise httpx2.ConnectError(str(exc), request=request) from exc
+        except httpx.TransportError as exc:
+            same: type[httpx2.TransportError] = getattr(httpx2, type(exc).__name__)
+            raise same(str(exc), request=request) from exc
         return httpx2.Response(
             response.status_code, headers=response.headers.raw, content=response.content
         )
@@ -399,4 +402,15 @@ class ToolProviderContract:
         else:
             with pytest.raises(LLMRefusal) as refusal:
                 provider.converse(req)
-            assert refusal.value.usage is not None and refusal.value.usage.output_tokens > 0
+            usage, per_model = refusal.value.usage, refusal.value.model_usage
+            assert usage is not None and usage.output_tokens > 0
+            # Usage per billed model, so the caller can price it; `usage` is their sum.
+            assert per_model and MODEL in {m.model for m in per_model}
+            assert sum(m.usage.output_tokens for m in per_model) == usage.output_tokens
+
+    @pytest.mark.parametrize("how", ["refused", "timeout"])
+    def test_unreachable_host_not_billed(self, provider: ToolProvider, mock: Any, how: str) -> None:
+        mock.respond_unreachable(how)
+        with pytest.raises(LLMRetryable) as retryable:
+            provider.converse(make_converse_request())
+        assert retryable.value.maybe_billed is False
