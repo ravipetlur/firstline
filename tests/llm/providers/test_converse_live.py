@@ -25,6 +25,7 @@ from firstline.llm.converse import (
 )
 
 _ANTHROPIC_KEY_ENV = "FIRSTLINE_LIVE_ANTHROPIC_KEY"
+_OPENAI_KEY_ENV = "FIRSTLINE_LIVE_OPENAI_KEY"
 
 
 def _request(model: str, turns: tuple[Turn, ...]) -> ConverseRequest:
@@ -59,3 +60,15 @@ def test_anthropic_tool_loop_live() -> None:
     provider = AnthropicProvider(api_key=os.environ[_ANTHROPIC_KEY_ENV])
     assert provider.model_available("claude-opus-5-5") is True
     _two_turn_loop(provider, "claude-opus-5-5")
+
+
+@pytest.mark.live
+@pytest.mark.enable_socket
+@pytest.mark.skipif(not os.environ.get(_OPENAI_KEY_ENV), reason=f"set {_OPENAI_KEY_ENV}")
+def test_openai_tool_loop_live() -> None:
+    from firstline.llm.providers.openai import OpenAIProvider
+
+    provider = OpenAIProvider(api_key=os.environ[_OPENAI_KEY_ENV])
+    model = os.environ.get("FIRSTLINE_LIVE_OPENAI_MODEL", "gpt-5")
+    assert provider.model_available(model) is True
+    _two_turn_loop(provider, model)

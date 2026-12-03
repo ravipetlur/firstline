@@ -9,25 +9,89 @@ items for a refusal first, then validate with pydantic so usage rides on `LLMOut
 `LLMRefusal`. `reasoning={"effort": ...}` is sent as named in the brief. OpenAI's `input_tokens`
 includes cached tokens; `Usage` keeps them disjoint (`input_tokens` excludes `cache_read_tokens`).
 The client is built with `max_retries=0` and an explicit timeout; the engine owns retries. With a
-`base_url`, a 400 that rejects `reasoning` drops it and retries once, remembered per instance.
-The match is a plain substring test for "reasoning" on the 400 text (compat servers have no
-stable error code), bounded to one retry, compat only.
+`base_url`, a 400 that rejects `store`, `include` or `reasoning` drops that one field and retries,
+remembered per instance and shared by `complete` and `converse`; each field is dropped at most
+once. The match is a plain substring test on the 400 text (compat servers have no stable error
+code), `include` before `store` before `reasoning` because an `include` error can quote
+`reasoning.encrypted_content`; the text is used to match and never surfaced. Compat only.
+
+Every call sends `store=False` (nothing is kept on the vendor's side).
+
+Tool calling (`converse`) is `responses.create` with:
+
+- `tools`: one `FunctionToolParam` per tool, `{"type": "function", "name", "description",
+  "parameters", "strict"}`. A strict tool's schema is closed (`additionalProperties: false`) and
+  every property is `required`: a property that was optional becomes nullable
+  (`anyOf: [schema, {"type": "null"}]`), as strict mode demands. Keywords strict mode lacks
+  (`minLength`, `maxLength`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`,
+  `multipleOf`, `minItems`, `maxItems`) and `default` are dropped; the bound stays as a hint in
+  the description. The closing pass is the SDK's `_ensure_strict_json_schema`. A non-strict tool
+  sends `strict: False` and its schema as given.
+- `include=["reasoning.encrypted_content"]`, `reasoning={"effort": ...}` (`low`, `medium` and
+  `high` pass through; `xhigh` and `max` become `high`), `max_output_tokens`, `instructions`,
+  `store=False` and `timeout=req.timeout_s` (the SDK's per-request override).
+- No `tool_choice`, `parallel_tool_calls` or `previous_response_id`.
+
+Input items: a `UserTurn` is `{"role": "user", "content": text}`. An `AssistantTurn` goes back as
+the response's output items, each as `item.to_dict(mode="json", warnings=False)` (the fields the
+API sent, under their API names; reasoning items carry their `encrypted_content`). A turn made
+elsewhere is rebuilt from its text and calls. A `ToolResultsTurn` is one `function_call_output`
+item (`call_id`, `output`) per result in call order, an error result's output prefixed
+"Error: " (the item has no error flag), then the note as a user message.
+
+Response: `function_call` items (`call_id`, `name`, `arguments` as a JSON string) are the calls;
+arguments that are not a JSON object give a `ToolCall` with an error and no arguments, and so does
+a last output item that is a call when the response stopped at `max_output_tokens`. The text is
+the `output_text` parts of the `message` items. Stop: `incomplete_details.reason ==
+"max_output_tokens"` is `max_tokens`; otherwise calls give `tool_use`, a `completed` response
+`end_turn` and anything else `other`. A `refusal` part raises `LLMRefusal` (fixed text, with the
+usage). Usage is `usage` with cached tokens split out, under `response.model`.
+
+Errors: 429 and 5xx raise `LLMRetryable(maybe_billed=False)`, any other 4xx `LLMRejected(status)`,
+and `APIConnectionError` `LLMRetryable`, with `maybe_billed=False` when the connection was never
+made (`httpx2.ConnectError` or `httpx2.ConnectTimeout` as `__cause__`). Messages carry the
+exception's type name only, raised `from None`.
+
+`model_available` calls `models.retrieve(model)`: a model gives True, `NotFoundError` False, any
+other `APIError` None; with a `base_url`, a 404 or any error gives None (compat servers rarely
+implement the lookup).
 """
 
 from __future__ import annotations
 
+import copy
+import json
 import math
-from typing import Any
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any, Literal, cast
 
+import httpx2
 import openai
-from openai.lib._pydantic import to_strict_json_schema
+from openai.lib._pydantic import (
+    _ensure_strict_json_schema,  # pyright: ignore[reportPrivateUsage]
+    to_strict_json_schema,
+)
 
+from firstline.llm.converse import (
+    AssistantTurn,
+    ConverseEffort,
+    ConverseRequest,
+    ConverseResponse,
+    ToolCall,
+    ToolResultsTurn,
+    ToolSpec,
+    Turn,
+    UserTurn,
+)
 from firstline.llm.types import (
     LLMOutputInvalid,
     LLMRefusal,
+    LLMRejected,
     LLMRequest,
     LLMResponse,
     LLMRetryable,
+    ModelUsage,
     Usage,
     schema_error_summary,
 )
@@ -38,6 +102,31 @@ _RETRYABLE = (
     openai.InternalServerError,
     openai.APIConnectionError,  # includes APITimeoutError
 )
+_Stop = Literal["tool_use", "end_turn", "max_tokens", "other"]
+# A compat server that rejects one of these fields loses it for good (see `_post`). `include` is
+# first: its error text can quote `reasoning.encrypted_content`.
+_DROPPABLE = ("include", "store", "reasoning")
+_EFFORT: dict[ConverseEffort, str] = {
+    "low": "low",
+    "medium": "medium",
+    "high": "high",
+    "xhigh": "high",
+    "max": "high",
+}
+_UNSUPPORTED = (
+    "minLength",
+    "maxLength",
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "multipleOf",
+    "minItems",
+    "maxItems",
+)
+_CUT_OFF = "the call was cut off at the output token limit"
+_NOT_OBJECT = "the call's arguments are not a JSON object"
+_REFUSED = "the model refused the request"
 
 
 def _usage(raw: Any) -> Usage | None:
@@ -61,6 +150,155 @@ def _refusal_text(response: Any) -> str | None:
     return None
 
 
+@dataclass(frozen=True)
+class _Replay:
+    """A response's output items as JSON, sent back unchanged on the next request."""
+
+    items_json: str
+
+
+def _nullable(schema: dict[str, Any]) -> dict[str, Any]:
+    variants: list[Any] = [schema.get("type"), *(schema.get("anyOf") or ())]
+    for variant in variants:
+        kind: Any = (
+            cast("dict[str, Any]", variant).get("type") if isinstance(variant, dict) else variant
+        )
+        if kind == "null" or (isinstance(kind, list) and "null" in kind):
+            return schema
+    return {"anyOf": [schema, {"type": "null"}]}
+
+
+def _prepare(node: Any) -> None:
+    """Make optional properties nullable and drop keywords strict mode lacks, in place."""
+    if not isinstance(node, dict):
+        return
+    schema: dict[str, Any] = node  # pyright: ignore[reportUnknownVariableType]
+    hints = [f"{k}: {schema[k]}" for k in _UNSUPPORTED if k in schema]
+    for key in (*_UNSUPPORTED, "default"):
+        schema.pop(key, None)
+    if hints:
+        text = f"({', '.join(hints)})"
+        schema["description"] = (
+            f"{schema['description']} {text}" if schema.get("description") else text
+        )
+    props = schema.get("properties")
+    if isinstance(props, dict):
+        required = set(schema.get("required") or ())
+        for name, sub in list(props.items()):  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]
+            _prepare(sub)
+            if name not in required and isinstance(sub, dict):
+                props[name] = _nullable(sub)  # pyright: ignore[reportUnknownArgumentType]
+    for key in ("$defs", "definitions"):
+        defs = schema.get(key)
+        if isinstance(defs, dict):
+            for sub in defs.values():  # pyright: ignore[reportUnknownVariableType]
+                _prepare(sub)
+    for key in ("items", "additionalProperties"):
+        _prepare(schema.get(key))
+    for key in ("anyOf", "allOf", "oneOf"):
+        subs = schema.get(key)
+        if isinstance(subs, list):
+            for sub in subs:  # pyright: ignore[reportUnknownVariableType]
+                _prepare(sub)
+
+
+def _strict_schema(spec: ToolSpec) -> dict[str, Any]:
+    if spec.input_model is not None:
+        schema: dict[str, Any] = spec.input_model.model_json_schema()
+    else:
+        schema = copy.deepcopy(dict(spec.input_schema or {}))
+    _prepare(schema)
+    return _ensure_strict_json_schema(schema, path=(), root=schema)
+
+
+def _tool_param(spec: ToolSpec) -> dict[str, Any]:
+    if spec.strict:
+        parameters = _strict_schema(spec)
+    elif spec.input_model is not None:
+        parameters = spec.input_model.model_json_schema()
+    else:
+        parameters = dict(spec.input_schema or {})
+    return {
+        "type": "function",
+        "name": spec.name,
+        "description": spec.description,
+        "parameters": parameters,
+        "strict": spec.strict,
+    }
+
+
+def _assistant_items(turn: AssistantTurn) -> list[Any]:
+    if isinstance(turn.state, _Replay):
+        return json.loads(turn.state.items_json)
+    # A turn this adapter did not make: rebuild it from the neutral fields.
+    items: list[Any] = [{"role": "assistant", "content": turn.text}] if turn.text else []
+    for call in turn.tool_calls:
+        args = dict(call.arguments) if call.arguments is not None else {}
+        items.append(
+            {
+                "type": "function_call",
+                "call_id": call.id,
+                "name": call.name,
+                "arguments": json.dumps(args),
+            }
+        )
+    return items
+
+
+def _results(turn: ToolResultsTurn) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = [
+        {
+            "type": "function_call_output",
+            "call_id": r.call_id,
+            "output": f"Error: {r.content}" if r.is_error else r.content,
+        }
+        for r in turn.results
+    ]
+    if turn.note:
+        items.append({"role": "user", "content": turn.note})
+    return items
+
+
+def _input_items(turns: Sequence[Turn]) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for turn in turns:
+        if isinstance(turn, UserTurn):
+            items.append({"role": "user", "content": turn.text})
+        elif isinstance(turn, AssistantTurn):
+            items.extend(_assistant_items(turn))
+        else:
+            items.extend(_results(turn))
+    return items
+
+
+def _tool_calls(output: Sequence[Any], cut: bool) -> tuple[ToolCall, ...]:
+    calls: list[ToolCall] = []
+    for i, item in enumerate(output):
+        if item.type != "function_call":
+            continue
+        try:
+            args: object = json.loads(item.arguments)
+        except ValueError:
+            args = None
+        if cut and i == len(output) - 1:
+            calls.append(ToolCall(item.call_id, item.name, None, error=_CUT_OFF))
+        elif not isinstance(args, dict):
+            calls.append(ToolCall(item.call_id, item.name, None, error=_NOT_OBJECT))
+        else:
+            calls.append(ToolCall(item.call_id, item.name, dict(args)))  # pyright: ignore[reportUnknownArgumentType]
+    return tuple(calls)
+
+
+def _output_text(output: Sequence[Any]) -> str:
+    return "".join(
+        part.text
+        for item in output
+        if item.type == "message"
+        for part in item.content
+        if part.type == "output_text"
+    )
+
+
 class OpenAIProvider:
     name = "openai"
 
@@ -75,7 +313,24 @@ class OpenAIProvider:
             api_key=api_key, base_url=base_url, max_retries=0, timeout=_TIMEOUT_S
         )
         self._compat = base_url is not None
-        self._send_reasoning = True
+        self._dropped: set[str] = set()
+
+    def _post(self, kwargs: dict[str, Any], **options: Any) -> Any:
+        """`responses.create`, minus the fields this compat server has rejected.
+
+        With a `base_url`, a 400 that names `store`, `include` or `reasoning` drops that one field
+        and retries; a field is dropped at most once, so the loop ends.
+        """
+        while True:
+            sent = {k: v for k, v in kwargs.items() if k not in self._dropped}
+            try:
+                return self._client.responses.create(**sent, **options)  # pyright: ignore[reportUnknownVariableType]
+            except openai.BadRequestError as exc:
+                text = str(exc).lower()
+                field = next((f for f in _DROPPABLE if f in sent and f in text), None)
+                if not self._compat or field is None:
+                    raise
+                self._dropped.add(field)
 
     def _create(self, req: LLMRequest) -> Any:
         kwargs: dict[str, Any] = {
@@ -83,9 +338,9 @@ class OpenAIProvider:
             "instructions": req.system,
             "input": req.messages,
             "max_output_tokens": req.max_tokens,
+            "store": False,
+            "reasoning": {"effort": req.effort},
         }
-        if self._send_reasoning:
-            kwargs["reasoning"] = {"effort": req.effort}
         if req.output_schema is not None:
             kwargs["text"] = {
                 "format": {
@@ -95,17 +350,11 @@ class OpenAIProvider:
                     "schema": to_strict_json_schema(req.output_schema),
                 }
             }
-        return self._client.responses.create(**kwargs)  # pyright: ignore[reportUnknownVariableType]
+        return self._post(kwargs)
 
     def complete(self, req: LLMRequest) -> LLMResponse:
         try:
-            try:
-                response = self._create(req)
-            except openai.BadRequestError as exc:
-                if not (self._compat and self._send_reasoning and "reasoning" in str(exc).lower()):
-                    raise
-                self._send_reasoning = False
-                response = self._create(req)
+            response = self._create(req)
         except _RETRYABLE as exc:
             raise LLMRetryable(f"{type(exc).__name__}: {exc}") from exc
 
@@ -139,3 +388,65 @@ class OpenAIProvider:
         """Conservative offline estimate: characters / 3, rounded up (no network)."""
         chars = len(req.system) + sum(len(str(m.get("content", ""))) for m in req.messages)
         return math.ceil(chars / 3)
+
+    def converse(self, req: ConverseRequest) -> ConverseResponse:
+        kwargs: dict[str, Any] = {
+            "model": req.model,
+            "instructions": req.system,
+            "input": _input_items(req.turns),
+            "tools": [_tool_param(spec) for spec in req.tools],
+            "max_output_tokens": req.max_tokens,
+            "store": False,
+            "include": ["reasoning.encrypted_content"],
+            "reasoning": {"effort": _EFFORT[req.effort]},
+        }
+        try:
+            response = self._post(kwargs, timeout=req.timeout_s)
+        except openai.APIConnectionError as exc:  # includes APITimeoutError
+            # A connection that was never made (refused, or the connect timed out) sent nothing.
+            unsent = isinstance(exc.__cause__, httpx2.ConnectError | httpx2.ConnectTimeout)
+            raise LLMRetryable(type(exc).__name__, maybe_billed=not unsent) from None
+        except openai.APIStatusError as exc:
+            status = exc.status_code
+            if status == 429 or status >= 500:
+                raise LLMRetryable(type(exc).__name__, maybe_billed=False) from None
+            if status >= 400:
+                raise LLMRejected(status) from None
+            raise
+
+        raw = _usage(response.usage)
+        usage = (ModelUsage(response.model, raw or Usage(input_tokens=0, output_tokens=0)),)
+        if _refusal_text(response) is not None:
+            raise LLMRefusal(
+                _REFUSED, usage=usage[0].usage if raw else None, model_usage=usage if raw else ()
+            )
+
+        output: list[Any] = list(response.output)
+        details = getattr(response, "incomplete_details", None)
+        cut = getattr(details, "reason", None) == "max_output_tokens"
+        calls = _tool_calls(output, cut=cut)
+        stop: _Stop
+        if cut:
+            stop = "max_tokens"
+        elif calls:
+            stop = "tool_use"
+        elif response.status == "completed":
+            stop = "end_turn"
+        else:
+            stop = "other"
+        turn = AssistantTurn(
+            text=_output_text(output),
+            tool_calls=calls,
+            # warnings=False: pydantic's serializer warning would quote the model's arguments.
+            state=_Replay(json.dumps([i.to_dict(mode="json", warnings=False) for i in output])),
+        )
+        return ConverseResponse(turn=turn, usage=usage, stop=stop, usage_missing=raw is None)
+
+    def model_available(self, model: str) -> bool | None:
+        try:
+            self._client.models.retrieve(model)
+        except openai.NotFoundError:
+            return None if self._compat else False
+        except openai.APIError:
+            return None
+        return True
