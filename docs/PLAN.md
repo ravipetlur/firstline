@@ -303,7 +303,7 @@ The original ten items, as decided in review (section 10). Each item is implemen
 ## 7. Open-source mechanics
 
 - **License:** Apache-2.0 (patent grant, enterprise-friendly). Connectors under the same license.
-- **Name and repo:** [github.com/ravipetlur/firstline](https://github.com/ravipetlur/firstline) (decision D2; the trademark check is still open).
+- **Name and repo:** [github.com/ravipetlur/firstline](https://github.com/ravipetlur/firstline) (decision D2; informal trademark check done, see "Before anything goes public" in section 10).
 - **From scratch:** fresh repo, nothing copied from other codebases (decision R1). Before publishing: gitleaks full-history scan, no real ticket, customer name, region or internal URL anywhere, and the checklist at the end of section 10.
 - **Governance:** maintainers file, RFC process for connector interface changes, `good first issue` = new connectors.
 - **Telemetry:** none by default.
@@ -370,4 +370,4 @@ TF-IDF backfill of closed tickets at scale, the admin UI, Postgres/Redis, Helm, 
 
 - Move prior art (section 9) to its own file. **Done:** [prior-art.md](prior-art.md).
 - Full-history gitleaks scan. **Done (2 Dec 2026):** no real secrets; the synthetic test values are allowlisted by exact value in `.gitleaks.toml`.
-- Trademark check on the name (D2). **Open** (owner).
+- Trademark check on the name (D2). **Done (2 Dec 2026, informal, not legal advice):** no FIRSTLINE mark for this kind of software found in the US or EU. The name is used in other fields (a pending US application for healthcare software, an Australian registration covering AI and chatbot software) and by two same-market products. No blocker for an open-source project; have a trademark attorney check before any hosted or commercial offering.
