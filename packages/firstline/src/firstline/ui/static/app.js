@@ -744,7 +744,8 @@
     const row = reasonRow(currentId);
     if (!row) return;
     row.classList.add("open");
-    // "wrong" (after 2), "note" (after E: the label comes next) or "reject" (after X)
+    // "wrong" (after 2), "note" (after E: the label comes next), "reject" (after X) or
+    // "withdraw" (after W)
     row.dataset.for = mode;
     $("[data-reason]", row).focus();
   }
@@ -768,7 +769,13 @@
 
   /* ---- Marking: save, stamp (160ms), fold the row and slide the next one up (120ms) ---- */
 
-  const STAMPS = { useful: "USEFUL", wrong: "WRONG", approved: "APPROVED", rejected: "REJECTED" };
+  const STAMPS = {
+    useful: "USEFUL",
+    wrong: "WRONG",
+    approved: "APPROVED",
+    rejected: "REJECTED",
+    withdrawn: "WITHDRAWN",
+  };
   function stamp(id, label) {
     const article = articleFor(id);
     const card = article && ($(".proposal", article) || article);
@@ -843,7 +850,34 @@
     stamp(id, stampLabel);
     announce(said);
     if (data) applySession(data);
-    setTimeout(() => leave(id, data), STAMP_MS);
+    // A labelled built change waiting for its PR click stays in the queue (`kept`).
+    setTimeout(() => (data && data.kept ? stay(id, stampLabel) : leave(id, data)), STAMP_MS);
+  }
+
+  /** The item stays (a built change waiting for "Open draft PR"): the stamp goes, a note
+      says why it is still here, and it moves to the end of the queue. */
+  function stay(id, label) {
+    busy = false;
+    const article = articleFor(id);
+    if (!article) return;
+    $$(".stamp", article).forEach((el) => el.remove());
+    const row = reasonRow(id);
+    if (row) $("[data-reason]", row).value = "";
+    closeReason(id);
+    let note = $("[data-kept]", article);
+    if (!note) {
+      note = document.createElement("p");
+      note.className = "d-opening caption";
+      note.setAttribute("data-kept", "");
+      $(".action-bar", article).before(note);
+    }
+    note.textContent = "Marked " + label + " · it stays here until its draft PR opens.";
+    const list = rows();
+    if (list.length < 2) return;
+    const at = list.findIndex((r) => r.dataset.item === id);
+    if (at < 0) return;
+    queue.append(list[at]);
+    select((list[at + 1] || list[0]).dataset.item, { slide: true });
   }
 
   function mark(label, reason) {
@@ -881,6 +915,31 @@
     const why = lockedWhy(currentId);
     if (why) FL.toast(why);
     else openReason("reject");
+  }
+
+  /** W: withdraw the current spec or built change (approvers only). The reason row opens
+      first: ↵ withdraws, Esc cancels (withdrawing is never the default). */
+  function withdrawButton(id) {
+    const article = id && articleFor(id);
+    return article ? $("[data-withdraw]", article) : null;
+  }
+  function withdrawKey() {
+    const button = withdrawButton(currentId);
+    if (!button) return false;
+    if (button.disabled) FL.toast(lockedWhy(currentId) || button.title);
+    else openReason("withdraw");
+    return true;
+  }
+  function withdraw(reason) {
+    const id = currentId;
+    const button = withdrawButton(id);
+    if (busy || !button) return;
+    if (button.disabled) {
+      FL.toast(lockedWhy(id) || button.title);
+      return;
+    }
+    settle(id, button.dataset.withdraw, { reason: (reason || "").trim() }, "withdrawn",
+      "Fix for " + keyOf(id) + " withdrawn.", "The fix was not withdrawn");
   }
 
   /** O: the "Open draft PR" click on the current built change. It stays in the queue (it can
@@ -1024,6 +1083,8 @@
       const submitter = event.submitter;
       const value = submitter ? submitter.value : "";
       if (submitter && submitter.hasAttribute("data-open-pr")) openPr();
+      else if (value === "withdraw" && reasonOpen(currentId)) withdraw(reasonText(currentId));
+      else if (value === "withdraw") openReason("withdraw");
       else if (value === "useful") mark("useful", reasonText(currentId));
       else if (value === "wrong" && reasonOpen(currentId)) mark("wrong", reasonText(currentId));
       else if (value === "wrong") openReason("wrong");
@@ -1044,11 +1105,13 @@
       if (event.key === "Enter" && !event.isComposing) {
         event.preventDefault();
         if (purpose === "reject") decide("reject", input.value);
+        else if (purpose === "withdraw") withdraw(input.value);
         else if (asked) mark("wrong", input.value);
         else input.blur(); // after E the reason is kept; 1 or 2 marks next
       } else if (event.key === "Escape" && !event.shiftKey) {
         event.preventDefault();
-        if (purpose === "reject") closeReason(currentId); // rejecting is never the default
+        // Rejecting or withdrawing is never the default.
+        if (purpose === "reject" || purpose === "withdraw") closeReason(currentId);
         else if (asked) mark("wrong", "");
         else input.blur();
       }
@@ -1061,7 +1124,7 @@
     event.target instanceof Element && Boolean(event.target.closest("button, a, summary"));
   const MOVE_KEYS = new Set(["j", "J", "k", "K", "ArrowDown", "ArrowUp"]);
   const ACT_KEYS = new Set([
-    "1", "2", "e", "E", "s", "S", "f", "F", "c", "C", "a", "A", "x", "X", "o", "O",
+    "1", "2", "e", "E", "s", "S", "f", "F", "c", "C", "a", "A", "x", "X", "o", "O", "w", "W",
     "Enter", "Escape",
   ]);
   const INBOX_KEYS = new Set([...MOVE_KEYS, ...ACT_KEYS]);
@@ -1119,6 +1182,9 @@
         openPr();
         return true;
       }
+      case "w":
+      case "W":
+        return withdrawKey();
       case "s":
       case "S":
         skip();
@@ -1134,6 +1200,40 @@
         return false;
       default:
         return false;
+    }
+  });
+})();
+
+/* ---- Ticket timeline: O opens the ticket's built change (suggest), W withdraws its fix.
+   Approvers only; the forms work without the script, which adds the keys. W puts the cursor
+   in the optional reason: ↵ withdraws, Esc leaves it. ---- */
+(function () {
+  "use strict";
+
+  const root = document.querySelector("[data-tl-fix]");
+  if (!root) return;
+  const FL = window.Firstline;
+  const locked = (button) => root.dataset.why || button.title || "Not available here.";
+
+  FL.onKey((event) => {
+    const key = event.key;
+    const open = key === "o" || key === "O";
+    const off = key === "w" || key === "W";
+    if (!open && !off) return false;
+    if (event.repeat) return true;
+    const button = root.querySelector(open ? "[data-tl-open]" : "[data-tl-withdraw]");
+    if (!button) return false;
+    if (button.disabled) FL.toast(locked(button));
+    else if (open) button.click();
+    else root.querySelector("[data-tl-reason]").focus();
+    return true;
+  });
+
+  root.addEventListener("keydown", (event) => {
+    const input = event.target instanceof Element && event.target.closest("[data-tl-reason]");
+    if (input && event.key === "Escape" && !event.shiftKey) {
+      event.preventDefault();
+      input.blur();
     }
   });
 })();

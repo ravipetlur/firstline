@@ -13,13 +13,32 @@ from firstline.autonomy import ActionKind
 from firstline.store.reviews import REVIEWABLE_OUTCOMES
 
 _KINDS: tuple[str, ...] = tuple(kind.value for kind in ActionKind)
-PENDING = (
+_REVIEWABLE = (
     f"o.outcome IN ({', '.join('?' for _ in REVIEWABLE_OUTCOMES)})"
     f" AND o.kind IN ({', '.join('?' for _ in _KINDS)})"
-    " AND NOT EXISTS (SELECT 1 FROM reviews v WHERE v.outbox_id = o.id)"
+    # A fix is reviewed on its spec's own draft_pr row (rows a resubmission left are not), and
+    # not once an approver withdrew the fix.
+    " AND (o.kind != 'draft_pr' OR EXISTS (SELECT 1 FROM fix_specs f WHERE f.outbox_id = o.id"
+    " AND f.status != 'withdrawn'))"
 )
-"""The inbox's rule for a pending proposal (outbox alias `o`); the status strip counts with it."""
+_UNLABELLED = "NOT EXISTS (SELECT 1 FROM reviews v WHERE v.outbox_id = o.id)"
+PENDING = f"{_REVIEWABLE} AND {_UNLABELLED}"
+"""The inbox's rule for a proposal waiting for a label (outbox alias `o`); the status strip
+counts with it."""
 PENDING_ARGS: tuple[str, ...] = (*REVIEWABLE_OUTCOMES, *_KINDS)
+QUEUED = (
+    f"{_REVIEWABLE} AND ({_UNLABELLED} OR (? AND o.kind = 'draft_pr' AND o.outcome = 'suggested'"
+    " AND EXISTS (SELECT 1 FROM fix_specs f WHERE f.outbox_id = o.id AND f.status = 'built')))"
+)
+"""What the inbox queue holds: every pending proposal and, when the bound flag is true
+(`draft_pr` is in suggest), a labelled `suggested` built change that is not opened yet: it
+stays until its draft PR opens (or the spec fails, expires or is withdrawn)."""
+
+
+def queued_args(keep_openable: bool) -> tuple[object, ...]:
+    return (*PENDING_ARGS, 1 if keep_openable else 0)
+
+
 _SQL_CHUNK = 500  # stays under SQLite's bound-parameter limit
 
 

@@ -188,11 +188,18 @@ def add_draft_pr() -> Callable[[Path], int]:
             cur = conn.execute(
                 "INSERT INTO outbox (run_id, kind, source, key, mode, outcome, payload_json,"
                 " created_at, updated_at) VALUES ('pr-run-1', 'draft_pr', 'fake', 'PR-1',"
-                " 'shadow', 'shadowed', '{}', ?, ?)",
+                " 'shadow', 'shadowed', '{\"revision\": \"pr-rev-1\"}', ?, ?)",
                 (now, now),
             )
-            conn.commit()
             assert cur.lastrowid is not None
+            # The built spec it belongs to: the inbox shows a fix's own draft_pr row only.
+            conn.execute(
+                "INSERT INTO fix_specs (source, key, revision, run_id, repo, status, spec_json,"
+                " outbox_id, created_at, updated_at) VALUES ('fake', 'PR-1', 'pr-rev-1',"
+                " 'pr-spec-run-1', 'acme-api', 'built', '{}', ?, ?, ?)",
+                (cur.lastrowid, now, now),
+            )
+            conn.commit()
             return cur.lastrowid
         finally:
             conn.close()

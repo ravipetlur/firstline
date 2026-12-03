@@ -3,9 +3,9 @@
 Commands take a connection and plain values (no request objects) so they run inside
 `db_call`. A command the safety rules refuse raises `Refused` with text shown to the person.
 
-Fix approvals (approve or reject a spec, "Open draft PR" on a built change) write only the
-store: the spec's status and the queued job, in one transaction (`FixStore`). They are
-approver-only and audited as `ui:<approver>`.
+Fix approvals (approve or reject a spec, "Open draft PR" on a built change, withdraw a spec
+that cannot go on) write only the store: the spec's status and the queued job, in one
+transaction (`FixStore`). They are approver-only and audited as `ui:<approver>`.
 """
 
 from __future__ import annotations
@@ -189,6 +189,28 @@ def reject_spec(
         raise Refused(f"Keep the reason to {MAX_REASON} characters.")
     try:
         FixStore(conn, clock=clock).reject(spec_id, approver, text)
+    except FixStateError as exc:
+        raise _fix_refusal(exc) from exc
+
+
+def withdraw_spec(
+    conn: sqlite3.Connection,
+    cfg: FirstlineConfig,
+    *,
+    spec_id: int,
+    user: str | None,
+    reason: str | None,
+    clock: Callable[[], datetime],
+) -> None:
+    """Withdraw a spec that cannot or should not go on, with an optional reason (audited as
+    `fix.withdrawn`): any blocking status but opened; not while its build or its pull request
+    is in flight. The ticket can then get a new spec. Approver-only."""
+    approver = require_approver(user, cfg)
+    text = (reason or "").strip() or None
+    if text is not None and len(text) > MAX_REASON:
+        raise Refused(f"Keep the reason to {MAX_REASON} characters.")
+    try:
+        FixStore(conn, clock=clock).withdraw(spec_id, approver, reason=text)
     except FixStateError as exc:
         raise _fix_refusal(exc) from exc
 

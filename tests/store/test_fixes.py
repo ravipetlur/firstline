@@ -362,6 +362,7 @@ def test_withdraw_frees_every_blocking_status_but_opened(status: FixStatus) -> N
     assert json.loads(audit_row["detail_json"]) == {
         "approver": "maya",
         "from": status.value,
+        "has_reason": False,
         "spec_id": sid,
     }
     withdrawal = store.withdrawal(sid)

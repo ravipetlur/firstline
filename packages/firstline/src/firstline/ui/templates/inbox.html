@@ -3,7 +3,8 @@
 {#- The Review Inbox. Every pending item's detail is rendered in (at most 100 proposals and
     100 fix specs), so moving with J/K never waits on the network; app.js shows one at a time.
     Items are proposals (`data-outbox-id`, labelled 1 / 2) and fix specs (`data-spec-id`,
-    approved with A or rejected with X); `data-item` names either. -#}
+    approved with A or rejected with X); `data-item` names either. An approver withdraws a spec
+    or a built change with W. -#}
 
 {% block keyhelp %}
       <dt>{{ keycap("J") }} {{ keycap("K") }}</dt><dd>Next or previous item (or {{ keycap("↓") }} {{ keycap("↑") }})</dd>
@@ -13,6 +14,7 @@
       <dt>{{ keycap("A") }}</dt><dd>Approve a fix spec: its build starts (approvers only)</dd>
       <dt>{{ keycap("X") }}</dt><dd>Reject a fix spec, with an optional reason (approvers only)</dd>
       <dt>{{ keycap("O") }}</dt><dd>Open draft PR for a built change in suggest (approvers only)</dd>
+      <dt>{{ keycap("W") }}</dt><dd>Withdraw a fix that cannot go on, with an optional reason (approvers only)</dd>
       <dt>{{ keycap("S") }}</dt><dd>Skip: move it to the end of the queue</dd>
       <dt>{{ keycap("F") }}</dt><dd>Focus mode: one item, full width</dd>
       <dt>{{ keycap("↵") }}</dt><dd>Open the item in a narrow window</dd>
@@ -76,7 +78,7 @@
       <p class="muted" data-inbox-sub>Oldest first. Marks feed the promotion gate.{% if specs %} {{ specs }} fix spec{{ "" if specs == 1 else "s" }} wait{{ "s" if specs == 1 else "" }} for an approver.{% endif %}{% if total > entries|length - specs %} Showing {{ entries|length - specs }} of {{ total }} proposals.{% endif %}</p>
       {% endif %}
     </div>
-    {% if total or session.reviewed %}
+    {% if entries and (total or session.reviewed) %}
     {%- set all = session.reviewed + total -%}
     <div class="hud" data-hud>
       <p class="hud-count counter"><span data-hud-reviewed>{{ session.reviewed }}</span><span class="hud-of"> / <span data-hud-total>{{ all }}</span></span><span class="hud-sep"> · </span><span class="hud-timer" data-hud-timer>{{ elapsed_s|clock }}</span></p>
@@ -177,14 +179,16 @@
           {% if approver %}
           <div class="reason" data-reason-row>
             <label class="label" for="reason-{{ s.item_id }}">Reason</label>
-            <input class="input" id="reason-{{ s.item_id }}" name="reason" maxlength="500" autocomplete="off" spellcheck="true" placeholder="Optional. Saved with the rejection." data-reason>
+            <input class="input" id="reason-{{ s.item_id }}" name="reason" maxlength="500" autocomplete="off" spellcheck="true" placeholder="Optional. Saved with a rejection or a withdrawal." data-reason>
             <span class="hint hint-reject">{{ keycap("↵") }} reject · {{ keycap("Esc") }} cancel</span>
+            <span class="hint hint-withdraw">{{ keycap("↵") }} withdraw · {{ keycap("Esc") }} cancel</span>
           </div>
           {% endif %}
           {{ locked_note() }}
           <div class="action-bar">
             <button type="submit" class="btn btn-primary" name="decision" value="approve"{% if not approver %} disabled title="{{ fix.why }}"{% endif %}>{{ keycap("A") }} Approve</button>
             <button type="submit" class="btn btn-wrong" name="decision" value="reject" formaction="/fixes/{{ s.spec_id }}/reject"{% if not approver %} disabled title="{{ fix.why }}"{% endif %}>{{ keycap("X") }} Reject</button>
+            <button type="submit" class="btn" name="decision" value="withdraw" formaction="/fixes/{{ s.spec_id }}/withdraw" data-withdraw="/fixes/{{ s.spec_id }}/withdraw"{% if not approver %} disabled title="{{ fix.why }}"{% endif %}>{{ keycap("W") }} Withdraw</button>
             <button type="button" class="btn js-only" data-skip>{{ keycap("S") }} Skip</button>
             <span class="action-keys js-only">
               <span class="hint">{{ keycap("J") }}{{ keycap("K") }} move</span>
@@ -297,9 +301,13 @@
             <input class="input" id="reason-{{ item.item_id }}" name="reason" maxlength="500" autocomplete="off" spellcheck="true" placeholder="Optional. Saved with the label." data-reason>
             <span class="hint hint-wrong">{{ keycap("↵") }} save as wrong · {{ keycap("Esc") }} without a reason</span>
             <span class="hint hint-note">{{ keycap("↵") }} done, then {{ keycap("1") }} or {{ keycap("2") }}</span>
+            <span class="hint hint-withdraw">{{ keycap("↵") }} withdraw · {{ keycap("Esc") }} cancel</span>
           </div>
           {% endif %}
           {% if is_pr %}{{ locked_note() }}{% endif %}
+          {% if item.label %}
+          <p class="d-opening caption" data-kept>Marked {{ item.label }} by {{ item.labelled_by }} · it stays here until its draft PR opens.</p>
+          {% endif %}
           {% if change is not none and change.waiting %}
           <p class="d-opening caption" data-opening>{% if change.pr_approver %}Approved by {{ change.pr_approver }} · the draft PR opens when the worker runs.{% else %}A draft PR job is waiting to run.{% endif %}</p>
           {% endif %}
@@ -308,6 +316,9 @@
             <button type="submit" class="btn btn-wrong" name="label" value="wrong"{% if label_locked %} disabled title="{{ fix.why }}"{% endif %}>{{ keycap("2") }} Mark wrong</button>
             {% if offer_open %}
             <button type="submit" class="btn btn-primary" name="open" value="pr" formaction="/fixes/pr/{{ item.outbox_id }}/open" data-open-pr{% if not approver %} disabled title="{{ fix.why }}"{% endif %}>{{ keycap("O") }} Open draft PR</button>
+            {% endif %}
+            {% if change is not none and change.withdrawable %}
+            <button type="submit" class="btn" name="decision" value="withdraw" formaction="/fixes/{{ change.spec_id }}/withdraw" data-withdraw="/fixes/{{ change.spec_id }}/withdraw"{% if not approver %} disabled title="{{ fix.why }}"{% endif %}>{{ keycap("W") }} Withdraw</button>
             {% endif %}
             {% if not label_locked %}
             <button type="button" class="btn js-only" data-reason-open>{{ keycap("E") }} Reason</button>

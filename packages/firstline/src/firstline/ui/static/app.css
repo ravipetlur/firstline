@@ -2912,6 +2912,56 @@ body.killed .tl-proposal {
   color: var(--wrong);
 }
 
+/* Withdraw closes a fix without a verdict: a muted stamp, its own hint. */
+.stamp-withdrawn {
+  color: var(--muted);
+}
+
+.inbox.js .reason.open[data-for="withdraw"] .hint-withdraw {
+  display: inline-flex;
+}
+
+/* Timeline: the ticket's fix an approver can still act on (O open, W withdraw). */
+.tl-fix-actions {
+  display: grid;
+  gap: var(--space-sm);
+  margin: var(--space-lg) 0;
+  padding: var(--space-md) var(--space-lg);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-pane);
+  background: var(--surface);
+}
+
+.tl-fix-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-xs) var(--space-sm);
+}
+
+.tl-fix-forms {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-sm) var(--space-md);
+}
+
+.tl-fix-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-sm);
+}
+
+.tl-withdraw {
+  flex: 1 1 320px;
+}
+
+.tl-withdraw .input {
+  flex: 1 1 200px;
+  width: auto;
+}
+
 /* Sign in / Sign out next to the reviewer name. */
 .sign-form {
   display: contents;

@@ -51,6 +51,7 @@ from firstline.ui.commands import (
     reject_spec,
     set_kill,
     whoami,
+    withdraw_spec,
 )
 from firstline.ui.filters import age_tag, clock, short_rev, time_tag, usd
 from firstline.ui.kinds import kind_label, kind_short
@@ -64,6 +65,7 @@ from firstline.ui.queries.inbox import (
     pending_count,
     receipt_text,
     review_session,
+    stays_queued,
 )
 from firstline.ui.queries.metrics import read_metrics
 from firstline.ui.queries.spend import spend_report
@@ -283,8 +285,9 @@ async def _inbox_page(
     def read(
         conn: sqlite3.Connection,
     ) -> tuple[list[InboxItem | SpecItem], int, ReviewSession, Mode]:
-        entries, total = inbox_queue(conn)
-        return entries, total, review_session(conn, reviewer, now), draft_pr_mode(conn, c.cfg)
+        mode = draft_pr_mode(conn, c.cfg)
+        entries, total = inbox_queue(conn, keep_openable=mode is Mode.SUGGEST)
+        return entries, total, review_session(conn, reviewer, now), mode
 
     entries, total, session, pr_mode = await db_call(request, read)
     context = {
@@ -337,10 +340,52 @@ async def ticket_find(request: Request) -> Response:
 async def ticket_timeline(request: Request) -> Response:
     source = str(request.path_params["source"])
     key = str(request.path_params["key"])
-    found: Timeline | None = await db_call(request, lambda conn: timeline(conn, source, key))
+    return await _timeline_page(request, source, key)
+
+
+async def _timeline_page(
+    request: Request,
+    source: str,
+    key: str,
+    *,
+    error: str | None = None,
+    status_code: int = 200,
+) -> HTMLResponse:
+    """One ticket's timeline, with the fix controls an approver may use on it."""
+    c = ctx(request)
+
+    def read(conn: sqlite3.Connection) -> tuple[Timeline | None, Mode]:
+        return timeline(conn, source, key), draft_pr_mode(conn, c.cfg)
+
+    found, pr_mode = await db_call(request, read)
     if found is None:
         raise HTTPException(404, f"No ticket {key} in this database.")
-    return await render(request, "timeline.html", {"tl": found})
+    context = {"tl": found, "fix": _fix_context(request, pr_mode), "error": error}
+    return await render(request, "timeline.html", context, status_code=status_code)
+
+
+def _back(form: Mapping[str, str]) -> tuple[str, str] | None:
+    """The ticket a timeline form came from (`back_source`, `back_key`), to answer there."""
+    source = form.get("back_source", "").strip()
+    key = form.get("back_key", "").strip()
+    if not source or not key or len(source) > 64 or len(key) > 256:
+        return None
+    if any(not ch.isprintable() or ch.isspace() for ch in source + key):
+        return None
+    return source, key
+
+
+def _ticket_href(source: str, key: str) -> str:
+    return f"/tickets/{quote(source, safe='')}/{quote(key, safe='/')}"
+
+
+async def _fix_refused(request: Request, back: tuple[str, str] | None, exc: Refused) -> Response:
+    """A refused fix command: JSON for the script, else the page the form came from."""
+    if wants_json(request):
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
+    if back is not None:
+        return await _timeline_page(request, *back, error=str(exc), status_code=409)
+    return await _inbox_page(request, error=str(exc), status_code=409)
 
 
 async def post_review(request: Request) -> Response:
@@ -361,7 +406,7 @@ async def post_review(request: Request) -> Response:
     label = form.get("label", "").strip()
     reason = form.get("reason", "").strip() or None
 
-    def write(conn: sqlite3.Connection) -> tuple[int, ReviewSession]:
+    def write(conn: sqlite3.Connection) -> tuple[int, ReviewSession, bool]:
         record_label(
             conn,
             outbox_id=outbox_id,
@@ -372,23 +417,29 @@ async def post_review(request: Request) -> Response:
             cfg=c.cfg,
             user=user,
         )
-        return pending_count(conn), review_session(conn, reviewer, c.clock())
+        # A built change waiting for its "Open draft PR" click stays in the queue.
+        kept = stays_queued(
+            conn, outbox_id, keep_openable=draft_pr_mode(conn, c.cfg) is Mode.SUGGEST
+        )
+        return pending_count(conn), review_session(conn, reviewer, c.clock()), kept
 
     try:
-        pending, session = await db_call(request, write)
+        pending, session, kept = await db_call(request, write)
     except Refused as exc:
         if wants_json(request):
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
         return await _inbox_page(request, error=str(exc), status_code=409)
     if not wants_json(request):
         return RedirectResponse("/inbox", status_code=303)
-    return JSONResponse(_queue_json(pending, session))
+    return JSONResponse(_queue_json(pending, session, kept=kept))
 
 
-def _queue_json(pending: int, session: ReviewSession) -> dict[str, Any]:
-    """The queue depth and the reviewer's session, for the inbox script after a change."""
+def _queue_json(pending: int, session: ReviewSession, *, kept: bool = False) -> dict[str, Any]:
+    """The queue depth and the reviewer's session, for the inbox script after a change.
+    `kept`: the item stays in the queue (a labelled built change waiting for its PR click)."""
     return {
         "ok": True,
+        "kept": kept,
         "pending": pending,
         "session": {
             "reviewed": session.reviewed,
@@ -446,11 +497,13 @@ async def post_reject(request: Request) -> Response:
 
 async def post_open_pr(request: Request) -> Response:
     """`POST /fixes/pr/{outbox_id}/open`: an approver's "Open draft PR" click on a built
-    change waiting in `suggest`. The PR opens when the worker runs the `fix_pr` job."""
-    await read_form(request)
+    change waiting in `suggest` (from the inbox, or from a ticket's timeline: `back_source`
+    and `back_key` answer there). The PR opens when the worker runs the `fix_pr` job."""
+    form = await read_form(request)
     outbox_id = _path_id(request, "outbox_id")
     c = ctx(request)
     user = _user(request)
+    back = _back(form)
 
     def write(conn: sqlite3.Connection) -> None:
         approve_draft_pr(conn, c.cfg, outbox_id=outbox_id, user=user, clock=c.clock)
@@ -458,12 +511,35 @@ async def post_open_pr(request: Request) -> Response:
     try:
         await db_call(request, write)
     except Refused as exc:
-        if wants_json(request):
-            return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
-        return await _inbox_page(request, error=str(exc), status_code=409)
+        return await _fix_refused(request, back, exc)
     if not wants_json(request):
-        return RedirectResponse("/inbox", status_code=303)
+        return RedirectResponse(_ticket_href(*back) if back else "/inbox", status_code=303)
     return JSONResponse({"ok": True, "outbox_id": outbox_id, "approver": user})
+
+
+async def post_withdraw(request: Request) -> Response:
+    """`POST /fixes/{spec_id}/withdraw` (optional `reason`): an approver withdraws a spec that
+    cannot or should not go on, freeing its ticket. Answers like `POST /reviews`, or back on
+    the timeline it came from (`back_source`, `back_key`)."""
+    form = await read_form(request)
+    spec_id = _path_id(request, "spec_id")
+    c = ctx(request)
+    user = _user(request)
+    reviewer = _reviewer(request)
+    reason = form.get("reason")
+    back = _back(form)
+
+    def write(conn: sqlite3.Connection) -> tuple[int, ReviewSession]:
+        withdraw_spec(conn, c.cfg, spec_id=spec_id, user=user, reason=reason, clock=c.clock)
+        return pending_count(conn), review_session(conn, reviewer, c.clock())
+
+    try:
+        pending, session = await db_call(request, write)
+    except Refused as exc:
+        return await _fix_refused(request, back, exc)
+    if not wants_json(request):
+        return RedirectResponse(_ticket_href(*back) if back else "/inbox", status_code=303)
+    return JSONResponse(_queue_json(pending, session))
 
 
 async def autonomy(request: Request) -> Response:
@@ -650,6 +726,7 @@ def routes() -> list[BaseRoute]:
         Route("/reviews", post_review, methods=["POST"]),
         Route("/fixes/{spec_id:int}/approve", post_approve, methods=["POST"]),
         Route("/fixes/{spec_id:int}/reject", post_reject, methods=["POST"]),
+        Route("/fixes/{spec_id:int}/withdraw", post_withdraw, methods=["POST"]),
         Route("/fixes/pr/{outbox_id:int}/open", post_open_pr, methods=["POST"]),
         Route("/tickets", tickets, methods=["GET"]),
         Route("/tickets/find", ticket_find, methods=["GET"]),

@@ -1,6 +1,12 @@
 {% extends "base.html" %}
-{% from "_macros.html" import stage %}
+{% from "_macros.html" import keycap, stage %}
 {% block title %}{{ tl.key }}{% endblock %}
+{% block keyhelp %}
+      {% if tl.fix %}
+      <dt>{{ keycap("O") }}</dt><dd>Open draft PR for this ticket's built change in suggest (approvers only)</dd>
+      <dt>{{ keycap("W") }}</dt><dd>Withdraw this ticket's fix, with an optional reason (approvers only)</dd>
+      {% endif %}
+{% endblock %}
 {% block crumbs %}<a class="topbar-crumb" href="/tickets">Tickets</a><span class="topbar-sep crumb-sep" aria-hidden="true">/</span><span class="topbar-view mono">{{ tl.key }}</span>{% endblock %}
 {% block content %}
 {%- set OUTCOMES = {
@@ -23,6 +29,7 @@
     "built": "built",
     "failed": "failed",
     "opened": "draft PR opened",
+    "withdrawn": "withdrawn",
 } -%}
 {%- set STAGED = ("shadow", "suggest", "auto") -%}
 {%- set single = tl.revisions|length == 1 -%}
@@ -43,6 +50,40 @@
     <h1 class="view-title">{{ tl.title or tl.key }}</h1>
     <p class="tl-summary mono">{% if route %}<span>{{ route }}</span> {% endif %}<span class="muted">total {{ tl.cost_usd|usd(places=4) }} · {{ tl.calls }} call{{ "" if tl.calls == 1 else "s" }}</span></p>
   </header>
+
+  {% if error %}
+  <p class="banner banner-wrong" role="alert"><span class="banner-label">Not saved</span>{{ error }}</p>
+  {% endif %}
+
+  {% if tl.fix %}
+  {#- The ticket's fix an approver can still act on: O opens its built change (suggest), W
+      withdraws it. Plain forms; app.js adds the keys. -#}
+  {%- set fx = tl.fix -%}
+  {%- set approver = fix.why is none -%}
+  {%- set offer_open = fx.open_outbox_id is not none and fix.pr_mode.value == "suggest" -%}
+  <section class="tl-fix-actions" aria-label="Fix" data-tl-fix{% if not approver %} data-why="{{ fix.why }}"{% endif %}>
+    <p class="tl-fix-head"><span class="spec-tag">Fix spec</span> <span class="tl-title">{{ fx.title or "Untitled spec" }}</span> <span class="muted">{{ SPEC_STATUS.get(fx.status, fx.status) }}</span></p>
+    {% if not approver %}<p class="d-locked" data-locked>{{ fix.why }}</p>{% endif %}
+    <div class="tl-fix-forms">
+      {% if offer_open %}
+      <form method="post" action="/fixes/pr/{{ fx.open_outbox_id }}/open" class="tl-fix-form">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="back_source" value="{{ tl.source }}">
+        <input type="hidden" name="back_key" value="{{ tl.key }}">
+        <button type="submit" class="btn btn-primary" data-tl-open{% if not approver %} disabled title="{{ fix.why }}"{% endif %}>{{ keycap("O") }} Open draft PR</button>
+      </form>
+      {% endif %}
+      <form method="post" action="/fixes/{{ fx.spec_id }}/withdraw" class="tl-fix-form tl-withdraw">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="back_source" value="{{ tl.source }}">
+        <input type="hidden" name="back_key" value="{{ tl.key }}">
+        <label class="label" for="tl-withdraw-reason">Reason</label>
+        <input class="input" id="tl-withdraw-reason" name="reason" maxlength="500" autocomplete="off" spellcheck="true" placeholder="Optional. Saved with the withdrawal." data-tl-reason{% if not approver %} disabled{% endif %}>
+        <button type="submit" class="btn" data-tl-withdraw{% if not approver %} disabled title="{{ fix.why }}"{% endif %}>{{ keycap("W") }} Withdraw</button>
+      </form>
+    </div>
+  </section>
+  {% endif %}
 
   {% for rev in tl.revisions %}
   <section class="tl-rev" aria-label="Revision {{ rev.revision|rev }}">

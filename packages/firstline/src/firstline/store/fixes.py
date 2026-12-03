@@ -65,6 +65,7 @@ class Withdrawal:
     approver: str
     from_status: FixStatus
     at: str
+    reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -306,12 +307,19 @@ class FixStore:
         ).fetchone()
         return found is not None
 
-    def withdraw(self, spec_id: int, approver: str, *, actor: str | None = None) -> FixStatus:
+    def withdraw(
+        self,
+        spec_id: int,
+        approver: str,
+        *,
+        reason: str | None = None,
+        actor: str | None = None,
+    ) -> FixStatus:
         """An approver withdraws a spec that cannot or should not go on: any blocking status
-        but `opened` becomes `withdrawn` (not blocking), recorded in `fix_withdrawals` and
-        audited as `fix.withdrawn`. Refused while the build runs (its `fix_build` job holds a
-        live lease) or while a pull request may be opening (a live `fix_pr` lease). Returns
-        the status the spec left."""
+        but `opened` becomes `withdrawn` (not blocking), recorded in `fix_withdrawals` (with
+        the optional `reason`) and audited as `fix.withdrawn`. Refused while the build runs
+        (its `fix_build` job holds a live lease) or while a pull request may be opening (a
+        live `fix_pr` lease). Returns the status the spec left."""
         with transaction(self._conn):
             row = self._conn.execute(
                 "SELECT id, source, key, revision, status FROM fix_specs WHERE id=?", (spec_id,)
@@ -333,22 +341,27 @@ class FixStore:
             if cur.rowcount != 1:
                 raise FixStateError("that spec changed meanwhile")
             self._conn.execute(
-                "INSERT INTO fix_withdrawals (spec_id, from_status, approver, created_at)"
-                " VALUES (?, ?, ?, ?)",
-                (spec_id, status.value, approver, now),
+                "INSERT INTO fix_withdrawals (spec_id, from_status, approver, reason, created_at)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (spec_id, status.value, approver, reason, now),
             )
             audit(
                 self._conn,
                 actor=actor or f"ui:{approver}",
                 event="fix.withdrawn",
-                detail={"spec_id": spec_id, "approver": approver, "from": status.value},
+                detail={
+                    "spec_id": spec_id,
+                    "approver": approver,
+                    "from": status.value,
+                    "has_reason": bool(reason),
+                },
                 clock=self._clock,
             )
         return status
 
     def withdrawal(self, spec_id: int) -> Withdrawal | None:
         r = self._conn.execute(
-            "SELECT approver, from_status, created_at FROM fix_withdrawals WHERE spec_id=?",
+            "SELECT approver, from_status, reason, created_at FROM fix_withdrawals WHERE spec_id=?",
             (spec_id,),
         ).fetchone()
         if r is None:
@@ -357,6 +370,7 @@ class FixStore:
             approver=str(r["approver"]),
             from_status=FixStatus(r["from_status"]),
             at=str(r["created_at"]),
+            reason=None if r["reason"] is None else str(r["reason"]),
         )
 
     def approve_pr(self, outbox_id: int, approver: str, queue: JobQueue) -> None:

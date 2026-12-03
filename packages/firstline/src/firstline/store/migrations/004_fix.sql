@@ -30,11 +30,12 @@ CREATE TABLE fix_approvals (
 );
 
 -- An approver's withdrawal of a spec that could not go on (from any blocking status but
--- opened): who, when, and the status it left.
+-- opened): who, when, why (optional), and the status it left.
 CREATE TABLE fix_withdrawals (
     spec_id INTEGER PRIMARY KEY REFERENCES fix_specs (id),
     from_status TEXT NOT NULL,
     approver TEXT NOT NULL,
+    reason TEXT,
     created_at TEXT NOT NULL
 );
 

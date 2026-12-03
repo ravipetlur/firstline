@@ -9,8 +9,12 @@ reservations `est_usd`, released reservations nothing.
 
 The fix lane's jobs share the revision too: a `fix_spec` run carries the spec it drafted, a
 `fix_build` run what it built (tests, diff size, report), and decisions on the spec (approved
-or rejected by whom, expired, "Open draft PR" clicks) are steps of their own, placed in time
-between the runs. The pull request's outcome is its `draft_pr` row.
+or rejected by whom, expired, withdrawn, "Open draft PR" clicks) are steps of their own,
+placed in time between the runs. The pull request's outcome is its `draft_pr` row.
+
+`Timeline.fix` is the ticket's spec an approver can still act on (any blocking status but
+opened): Withdraw, and "Open draft PR" while it is built, its row waits in `suggest` and no
+`fix_pr` job is queued or running.
 """
 
 from __future__ import annotations
@@ -21,6 +25,7 @@ from decimal import Decimal
 from typing import Any, ClassVar
 
 from firstline.autonomy import ActionKind
+from firstline.store.fixes import WITHDRAWABLE
 from firstline.store.reviews import REVIEWABLE_OUTCOMES
 from firstline.ui.queries._util import (
     as_dict,
@@ -45,6 +50,7 @@ TICKET_LIMIT = 200
 _LANE_ORDER = {"triage": 0, "assist": 1}
 _STAGE_ORDER = {"triage": 0, "investigate": 1, "fix_spec": 2, "fix_build": 3, "fix_pr": 4}
 _DECIDED = frozenset({"approved", "building", "built", "failed", "opened"})
+_WITHDRAWABLE = tuple(sorted(status.value for status in WITHDRAWABLE))
 _PR_SCHEMES = ("https://",)
 
 
@@ -205,12 +211,23 @@ class RevisionBlock:
 
 
 @dataclass(frozen=True)
+class TimelineFix:
+    """The ticket's spec an approver can still act on."""
+
+    spec_id: int
+    status: str
+    title: str | None
+    open_outbox_id: int | None  # its suggested row, when "Open draft PR" applies
+
+
+@dataclass(frozen=True)
 class Timeline:
     source: str
     key: str
     title: str | None
     revisions: list[RevisionBlock]
     cost_usd: Decimal
+    fix: TimelineFix | None = None
 
     @property
     def calls(self) -> int:
@@ -393,7 +410,45 @@ def timeline(conn: sqlite3.Connection, source: str, key: str) -> Timeline | None
         )
     title = next((r.snapshot_title for r in reversed(revisions) if r.snapshot_title), None)
     total = sum((run.cost_usd for rev in revisions for run in rev.runs), Decimal(0))
-    return Timeline(source=source, key=key, title=title, revisions=revisions, cost_usd=total)
+    return Timeline(
+        source=source,
+        key=key,
+        title=title,
+        revisions=revisions,
+        cost_usd=total,
+        fix=_open_fix(conn, source, key),
+    )
+
+
+def _open_fix(conn: sqlite3.Connection, source: str, key: str) -> TimelineFix | None:
+    """The ticket's newest spec an approver can still withdraw, and its row to open."""
+    marks = ", ".join("?" for _ in _WITHDRAWABLE)
+    row = conn.execute(
+        "SELECT id, revision, status, spec_json, outbox_id FROM fix_specs"
+        f" WHERE source = ? AND key = ? AND status IN ({marks}) ORDER BY id DESC LIMIT 1",
+        (source, key, *_WITHDRAWABLE),
+    ).fetchone()
+    if row is None:
+        return None
+    open_id: int | None = None
+    if row["status"] == "built" and row["outbox_id"] is not None:
+        waiting = conn.execute(
+            "SELECT 1 FROM jobs WHERE source = ? AND key = ? AND revision = ?"
+            " AND stage = 'fix_pr' AND state IN ('queued', 'leased')",
+            (source, key, row["revision"]),
+        ).fetchone()
+        linked = conn.execute(
+            "SELECT outcome FROM outbox WHERE id = ? AND kind = ?",
+            (row["outbox_id"], ActionKind.DRAFT_PR.value),
+        ).fetchone()
+        if waiting is None and linked is not None and linked["outcome"] == "suggested":
+            open_id = int(row["outbox_id"])
+    return TimelineFix(
+        spec_id=int(row["id"]),
+        status=as_text(row["status"]),
+        title=spec_view(load_json(row["spec_json"])).title,
+        open_outbox_id=open_id,
+    )
 
 
 def _run_order(block: RunBlock) -> tuple[str, int, int]:
@@ -439,6 +494,13 @@ def _fix_steps(
                     detail=record.spec.title or "; ".join(record.reasons) or None,
                 )
             )
+        withdrawn = conn.execute(
+            "SELECT from_status, approver, reason, created_at FROM fix_withdrawals"
+            " WHERE spec_id = ?",
+            (row["id"],),
+        ).fetchone()
+        if withdrawn is not None:
+            status = as_text(withdrawn["from_status"])  # the decision it carried, if any
         by, at = row["decided_by"], row["decided_at"]
         if by is not None and at is not None:
             if status == "rejected":
@@ -448,12 +510,25 @@ def _fix_steps(
                 )
             elif status in _DECIDED:
                 steps.append(FixStep(at=as_text(at), name=f"Approved by {by}", tone="useful"))
+        if withdrawn is not None:
+            steps.append(
+                FixStep(
+                    at=as_text(withdrawn["created_at"]),
+                    name=f"Withdrawn by {as_text(withdrawn['approver'])}",
+                    detail=(None if withdrawn["reason"] is None else as_text(withdrawn["reason"])),
+                )
+            )
         if status == "expired":
+            built = by is not None
             steps.append(
                 FixStep(
                     at=as_text(row["updated_at"]),
                     name="Expired",
-                    detail="No approver decided in time; the ticket can get another spec.",
+                    detail=(
+                        "The built change was not opened in time; the ticket can get another spec."
+                        if built
+                        else "No approver decided in time; the ticket can get another spec."
+                    ),
                 )
             )
     outbox_ids = {action.outbox_id for run in runs for action in run.actions}

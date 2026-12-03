@@ -372,7 +372,12 @@ def test_specs_interleave_with_proposals_oldest_first(
     conn.close()
     spec_id = seed_spec(empty_db)  # drafted at 10:02
     conn = connect(empty_db)
-    newer = _outbox(conn, run_id="other", mode="shadow", outcome="shadowed", minute=9)
+    newer = conn.execute(
+        "INSERT INTO outbox (run_id, kind, source, key, stage, mode, outcome, payload_json,"
+        " created_at, updated_at) VALUES ('other', 'slack_message', 'fake', ?, 'fix_spec',"
+        " 'shadow', 'shadowed', '{}', ?, ?)",
+        (KEY, _at(9), _at(9)),
+    ).lastrowid
     conn.close()
     html = client_for(make_client, empty_db, cfg, "maya").get("/inbox").text
     order = re.findall(r'<li class="q-row[^"]*" id="q-([os]\d+)"', html)
@@ -474,6 +479,7 @@ def test_fix_posts_need_csrf(empty_db: Path, make_client: MakeClient, cfg: First
         f"/fixes/{spec_id}/approve",
         f"/fixes/{spec_id}/reject",
         f"/fixes/pr/{outbox_id}/open",
+        f"/fixes/{spec_id}/withdraw",
     ]
     for path in paths:
         missing = maya.post(path, data={}, headers=JSON, follow_redirects=False)
@@ -634,7 +640,8 @@ def test_open_draft_pr_after_auto_moved_to_suggest(
 ) -> None:
     # Built in auto over the daily cap: the spec's row is `refused_cap` and a fix_pr job was
     # deferred. The mode moved to suggest before it ran, so it left a fresh `suggested` row
-    # (stage fix_pr). That row is the built change an approver opens.
+    # (stage fix_pr), which Writeback made the spec's row. That row is the built change an
+    # approver opens.
     spec_id, capped = seed_built(empty_db, mode="auto", outcome="refused_cap")
     conn = connect(empty_db)
     _job(conn, "fix_pr", state="done")
@@ -647,6 +654,7 @@ def test_open_draft_pr_after_auto_moved_to_suggest(
         payload=_pr("fix_pr", {"suggested_outbox_id": str(capped)}),
         minute=30,
     )
+    FixStore(conn).set_outbox(spec_id, resubmitted)
     conn.close()
     set_mode(empty_db, Mode.SUGGEST)
     maya = client_for(make_client, empty_db, cfg, "maya")
@@ -908,3 +916,225 @@ def test_autonomy_shows_draft_pr_auto_below_the_bar_as_suggest(
     )
     page = make_client(empty_db).get("/autonomy").text
     assert "acts as suggest" in text_of(page)
+
+
+# -- label, then open: a labelled built change stays until it opens (inbox and timeline) ------
+
+
+def test_label_then_open_in_the_inbox(
+    empty_db: Path, make_client: MakeClient, cfg: FirstlineConfig
+) -> None:
+    from firstline.ui.queries.inbox import pending_count
+
+    set_mode(empty_db, Mode.SUGGEST)
+    _, outbox_id = seed_built(empty_db)
+    maya = client_for(make_client, empty_db, cfg, "maya")
+    res = post(maya, "/reviews", outbox_id=str(outbox_id), label="useful")
+    assert res.status_code == 200, res.text
+    assert res.json()["kept"] is True
+    assert res.json()["pending"] == 0  # labelled: no longer counted as waiting for a label
+    conn = connect(empty_db)
+    try:
+        assert pending_count(conn) == 0
+    finally:
+        conn.close()
+    detail = article(maya.get("/inbox").text, f"o{outbox_id}")  # still in the queue
+    assert "data-open-pr" in detail
+    assert "Marked useful by maya" in text_of(detail)
+    assert post(maya, f"/fixes/pr/{outbox_id}/open").status_code == 200
+    detail = article(maya.get("/inbox").text, f"o{outbox_id}")  # waiting for the worker
+    assert "Approved by maya" in text_of(detail)
+    # Once the PR opened (or the spec failed) it leaves the queue.
+    conn = connect(empty_db)
+    conn.execute("UPDATE fix_specs SET status='opened'")
+    conn.close()
+    assert f'data-item="o{outbox_id}"' not in maya.get("/inbox").text
+
+
+def test_labelled_built_change_leaves_the_queue_when_nothing_can_open_it(
+    empty_db: Path, make_client: MakeClient, cfg: FirstlineConfig
+) -> None:
+    _, outbox_id = seed_built(empty_db)  # draft_pr in shadow: no click opens it
+    maya = client_for(make_client, empty_db, cfg, "maya")
+    res = post(maya, "/reviews", outbox_id=str(outbox_id), label="useful")
+    assert res.status_code == 200 and res.json()["kept"] is False
+    assert f'data-item="o{outbox_id}"' not in maya.get("/inbox").text
+
+
+def test_label_then_open_from_the_timeline(
+    empty_db: Path, make_client: MakeClient, cfg: FirstlineConfig
+) -> None:
+    set_mode(empty_db, Mode.SUGGEST)
+    _, outbox_id = seed_built(empty_db)
+    maya = client_for(make_client, empty_db, cfg, "maya")
+    assert post(maya, "/reviews", outbox_id=str(outbox_id), label="useful").status_code == 200
+    page = maya.get(f"/tickets/fake/{KEY}").text
+    form = re.search(r'<form[^>]*action="/fixes/pr/(\d+)/open"[^>]*>.*?</form>', page, re.S)
+    assert form and form.group(1) == str(outbox_id)
+    button = re.search(r"<button[^>]*data-tl-open[^>]*>.*?</button>", form.group(0), re.S)
+    assert button and '<kbd class="key">O</kbd> Open draft PR' in button.group(0)
+    assert "disabled" not in button.group(0)
+    for who in ("shared", "sam"):
+        their = client_for(make_client, empty_db, cfg, who).get(f"/tickets/fake/{KEY}").text
+        locked = re.search(r"<button[^>]*data-tl-open[^>]*>", their)
+        assert locked and "disabled" in locked.group(0), who
+        assert "Only a named fix approver can do this." in text_of(their)
+    res = maya.post(
+        f"/fixes/pr/{outbox_id}/open",
+        data={"csrf": maya.cookies["fl_csrf"], "back_source": "fake", "back_key": KEY},
+        follow_redirects=False,
+    )
+    assert res.status_code == 303
+    assert res.headers["location"] == f"/tickets/fake/{KEY}"
+    [approval] = q(empty_db, "SELECT outbox_id, approver FROM fix_approvals")
+    assert tuple(approval) == (outbox_id, "maya")
+    # While its job waits there is nothing to click.
+    assert "data-tl-open" not in maya.get(f"/tickets/fake/{KEY}").text
+
+
+def test_timeline_offers_no_open_outside_suggest(
+    empty_db: Path, make_client: MakeClient, cfg: FirstlineConfig
+) -> None:
+    seed_built(empty_db)  # shadow
+    page = client_for(make_client, empty_db, cfg, "maya").get(f"/tickets/fake/{KEY}").text
+    assert "data-tl-open" not in page
+    assert "data-tl-withdraw" in page  # it can still be withdrawn
+
+
+# -- withdraw: an approver frees a ticket whose fix cannot go on -------------------------------
+
+
+def test_withdraw_a_pending_spec_from_the_inbox(
+    empty_db: Path, make_client: MakeClient, cfg: FirstlineConfig
+) -> None:
+    spec_id = seed_spec(empty_db)
+    path = f"/fixes/{spec_id}/withdraw"
+    maya = client_for(make_client, empty_db, cfg, "maya")
+    detail = article(maya.get("/inbox").text, f"s{spec_id}")
+    button = re.search(r"<button[^>]*data-withdraw[^>]*>.*?</button>", detail, re.S)
+    assert button and '<kbd class="key">W</kbd> Withdraw' in button.group(0)
+    assert "disabled" not in button.group(0)
+    assert f'formaction="{path}"' in button.group(0)
+    for who in ("shared", "sam"):
+        other = client_for(make_client, empty_db, cfg, who)
+        locked = re.search(
+            r"<button[^>]*data-withdraw[^>]*>", article(other.get("/inbox").text, f"s{spec_id}")
+        )
+        assert locked and "disabled" in locked.group(0), who
+        res = post(other, path)
+        assert res.status_code == 409 and "named fix approver" in res.json()["error"], who
+    assert post(maya, path, reason="x" * 501).status_code == 409
+    res = post(maya, path, reason="  Fixed by hand.  ")
+    assert res.status_code == 200, res.text
+    assert res.json()["ok"] is True
+    [spec] = q(empty_db, "SELECT status FROM fix_specs")
+    assert spec["status"] == "withdrawn"
+    [row] = q(empty_db, "SELECT from_status, approver, reason FROM fix_withdrawals")
+    assert tuple(row) == ("pending", "maya", "Fixed by hand.")
+    [audit] = q(empty_db, "SELECT actor, detail_json FROM audit WHERE event='fix.withdrawn'")
+    assert audit["actor"] == "ui:maya"
+    assert json.loads(audit["detail_json"]) == {
+        "approver": "maya",
+        "from": "pending",
+        "has_reason": True,
+        "spec_id": spec_id,
+    }
+    assert f'data-spec-id="{spec_id}"' not in maya.get("/inbox").text
+    again = post(maya, path)
+    assert again.status_code == 409 and "cannot be withdrawn" in again.json()["error"]
+
+
+def test_withdraw_a_built_change_from_the_inbox(
+    empty_db: Path, make_client: MakeClient, cfg: FirstlineConfig
+) -> None:
+    spec_id, outbox_id = seed_built(empty_db)
+    maya = client_for(make_client, empty_db, cfg, "maya")
+    detail = article(maya.get("/inbox").text, f"o{outbox_id}")
+    button = re.search(r"<button[^>]*data-withdraw[^>]*>.*?</button>", detail, re.S)
+    assert button and f'formaction="/fixes/{spec_id}/withdraw"' in button.group(0)
+    assert post(maya, f"/fixes/{spec_id}/withdraw").status_code == 200
+    assert q(empty_db, "SELECT status FROM fix_specs")[0]["status"] == "withdrawn"
+    assert f'data-item="o{outbox_id}"' not in maya.get("/inbox").text
+
+
+def test_withdraw_from_the_timeline(
+    empty_db: Path, make_client: MakeClient, cfg: FirstlineConfig
+) -> None:
+    spec_id = seed_spec(empty_db)
+    conn = connect(empty_db)
+    FixStore(conn, clock=lambda: _parse(_at(6))).reject(spec_id, "maya", "Not this way.")
+    conn.close()
+    maya = client_for(make_client, empty_db, cfg, "maya")
+    page = maya.get(f"/tickets/fake/{KEY}").text
+    form = re.search(r'<form[^>]*action="/fixes/(\d+)/withdraw"[^>]*>.*?</form>', page, re.S)
+    assert form and form.group(1) == str(spec_id)
+    assert '<kbd class="key">W</kbd> Withdraw' in form.group(0)
+    assert 'name="csrf"' in form.group(0)
+    res = maya.post(
+        f"/fixes/{spec_id}/withdraw",
+        data={
+            "csrf": maya.cookies["fl_csrf"],
+            "reason": "The ticket is a duplicate.",
+            "back_source": "fake",
+            "back_key": KEY,
+        },
+        follow_redirects=False,
+    )
+    assert res.status_code == 303 and res.headers["location"] == f"/tickets/fake/{KEY}"
+    text = text_of(maya.get(f"/tickets/fake/{KEY}").text)
+    assert "Rejected by maya" in text  # the decision before it is kept
+    assert "Withdrawn by maya" in text and "The ticket is a duplicate." in text
+    assert "data-tl-withdraw" not in maya.get(f"/tickets/fake/{KEY}").text
+    # A refused withdrawal from the timeline comes back to the timeline, saying why.
+    res = maya.post(
+        f"/fixes/{spec_id}/withdraw",
+        data={"csrf": maya.cookies["fl_csrf"], "back_source": "fake", "back_key": KEY},
+        follow_redirects=False,
+    )
+    assert res.status_code == 409
+    assert "cannot be withdrawn" in res.text and SPEC["title"] in res.text
+
+
+def test_timeline_has_no_fix_controls_once_opened(
+    empty_db: Path, make_client: MakeClient, cfg: FirstlineConfig
+) -> None:
+    spec_id, _ = seed_built(empty_db, mode="auto", outcome="written")
+    conn = connect(empty_db)
+    conn.execute("UPDATE fix_specs SET status='opened' WHERE id=?", (spec_id,))
+    conn.close()
+    page = client_for(make_client, empty_db, cfg, "maya").get(f"/tickets/fake/{KEY}").text
+    assert "data-tl-withdraw" not in page and "data-tl-open" not in page
+
+
+def test_timeline_built_change_expired(
+    empty_db: Path, make_client: MakeClient, cfg: FirstlineConfig
+) -> None:
+    spec_id, _ = seed_built(empty_db)
+    conn = connect(empty_db)
+    conn.execute(
+        "UPDATE fix_specs SET status='expired', updated_at=? WHERE id=?", (_at(40), spec_id)
+    )
+    conn.close()
+    text = text_of(make_client(empty_db).get(f"/tickets/fake/{KEY}").text)
+    assert "Expired" in text
+    assert "The built change was not opened in time" in text
+
+
+# -- one reviewable row per fix ---------------------------------------------------------------
+
+
+def test_inbox_shows_only_the_specs_own_draft_pr_row(
+    empty_db: Path, make_client: MakeClient, cfg: FirstlineConfig
+) -> None:
+    from firstline.ui.queries.inbox import pending_count
+
+    _, linked = seed_built(empty_db)
+    conn = connect(empty_db)
+    stray = _outbox(conn, run_id="fix_pr-run-9", mode="shadow", outcome="shadowed", stage="fix_pr")
+    try:
+        assert pending_count(conn) == 1
+    finally:
+        conn.close()
+    html = client_for(make_client, empty_db, cfg, "maya").get("/inbox").text
+    assert f'data-item="o{linked}"' in html
+    assert f'data-item="o{stray}"' not in html

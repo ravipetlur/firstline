@@ -244,6 +244,7 @@ def test_receipt_when_cleared(make_client: MakeClient, db: Path, csrf: Csrf) -> 
     assert '<kbd class="key">C</kbd>' in html
     assert "data-outbox-id" not in html
     assert "Nothing to review." not in html
+    assert "data-hud" not in html  # the receipt stands alone: no HUD over it
 
 
 def test_stale_session_shows_empty_state(make_client: MakeClient, db: Path, csrf: Csrf) -> None:

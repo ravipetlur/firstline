@@ -215,7 +215,8 @@ files, Firstline picks it up. No label or button is needed. It goes in three ste
 1. **Spec.** A read-only agent writes a short fix spec: what to change, in which files, and
    which tests to add. It shows up in the Review Inbox.
 2. **Approval.** A named approver approves the spec in the admin UI (`A`), or rejects it
-   (`X`). Nobody else can. Editing the ticket afterwards does not cancel an approved spec.
+   (`X`). Nobody else can. Editing the ticket afterwards does not cancel an approved spec;
+   withdrawing it (`W`) does, and frees the ticket.
 3. **Build and PR.** An agent makes the change in a copy of the redacted code and runs the
    tests in a container with the network off. If the tests pass, the change is pushed to a
    branch in the bot's fork and a **draft** PR opens against your repo. Firstline never
@@ -300,8 +301,12 @@ Known limits:
 - Tests that need secrets in CI fail or skip on fork PRs, and some organizations make a
   maintainer approve a fork's workflow run before CI starts. Forking a private org repo needs
   the org to allow private forks.
-- One fix per ticket. A spec that is `built` or `rejected` keeps blocking new specs for that
-  ticket.
+- One fix per ticket. A spec blocks new specs for its ticket while it waits for an approver,
+  is approved, building or built, has its draft PR open, or was rejected. Nothing stays
+  blocked for good: a pending spec, and a built change nobody opens (in `shadow`, or waiting
+  for a click in `suggest`), expire after `spec_ttl_days`; a build job that dies fails its
+  spec; and an approver can withdraw any blocking spec but an opened one (`W`, in the Review
+  Inbox or on the ticket's timeline).
 - Anything that has to wait (the kill switch, a spend cap, a missing GitHub token, a source or
   mirror outage) is retried later. It never gives up on its own.
 - The server-managed Claude Code settings limit from the investigate lane applies here too.

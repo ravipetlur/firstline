@@ -23,6 +23,7 @@ from typing import Any, ClassVar
 from firstline.autonomy import ActionKind, Mode, effective_mode
 from firstline.config import FirstlineConfig
 from firstline.eval.agreement import bar_mode, gather_evidence
+from firstline.store.fixes import WITHDRAWABLE
 from firstline.store.settings import SettingsStore
 from firstline.ui.queries._util import (
     as_dict,
@@ -36,6 +37,7 @@ from firstline.ui.queries._util import (
 from firstline.ui.queries.status import read_kill
 
 SPEC_LIMIT = 100
+WITHDRAWABLE_VALUES = frozenset(status.value for status in WITHDRAWABLE)
 # `fix_pr` job states during which an "Open draft PR" click is waiting for the worker.
 PR_JOB_WAITING = frozenset({"queued", "leased"})
 _HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
@@ -386,6 +388,11 @@ class BuiltChange(BuildSummary):
         """Built, and no fix_pr job is waiting (an earlier one that ended unopened is
         re-armed by a new click)."""
         return self.status == "built" and not self.waiting
+
+    @property
+    def withdrawable(self) -> bool:
+        """An approver may withdraw the spec (the store refuses one whose PR is opening)."""
+        return self.status in WITHDRAWABLE_VALUES
 
 
 def built_change(conn: sqlite3.Connection, outbox_id: int) -> BuiltChange | None:

@@ -2,7 +2,9 @@
 reviewer's session.
 
 A proposal is pending while its outbox row is reviewable (`shadowed` or `suggested`) and has
-no label yet; a `draft_pr` proposal carries its built change. Pending fix specs (waiting for an
+no label yet; a `draft_pr` proposal carries its built change, and only the spec's own row is
+reviewable. A labelled built change waiting in `suggest` stays in the queue until its draft PR
+opens (labelling it first never hides "Open draft PR"). Pending fix specs (waiting for an
 approver, not for a label) share the queue, oldest first. A review session is the reviewer's
 labels chained backwards while each gap is 15 minutes or less; the session before it gives the
 pace line.
@@ -20,14 +22,14 @@ from firstline.autonomy import ActionKind, Mode
 from firstline.eval.agreement import pct
 from firstline.ui.filters import clock, usd
 from firstline.ui.queries._util import (
-    PENDING,
-    PENDING_ARGS,
+    QUEUED,
     as_dict,
     as_lines,
     as_list,
     as_text,
     load_json,
     pending_count,
+    queued_args,
     snapshot_text,
     spend_by_run,
 )
@@ -52,6 +54,7 @@ __all__ = [
     "receipt_text",
     "review_session",
     "spend_by_run",
+    "stays_queued",
 ]
 
 INBOX_LIMIT = 100
@@ -59,9 +62,13 @@ SESSION_GAP = timedelta(minutes=15)
 
 _ITEMS_SQL = (
     "SELECT o.id, o.run_id, o.kind, o.mode, o.outcome, o.source, o.key, o.payload_json,"
-    " o.created_at, r.lane, r.job_id, j.revision AS job_revision"
+    " o.created_at, r.lane, r.job_id, j.revision AS job_revision,"
+    " (SELECT v.label FROM reviews v WHERE v.outbox_id = o.id ORDER BY v.id DESC LIMIT 1)"
+    " AS label,"
+    " (SELECT v.reviewer FROM reviews v WHERE v.outbox_id = o.id ORDER BY v.id DESC LIMIT 1)"
+    " AS labelled_by"
     " FROM outbox o LEFT JOIN runs r ON r.run_id = o.run_id LEFT JOIN jobs j ON j.id = r.job_id"
-    f" WHERE {PENDING} ORDER BY o.created_at, o.id LIMIT ?"
+    f" WHERE {QUEUED} ORDER BY o.created_at, o.id LIMIT ?"
 )
 _SESSION_SQL = (
     "SELECT v.outbox_id, v.label, v.created_at, o.run_id FROM reviews v"
@@ -106,6 +113,8 @@ class InboxItem:
     cost_usd: Decimal
     outcome: str = ""
     change: BuiltChange | None = None  # a draft_pr row's built change
+    label: str | None = None  # the latest label, on a built change kept for its PR click
+    labelled_by: str | None = None
 
     @property
     def item_id(self) -> str:
@@ -211,10 +220,12 @@ def _fields_view(fields: dict[str, Any]) -> ProposalView:
 
 
 def pending_items(
-    conn: sqlite3.Connection, *, limit: int = INBOX_LIMIT
+    conn: sqlite3.Connection, *, limit: int = INBOX_LIMIT, keep_openable: bool = False
 ) -> tuple[list[InboxItem], int]:
-    """Up to `limit` unlabelled reviewable proposals, oldest first, and how many are pending."""
-    rows = conn.execute(_ITEMS_SQL, (*PENDING_ARGS, limit)).fetchall()
+    """Up to `limit` queued proposals, oldest first (unlabelled reviewable ones and, with
+    `keep_openable`, labelled built changes waiting for their PR click), and how many are
+    pending a label."""
+    rows = conn.execute(_ITEMS_SQL, (*queued_args(keep_openable), limit)).fetchall()
     spend = spend_by_run(conn, {str(r["run_id"]) for r in rows if r["run_id"] is not None})
     similar_by_job: dict[int, list[tuple[str, list[SimilarRef]]]] = {}
     items: list[InboxItem] = []
@@ -254,18 +265,33 @@ def pending_items(
                     if row["kind"] == ActionKind.DRAFT_PR.value
                     else None
                 ),
+                label=None if row["label"] is None else str(row["label"]),
+                labelled_by=None if row["labelled_by"] is None else str(row["labelled_by"]),
             )
         )
-    total = len(items) if len(items) < limit else pending_count(conn)
+    unlabelled = sum(1 for item in items if item.label is None)
+    total = unlabelled if len(items) < limit else pending_count(conn)
     return items, total
 
 
+def stays_queued(conn: sqlite3.Connection, outbox_id: int, *, keep_openable: bool) -> bool:
+    """Whether a proposal is still in the queue (a labelled built change waiting for its
+    "Open draft PR" click is)."""
+    row = conn.execute(
+        f"SELECT 1 FROM outbox o WHERE o.id = ? AND {QUEUED}",
+        (outbox_id, *queued_args(keep_openable)),
+    ).fetchone()
+    return row is not None
+
+
 def inbox_queue(
-    conn: sqlite3.Connection, *, limit: int = INBOX_LIMIT
+    conn: sqlite3.Connection, *, limit: int = INBOX_LIMIT, keep_openable: bool = False
 ) -> tuple[list[InboxItem | SpecItem], int]:
-    """The queue: pending proposals and pending fix specs together, oldest first, and how many
-    proposals are pending (the HUD and the status strip count labels, not specs)."""
-    items, total = pending_items(conn, limit=limit)
+    """The queue: queued proposals and pending fix specs together, oldest first, and how many
+    proposals are pending a label (the HUD and the status strip count labels, not specs).
+    `keep_openable`: `draft_pr` is in suggest, so a labelled built change waiting for its PR
+    click stays in the queue."""
+    items, total = pending_items(conn, limit=limit, keep_openable=keep_openable)
     specs = pending_specs(conn, limit=min(limit, SPEC_LIMIT))
     queue: list[InboxItem | SpecItem] = [*items, *specs]
     queue.sort(key=lambda entry: (entry.created_at, entry.is_spec))  # stable: ids stay in order
