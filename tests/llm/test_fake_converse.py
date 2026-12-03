@@ -151,6 +151,7 @@ agent_turns:
     assert [c.name for c in r0.turn.tool_calls] == ["Read", "Bad"]
     assert r0.turn.tool_calls[1].error is not None
     assert r0.usage[0].usage == Usage(11, 5, 2, 0)
+    assert r0.usage[0].model == "m1"
     with pytest.raises(LLMRetryable) as e:
         fake.converse(_req())
     assert e.value.maybe_billed is False

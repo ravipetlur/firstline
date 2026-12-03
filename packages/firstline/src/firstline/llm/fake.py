@@ -171,7 +171,11 @@ class FakeProvider:
         turn = scripted[cursor] if cursor < len(scripted) else FakeTurn()
         if turn.block is not None:
             turn.block.wait()
-        usage = turn.usage or (ModelUsage(req.model, Usage(100, 50)),)
+        # Usage scripted without a model (YAML) is stamped with the request's model.
+        usage = tuple(
+            ModelUsage(m.model or req.model, m.usage)
+            for m in (turn.usage or (ModelUsage(req.model, Usage(100, 50)),))
+        )
         if turn.error is not None:
             msg = f"scripted {turn.error} for {key}"
             if turn.error == "retryable":
