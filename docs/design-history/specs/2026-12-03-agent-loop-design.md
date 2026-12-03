@@ -78,6 +78,10 @@ builds of the same shape under either backend; and nothing in the safety model g
    lane model. Without the flag, doctor never spends money.
 6. **`store: false` on every OpenAI call**, triage and assist included, not just the loop.
 7. The owner also accepted every call listed under "My calls".
+8. **Byte dumps held back from test output** (PLAN.md F13, added when the build started).
+   Tests the agent writes can read the binary files that only test runs see and print them
+   into output the model reads. Firstline holds back dump-shaped runs before the output
+   goes anywhere, for both backends. See "Byte dumps in test output".
 
 ## Approaches considered
 
@@ -366,6 +370,35 @@ not change.
   path rules, size caps, the container. The build agent still never sees ticket text: a
   `BuildRequest` has none.
 
+### Byte dumps in test output
+
+A test tree holds the real repository's binary files, which the agent never sees through
+Read, Grep or Glob. A test the agent writes can still print one, and redaction cannot catch
+a hex or base64 dump. So every test run's output passes through `withhold_dumps` before it
+reaches the model or storage:
+
+- **Where.** In the shared test tool (`BuildTools.run_tests`'s answer), so the `local` and
+  `claude_sdk` backends both get it, and in the build job before it stores a run's output
+  tail. It is a pure function in `firstline.safety`, run on the worker thread; it never
+  touches the redactor. Redaction runs afterwards, as today.
+- **What is held back.** Each run below becomes `[withheld: byte dump]`:
+  - hex: more than 32 bytes' worth of hex digits, bare (`hexlify`) or as byte pairs
+    separated by spaces, colons or commas, including `xxd` and `hexdump -C` lines;
+  - base64 (standard or URL-safe, wrapped or not) encoding more than 32 bytes;
+  - byte escapes: 16 or more `\xNN` escapes in one run (a `bytes` repr, an assertion diff);
+  - byte lists: 16 or more integers from 0 to 255 in one list (`list(data)`, a `bytearray`);
+  - raw bytes: a line with 8 or more replacement or control characters (other than tab).
+
+  Consecutive dump-shaped lines count as one run, so a dump split across lines is held back
+  whole. A lone SHA-256, a git hash, a UUID, file paths, URLs and long test names pass.
+- **Order.** Dumps are held back on the whole output tail before it is cut to
+  `max_test_output_chars`, so cutting never leaves a dump's piece large enough to pass.
+- **Telling the model.** When anything was held back, the answer ends with
+  `[K byte dumps withheld: Firstline does not show binary file content to the model]`.
+- **What is left.** A dump in a disguised form (a custom encoding, scattered short pieces)
+  or a fragment of 32 bytes or less can still get through. Plain text stored inside a
+  binary prints as text and is redacted like any other text. README "Known limits" says so.
+
 ### Watched steps, timing and threads
 
 A model call or a build tool can take minutes. Each runs on a worker thread, while the loop
@@ -385,9 +418,10 @@ container.
   as they do on the SDK backend, because some hold resources that belong to the job's thread.
   Each has its own time limit.
 - **Thread safety.**
-  - The redactor must not be used from two threads at once. The build tools redact their own
-    test output on the worker thread, so while a build tool runs, the loop thread does
-    nothing but wait and run the checkpoint, which never touches the redactor.
+  - The redactor must not be used from two threads at once. The build tools return raw
+    test output and never touch the redactor; the loop thread redacts each result in the
+    guard's `post` after the worker thread returns. While a build tool runs, the loop
+    thread does nothing but wait and run the checkpoint, which never touches the redactor.
   - The guard is used only on the loop thread.
   - The database is used only by the checkpoint the job supplies, on the job's own thread.
 - **Lease timing.** A model call is at most 600 s and a test run at most
@@ -632,6 +666,11 @@ the canary pass unchanged. The local profiles and the `StructuredOutput` tool sp
 
   Each is denied, redacted or refused, and the runs still end as expected.
 - **Live tests** (marked `live`, skipped by default): one short real tool loop per provider.
+- **Byte dumps:** each shape held back (hex, `xxd`, `hexdump -C`, base64 one-line and
+  wrapped, a `bytes` repr, a byte list, raw bytes); realistic pytest output, a SHA-256, a
+  git hash, a UUID and long test names unchanged; held back before the cut; a property test
+  over random bytes in every shape; the answer and the stored tail both hold the marker; a
+  dump in a local build never reaches a recorded request.
 
 ## My calls (owner can override)
 
@@ -695,3 +734,5 @@ the canary pass unchanged. The local profiles and the `StructuredOutput` tool sp
   all in Firstline's code. The SDK backend's sandbox was inert, because it had no shell.
 - Grep in Python is slower than ripgrep; very large snapshots get partial results at the
   deadline.
+- Byte dumps in test output are held back by shape. A disguised dump, or a fragment of 32
+  bytes or less, can still reach the model (PLAN.md F13).
