@@ -23,6 +23,7 @@ from firstline.ports.codehost import (
 from firstline.store import Job, JobQueue, SettingsStore, open_db
 from firstline.store.db import iso
 from firstline.store.fixes import FixStatus, FixStore
+from firstline.store.reviews import ReviewStore
 
 BOTS = frozenset({FAKE_BOT_ID})
 KEY = "SUP-1"
@@ -85,6 +86,24 @@ def _fix_repo(cap: int = 3) -> FixRepoSpec:
     )
 
 
+EVIDENCE = "evidence"  # the stage of the rows `clear_bar` seeds (left out of `Env.outbox`)
+
+
+def clear_bar(conn: sqlite3.Connection, useful: int = 80, wrong: int = 0) -> None:
+    """Reviewed `draft_pr` proposals for other tickets, `useful` of them useful: 80 of 80
+    clears the default 0.95 bar, which `auto` needs."""
+    store = ReviewStore(conn, clock=lambda: NOW)
+    for i in range(useful + wrong):
+        cur = conn.execute(
+            "INSERT INTO outbox (run_id, kind, source, key, stage, outcome, payload_json,"
+            " created_at, updated_at) VALUES ('ev', 'draft_pr', 'fake', ?, ?, 'suggested',"
+            ' \'{"revision": "ev"}\', ?, ?)',
+            (f"EV-{i}", EVIDENCE, iso(NOW), iso(NOW)),
+        )
+        assert cur.lastrowid is not None
+        store.add(cur.lastrowid, "useful" if i < useful else "wrong", reviewer="maya")
+
+
 class Env:
     def __init__(
         self,
@@ -95,8 +114,13 @@ class Env:
         code_host: bool = True,
         repos: bool = True,
         cap: int = 3,
+        evidence: bool = True,
     ) -> None:
+        """`evidence`: in `auto`, seed reviews that clear the bar (auto acts as suggest
+        below it)."""
         self.conn: sqlite3.Connection = open_db(":memory:")
+        if mode is Mode.AUTO and evidence:
+            clear_bar(self.conn)
         self.settings = SettingsStore(self.conn, clock=lambda: NOW)
         self.queue = JobQueue(self.conn, clock=lambda: NOW)
         self.fixes = FixStore(self.conn, clock=lambda: NOW)
@@ -166,7 +190,9 @@ class Env:
         )
 
     def outbox(self) -> list[sqlite3.Row]:
-        return self.conn.execute("SELECT * FROM outbox ORDER BY id").fetchall()
+        return self.conn.execute(
+            "SELECT * FROM outbox WHERE stage != ? ORDER BY id", (EVIDENCE,)
+        ).fetchall()
 
     def spec(self) -> Any:
         assert self.spec_id is not None
@@ -619,3 +645,87 @@ def test_draft_pr_already_existing_on_the_host_is_already_written() -> None:
         "https://github.example.com/acme/web/pull/4",
     )
     assert env.spec().status is FixStatus.OPENED
+
+
+# -- auto needs the agreement bar -----------------------------------------------------------
+
+
+def test_draft_pr_auto_below_the_bar_acts_as_suggest() -> None:
+    """`autonomy.draft_pr: auto` in the config reaches no further than suggest until reviewers
+    agree with the built changes often enough (`promotion.bars.draft_pr`)."""
+    env = Env(Mode.AUTO, evidence=False)
+    assert env.wb.submit(env.proposal(), job=env.job("fix_build")) == WriteOutcome.SUGGESTED
+    assert env.host.opened == []
+    assert env.outbox()[0]["mode"] == "suggest"
+    assert env.spec().status is FixStatus.BUILT
+    # As in suggest, an approver's click opens it.
+    oid = int(env.outbox()[0]["id"])
+    env.fixes.approve_pr(oid, "maya", env.queue)
+    out = env.wb.submit(env.proposal(suggested_outbox_id=str(oid)), job=env.job("fix_pr"))
+    assert out == WriteOutcome.WRITTEN
+    assert env.spec().status is FixStatus.OPENED
+
+
+def test_draft_pr_auto_below_the_bar_counts_wrong_labels() -> None:
+    env = Env(Mode.AUTO, evidence=False)
+    clear_bar(env.conn, useful=80, wrong=10)
+    assert env.wb.submit(env.proposal(), job=env.job()) == WriteOutcome.SUGGESTED
+    assert env.host.opened == []
+
+
+def test_draft_pr_auto_override_below_the_bar_acts_as_suggest() -> None:
+    env = Env(Mode.SHADOW)
+    env.settings.set_autonomy(ActionKind.DRAFT_PR, Mode.AUTO, actor="test")
+    assert env.wb.submit(env.proposal(), job=env.job()) == WriteOutcome.SUGGESTED
+    clear_bar(env.conn)
+    again = env.proposal(stage="again")
+    assert env.wb.submit(again, job=env.job("again")) == WriteOutcome.WRITTEN
+
+
+def test_draft_pr_auto_with_unreadable_evidence_acts_as_suggest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import firstline.actions.writeback as wb
+
+    env = Env()
+
+    def broken(*args: Any) -> Any:
+        raise sqlite3.OperationalError("database disk image is malformed")
+
+    monkeypatch.setattr(wb, "gather_evidence", broken)
+    assert env.wb.submit(env.proposal(), job=env.job()) == WriteOutcome.SUGGESTED
+    assert env.host.opened == []
+
+
+def test_draft_pr_auto_uses_the_configured_bar() -> None:
+    env = Env(Mode.AUTO, evidence=False)
+    clear_bar(env.conn, useful=5)
+    env.wb._bars = {ActionKind.DRAFT_PR: 0.5}  # type: ignore[attr-defined]
+    assert env.wb.submit(env.proposal(), job=env.job()) == WriteOutcome.WRITTEN
+
+
+def test_draft_pr_fresh_suggestion_from_a_resubmission_becomes_the_specs_row() -> None:
+    """A resubmission that is not an approved one (its approver was removed, or the mode
+    moved from auto to suggest) leaves a new suggested row: that row is now the one to click,
+    and the only one the inbox shows for the fix."""
+    env = Env(Mode.SUGGEST, approvers=frozenset({"omar"}))
+    old = _suggest_then_approve(env, "maya")
+    out = env.wb.submit(env.proposal(suggested_outbox_id=str(old)), job=env.job("fix_pr"))
+    assert out == WriteOutcome.SUGGESTED
+    new = int(env.outbox()[-1]["id"])
+    assert new != old
+    assert env.spec().outbox_id == new
+    env.conn.execute("DELETE FROM jobs WHERE stage='fix_pr'")
+    env.fixes.approve_pr(new, "omar", env.queue)
+    env.conn.execute("DELETE FROM jobs WHERE stage='fix_pr'")
+    out = env.wb.submit(env.proposal(suggested_outbox_id=str(new)), job=env.job("fix_pr"))
+    assert out == WriteOutcome.WRITTEN
+    assert env.spec().status is FixStatus.OPENED
+
+
+def test_draft_pr_refused_resubmission_keeps_the_specs_row() -> None:
+    env = Env(Mode.SUGGEST)
+    oid = _suggest_then_approve(env)
+    p = env.proposal(_draft(body="A different body"), suggested_outbox_id=str(oid))
+    assert env.wb.submit(p, job=env.job("fix_pr")) == WriteOutcome.REFUSED_NOT_APPROVED
+    assert env.spec().outbox_id == oid

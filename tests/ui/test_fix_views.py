@@ -868,3 +868,43 @@ def test_sign_in_and_sign_out(
 
     token = client_for(make_client, empty_db, cfg, "shared").get("/inbox").text
     assert "data-sign-out" in token and "data-sign-in" not in token
+
+
+# -- auto needs the bar: below it the UI offers what Writeback does (suggest) -----------------
+
+
+def test_auto_below_the_bar_offers_open_draft_pr(
+    empty_db: Path, make_client: MakeClient, cfg: FirstlineConfig
+) -> None:
+    from firstline.ui.queries.fixes import draft_pr_mode
+
+    _, outbox_id = seed_built(empty_db)
+    set_mode(empty_db, Mode.AUTO)  # set while the bar cleared; it no longer does
+    conn = connect(empty_db)
+    try:
+        assert draft_pr_mode(conn, cfg) is Mode.SUGGEST
+    finally:
+        conn.close()
+    maya = client_for(make_client, empty_db, cfg, "maya")
+    assert "data-open-pr" in article(maya.get("/inbox").text, f"o{outbox_id}")
+    assert post(maya, f"/fixes/pr/{outbox_id}/open").status_code == 200
+
+
+def test_autonomy_shows_draft_pr_auto_below_the_bar_as_suggest(
+    empty_db: Path, make_client: MakeClient, cfg: FirstlineConfig
+) -> None:
+    from firstline.ui.queries.autonomy import autonomy_rows
+
+    set_mode(empty_db, Mode.AUTO)
+    conn = connect(empty_db)
+    try:
+        [row] = [r for r in autonomy_rows(conn, cfg) if r.kind is ActionKind.DRAFT_PR]
+    finally:
+        conn.close()
+    assert (row.configured, row.effective, row.below_bar_while_auto) == (
+        Mode.AUTO,
+        Mode.SUGGEST,
+        True,
+    )
+    page = make_client(empty_db).get("/autonomy").text
+    assert "acts as suggest" in text_of(page)

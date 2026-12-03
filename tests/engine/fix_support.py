@@ -57,6 +57,7 @@ from firstline.safety.scrub import scrub
 from firstline.store import Job, JobQueue, SettingsStore, open_db
 from firstline.store.db import iso
 from firstline.store.fixes import FixSpecRow, FixStatus, FixStore
+from firstline.store.reviews import ReviewStore
 
 BOTS = frozenset({FAKE_BOT_ID})
 T0 = datetime(2026, 1, 1, 12, tzinfo=UTC)
@@ -397,7 +398,9 @@ class FixEnv:
         return [json.loads(r["detail_json"]) for r in rows]
 
     def outbox(self) -> list[sqlite3.Row]:
-        return self.conn.execute("SELECT kind, stage, outcome FROM outbox ORDER BY id").fetchall()
+        return self.conn.execute(
+            "SELECT kind, stage, outcome FROM outbox WHERE stage != ? ORDER BY id", (EVIDENCE,)
+        ).fetchall()
 
 
 # -- the build stage ------------------------------------------------------------------------
@@ -439,6 +442,24 @@ def build_result(**over: Any) -> BuildResult:
 
 def passing_run() -> TestRun:
     return TestRun(exit_code=0, duration_s=1.5, output_tail="3 passed in 1.50s")
+
+
+EVIDENCE = "evidence"  # the stage of the rows `clear_bar` seeds (left out of outbox reads)
+
+
+def clear_bar(conn: sqlite3.Connection, clock: Callable[[], datetime], useful: int = 80) -> None:
+    """Reviewed `draft_pr` proposals for other tickets: 80 useful of 80 clears the default
+    0.95 bar, which `draft_pr: auto` needs (below it Writeback acts as suggest)."""
+    store = ReviewStore(conn, clock=clock)
+    for i in range(useful):
+        cur = conn.execute(
+            "INSERT INTO outbox (run_id, kind, source, key, stage, outcome, payload_json,"
+            " created_at, updated_at) VALUES ('ev', 'draft_pr', 'fake', ?, ?, 'suggested',"
+            ' \'{"revision": "ev"}\', ?, ?)',
+            (f"EV-{i}", EVIDENCE, iso(clock()), iso(clock())),
+        )
+        assert cur.lastrowid is not None
+        store.add(cur.lastrowid, "useful", reviewer=APPROVER)
 
 
 class FakeCodeHost:
@@ -508,6 +529,8 @@ class BuildEnv(FixEnv):
             seed=False,
             stored_hosts=stored_hosts,
         )
+        if draft_pr_mode is Mode.AUTO:
+            clear_bar(self.conn, self.clock)
         self.host = FakeCodeHost()
         self.fake_runner = FakeTestRunner({REPO: [passing_run()]})
         self.runner: TestRunner = runner if runner is not None else self.fake_runner
@@ -656,7 +679,9 @@ class BuildEnv(FixEnv):
         return row
 
     def outbox_rows(self) -> list[sqlite3.Row]:
-        return self.conn.execute("SELECT * FROM outbox ORDER BY id").fetchall()
+        return self.conn.execute(
+            "SELECT * FROM outbox WHERE stage != ? ORDER BY id", (EVIDENCE,)
+        ).fetchall()
 
     def job_row(self, stage: str) -> sqlite3.Row:
         row = self.conn.execute(

@@ -1,7 +1,8 @@
 """Writeback: the only code allowed to call write methods on connectors.
 
-Every submit re-checks, in order: scrub, autonomy mode (kill switch read now), the job's
-fencing token, and the ticket revision. A draft PR has no revision re-hash (a ticket edit after
+Every submit re-checks, in order: scrub, autonomy mode (kill switch read now; `draft_pr` acts
+at `auto` only while its agreement bar clears, else as `suggest`), the job's fencing token, and
+the ticket revision. A draft PR has no revision re-hash (a ticket edit after
 approval does not cancel it); it checks instead that its spec is built, that its targets match
 the configured repo, and the repo's daily cap. An earlier attempt at the same draft PR that may
 have reached the host (`uncertain`, or a stale `posting` row) never blocks it for good: the
@@ -25,7 +26,7 @@ from firstline.actions.models import ActionProposal
 from firstline.autonomy import ActionKind, Mode, effective_mode
 from firstline.case import case_revision
 from firstline.clock import utcnow
-from firstline.config import ConfigError
+from firstline.config import DEFAULT_BARS, ConfigError
 from firstline.connectors.base import (
     SOURCES_WITHOUT_INTERNAL_NOTES,
     NoteCapability,
@@ -37,6 +38,7 @@ from firstline.connectors.base import (
     VisibilityNotConfirmedError,
 )
 from firstline.connectors.code.catalog import FixRepoSpec
+from firstline.eval.agreement import bar_mode, gather_evidence
 from firstline.ports.codehost import (
     CodeHostWriter,
     NotSentError,
@@ -183,7 +185,9 @@ class Writeback:
         fix_repos: Mapping[str, FixRepoSpec] | None = None,
         fixes: FixStore | None = None,
         approvers: frozenset[str] = frozenset(),
+        bars: Mapping[ActionKind, float] = DEFAULT_BARS,
     ) -> None:
+        """`bars` are `promotion.bars`: `draft_pr` acts at `auto` only while its bar clears."""
         # A source whose comments are public must never be given an internal-note writer.
         for name in note_writers:
             if name in SOURCES_WITHOUT_INTERNAL_NOTES:
@@ -205,6 +209,7 @@ class Writeback:
         self._fix_repos: Mapping[str, FixRepoSpec] = fix_repos or {}
         self._fixes = fixes
         self._approvers = approvers
+        self._bars = bars
 
     # -- bookkeeping -------------------------------------------------------------------
 
@@ -332,6 +337,8 @@ class Writeback:
             ),
             kill_switch=self._config_kill_switch or self._kill_switch(),
         )
+        if proposal.kind == ActionKind.DRAFT_PR and mode == Mode.AUTO:
+            mode = self._draft_pr_bar(mode)
 
         # (3) intent
         row_id = self._insert(proposal, mode, "intent", proposal.model_dump(mode="json"))
@@ -360,7 +367,16 @@ class Writeback:
             if approval == "refused":
                 return self._done(row_id, proposal, WriteOutcome.REFUSED_NOT_APPROVED)
             if approval != "approved":
-                return self._done(row_id, proposal, _MODE_OUTCOME[mode])
+                outcome = _MODE_OUTCOME[mode]
+                if (
+                    proposal.kind == ActionKind.DRAFT_PR
+                    and "suggested_outbox_id" in proposal.payload
+                    and outcome in (WriteOutcome.SHADOWED, WriteOutcome.SUGGESTED)
+                ):
+                    # A fresh suggestion replaces the old one: the spec points at this row,
+                    # the one an approver clicks now (and the only one the inbox shows).
+                    self._link_spec(row_id, proposal)
+                return self._done(row_id, proposal, outcome)
 
         try:
             return self._write(proposal, job, row_id)
@@ -454,6 +470,16 @@ class Writeback:
             return True
         log.error("could not link fix spec %s to outbox row %s", spec.id, row_id)
         return False
+
+    def _draft_pr_bar(self, mode: Mode) -> Mode:
+        """`auto` for `draft_pr` only while its agreement bar clears now (the Wilson check the
+        Autonomy screen uses); below it, or when the evidence cannot be read, `suggest`."""
+        try:
+            evidence = gather_evidence(self._conn, self._bars)[ActionKind.DRAFT_PR]
+        except Exception as exc:
+            log.warning("draft_pr evidence unreadable (%s); acting as suggest", _short(exc))
+            return Mode.SUGGEST
+        return bar_mode(ActionKind.DRAFT_PR, mode, evidence)
 
     def _approved_suggestion(self, mode: Mode, proposal: ActionProposal) -> str:
         """A suggest-mode resubmission of an approved suggestion. "approved": the approver on

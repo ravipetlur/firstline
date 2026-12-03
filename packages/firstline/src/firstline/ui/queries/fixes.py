@@ -22,6 +22,7 @@ from typing import Any, ClassVar
 
 from firstline.autonomy import ActionKind, Mode, effective_mode
 from firstline.config import FirstlineConfig
+from firstline.eval.agreement import bar_mode, gather_evidence
 from firstline.store.settings import SettingsStore
 from firstline.ui.queries._util import (
     as_dict,
@@ -443,10 +444,14 @@ def built_change(conn: sqlite3.Connection, outbox_id: int) -> BuiltChange | None
 
 def draft_pr_mode(conn: sqlite3.Connection, cfg: FirstlineConfig) -> Mode:
     """`draft_pr`'s effective mode now: the settings override (else the config), capped by
-    either kill switch, as Writeback reads it."""
+    either kill switch, and `auto` below the agreement bar acting as `suggest`, as Writeback
+    reads it."""
     kind = ActionKind.DRAFT_PR
     configured = SettingsStore(conn).autonomy_mode(kind, cfg.autonomy[kind])
-    return effective_mode(kind, configured, kill_switch=read_kill(conn, cfg).on)
+    mode = effective_mode(kind, configured, kill_switch=read_kill(conn, cfg).on)
+    if mode is Mode.AUTO:
+        mode = bar_mode(kind, mode, gather_evidence(conn, cfg.promotion.bars)[kind])
+    return mode
 
 
 def approver_refusal(user: str | None, cfg: FirstlineConfig, named_logins: bool) -> str | None:

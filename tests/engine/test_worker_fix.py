@@ -16,6 +16,7 @@ from fix_support import (
     TEST_PY,
     FakeCodeHost,
     build_result,
+    clear_bar,
     fix_repo,
     passing_run,
     spec_result,
@@ -89,6 +90,8 @@ class FixWorkerEnv(InvEnv):
 
     def _worker_extra(self) -> dict[str, Any]:
         self.fixes = FixStore(self.conn, clock=self.clock)
+        if self.draft_pr_mode is Mode.AUTO:
+            clear_bar(self.conn, self.clock)
         reader = FakeCodeReader(
             [
                 FakeRepo(

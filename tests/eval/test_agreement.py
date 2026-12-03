@@ -106,3 +106,66 @@ def test_pct_floors() -> None:
     assert pct1_floor(0.8985) == "89.8%"
     assert pct1_floor(0.7225) == "72.2%"
     assert pct1_floor(0.94) == "94.0%"
+
+
+def _pr_row(conn: sqlite3.Connection, key: str, revision: str) -> int:
+    cur = conn.execute(
+        "INSERT INTO outbox (kind, source, key, outcome, payload_json)"
+        " VALUES ('draft_pr', 'fake', ?, 'suggested', json_object('revision', ?))",
+        (key, revision),
+    )
+    assert cur.lastrowid is not None
+    return cur.lastrowid
+
+
+def test_draft_pr_evidence_counts_once_per_ticket_revision() -> None:
+    """A fix_pr resubmission leaves a second reviewable row for the same pull request: both
+    labelled would count the one change twice toward the bar."""
+    conn = open_db(":memory:")
+    store = ReviewStore(conn)
+    first, second = _pr_row(conn, "SUP-1", "r1"), _pr_row(conn, "SUP-1", "r1")
+    store.add(first, "useful", reviewer="maya")
+    store.add(second, "useful", reviewer="maya")
+    other = _pr_row(conn, "SUP-1", "r2")  # another revision is another change
+    store.add(other, "useful", reviewer="maya")
+    ev = gather_evidence(conn, DEFAULT_BARS)[ActionKind.DRAFT_PR]
+    assert (ev.useful, ev.wrong) == (2, 0)
+    # The latest label across the revision's rows wins.
+    store.add(first, "wrong", reviewer="omar")
+    ev = gather_evidence(conn, DEFAULT_BARS)[ActionKind.DRAFT_PR]
+    assert (ev.useful, ev.wrong) == (1, 1)
+
+
+def test_other_kinds_still_count_per_proposal() -> None:
+    conn = open_db(":memory:")
+    store = ReviewStore(conn)
+    for _ in range(2):
+        cur = conn.execute(
+            "INSERT INTO outbox (kind, source, key, outcome, payload_json)"
+            " VALUES ('internal_note', 'fake', 'SUP-1', 'shadowed', '{\"revision\": \"r1\"}')"
+        )
+        assert cur.lastrowid is not None
+        store.add(cur.lastrowid, "useful", reviewer="maya")
+    assert gather_evidence(conn, DEFAULT_BARS)[ActionKind.INTERNAL_NOTE].useful == 2
+
+
+@pytest.mark.parametrize(
+    ("mode", "useful", "expected"),
+    [
+        (Mode.AUTO, 0, Mode.SUGGEST),
+        (Mode.AUTO, 30, Mode.SUGGEST),
+        (Mode.AUTO, 80, Mode.AUTO),
+        (Mode.SUGGEST, 0, Mode.SUGGEST),
+        (Mode.SHADOW, 80, Mode.SHADOW),
+    ],
+)
+def test_draft_pr_acts_at_auto_only_while_the_bar_clears(
+    mode: Mode, useful: int, expected: Mode
+) -> None:
+    from firstline.eval.agreement import bar_mode
+
+    kind = ActionKind.DRAFT_PR
+    assert bar_mode(kind, mode, Evidence(kind, useful, 0, DEFAULT_BARS[kind])) is expected
+    # Other kinds are not touched here (the UI's promotion gate covers them).
+    note = ActionKind.SLACK_MESSAGE
+    assert bar_mode(note, Mode.AUTO, Evidence(note, 0, 0, 0.85)) is Mode.AUTO

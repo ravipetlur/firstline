@@ -1001,8 +1001,8 @@ def test_build_test_runs_are_redacted_when_stored() -> None:
 
 def test_auto_moved_to_suggest_before_a_deferred_pr_opens_by_a_click() -> None:
     # Built in auto over the daily cap, so a fix_pr job waits for the next day. The mode
-    # moves to suggest first: that job leaves a fresh suggested row (the spec still points at
-    # its refused_cap row). An approver's click on the new row (the UI command) opens the PR.
+    # moves to suggest first: that job leaves a fresh suggested row, which becomes the spec's
+    # row (the one the inbox shows). An approver's click on it (the UI command) opens the PR.
     from pathlib import Path
 
     from firstline.autonomy import ActionKind
@@ -1027,7 +1027,7 @@ def test_auto_moved_to_suggest_before_a_deferred_pr_opens_by_a_click() -> None:
         ("fix_build", "refused_cap"),
         ("fix_pr", "suggested"),
     ]
-    assert (env.spec().status, env.spec().outbox_id) == (FixStatus.BUILT, capped["id"])
+    assert (env.spec().status, env.spec().outbox_id) == (FixStatus.BUILT, mine[1]["id"])
     assert env.host.opened == []
 
     approve_draft_pr(env.conn, cfg, outbox_id=mine[1]["id"], user=APPROVER, clock=env.clock)

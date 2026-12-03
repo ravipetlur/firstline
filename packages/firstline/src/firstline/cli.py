@@ -38,6 +38,7 @@ from firstline.config import (
 )
 from firstline.connectors.base import SOURCES_WITHOUT_INTERNAL_NOTES
 from firstline.engine.worker import FIX_STAGES, STAGES
+from firstline.eval.agreement import Evidence, bar_for, bar_mode, gather_evidence, pct, pct1_floor
 from firstline.lanes.base import ContextPack
 from firstline.lanes.rules import RuleSet
 from firstline.llm.pricing import Pricing
@@ -145,6 +146,8 @@ def doctor(
     stuck: list[str] = []
     overrides: dict[ActionKind, Mode] = {}
     invalid_overrides: set[ActionKind] = set()
+    bars = cfg.promotion.bars
+    pr_evidence = Evidence(ActionKind.DRAFT_PR, 0, 0, bar_for(bars, ActionKind.DRAFT_PR))
     if not cfg.store_path.exists():
         typer.echo(f"database: {cfg.store_path} (not created yet)")
     else:
@@ -154,6 +157,7 @@ def doctor(
                 version = conn.execute("SELECT MAX(version) AS v FROM schema_version").fetchone()
                 typer.echo(f"database: {cfg.store_path} (schema version {version['v']})")
                 db_kill = SettingsStore(conn).kill_switch()
+                pr_evidence = gather_evidence(conn, bars)[ActionKind.DRAFT_PR]
                 for k in ActionKind:
                     try:
                         found = SettingsStore(conn).autonomy_override(k)
@@ -197,7 +201,17 @@ def doctor(
             shown, base = "invalid", min(configured, Mode.SHADOW)
         elif kind in overrides:
             shown, base = overrides[kind].value, overrides[kind]
-        eff = effective[kind] = effective_mode(kind, base, kill_switch=kill)
+        eff = effective_mode(kind, base, kill_switch=kill)
+        if kind is ActionKind.DRAFT_PR and eff is Mode.AUTO and not pr_evidence.clears_bar:
+            # Writeback acts at auto only while the bar clears: below it, as suggest.
+            ev = pr_evidence
+            errors.append(
+                f"fix: draft_pr is auto but below the agreement bar ({ev.reviews} reviews,"
+                f" lower bound {pct1_floor(ev.lower_bound)}, bar {pct(ev.bar)}):"
+                " it will act as suggest"
+            )
+            eff = bar_mode(kind, eff, ev)
+        effective[kind] = eff
         typer.echo(f"  {kind.value:<20}{configured.value:<12}{shown:<10}{eff.value}")
 
     llm = cfg.llm

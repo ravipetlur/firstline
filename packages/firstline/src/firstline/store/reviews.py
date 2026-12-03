@@ -78,10 +78,16 @@ class ReviewStore:
         return cur.lastrowid
 
     def counts_by_kind(self) -> dict[str, LabelCounts]:
-        """Counts of the latest label per proposal, grouped by proposal kind."""
+        """Counts of the latest label per proposal, grouped by proposal kind. A `draft_pr`
+        proposal is its ticket revision's pull request: rows a resubmission left for the same
+        (source, key, revision) count once, with the latest label among them."""
         rows = self._conn.execute(
             "SELECT kind, SUM(label='useful') AS useful, SUM(label='wrong') AS wrong"
-            " FROM reviews WHERE id IN (SELECT MAX(id) FROM reviews GROUP BY outbox_id)"
+            " FROM reviews WHERE id IN (SELECT MAX(v.id) FROM reviews v"
+            " LEFT JOIN outbox o ON o.id = v.outbox_id GROUP BY CASE"
+            " WHEN v.kind = 'draft_pr' AND json_extract(o.payload_json, '$.revision') IS NOT NULL"
+            " THEN json_array(o.source, o.key, json_extract(o.payload_json, '$.revision'))"
+            " ELSE json_array(v.outbox_id) END)"
             " GROUP BY kind"
         ).fetchall()
         return {

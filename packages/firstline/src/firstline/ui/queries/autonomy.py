@@ -8,7 +8,7 @@ from typing import Literal
 
 from firstline.autonomy import MODE_CAPS, ActionKind, Mode
 from firstline.config import FirstlineConfig
-from firstline.eval.agreement import Evidence, gather_evidence, promotion_blocker
+from firstline.eval.agreement import Evidence, bar_mode, gather_evidence, promotion_blocker
 from firstline.store.settings import SettingsStore, autonomy_key
 from firstline.ui.kinds import kind_description, kind_label
 
@@ -37,7 +37,8 @@ class AutonomyRow:
 
 def autonomy_rows(conn: sqlite3.Connection, cfg: FirstlineConfig) -> list[AutonomyRow]:
     """Rows in `ActionKind` order. `configured` is what Writeback reads (settings beat config);
-    `effective` also applies the cap, not the kill switch (the page shows that separately)."""
+    `effective` also applies the cap and, for `draft_pr`, the bar (`auto` below it acts as
+    `suggest`), not the kill switch (the page shows that separately)."""
     settings = SettingsStore(conn)
     evidence = gather_evidence(conn, cfg.promotion.bars)
     rows: list[AutonomyRow] = []
@@ -60,7 +61,9 @@ def autonomy_rows(conn: sqlite3.Connection, cfg: FirstlineConfig) -> list[Autono
                 description=kind_description(kind),
                 configured=configured,
                 config_default=default,
-                effective=min(configured, cap) if cap is not None else configured,
+                effective=bar_mode(
+                    kind, min(configured, cap) if cap is not None else configured, ev
+                ),
                 cap=cap,
                 source=source,
                 changed_by=changed_by,

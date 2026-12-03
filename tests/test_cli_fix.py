@@ -464,3 +464,19 @@ def test_doctor_fix_mirror_on_a_local_path_is_not_compared(
     assert (
         "fix: repo acme-api: mirror url is a local path; check it is a copy of acme/acme-api"
     ) in out
+
+
+def test_doctor_fix_draft_pr_auto_below_the_bar_is_an_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _patch_sdk(monkeypatch)
+    _patch_runner(monkeypatch, StubRunner())
+    cfg = _config(tmp_path, draft_pr="auto")
+    code, out = _invoke("doctor", "--config", str(cfg), "--offline", **{FORK_TOKEN: "ghp-test"})
+    assert code == 1, out
+    assert (
+        "error: fix: draft_pr is auto but below the agreement bar"
+        " (0 reviews, lower bound 0.0%, bar 95%): it will act as suggest"
+    ) in out
+    assert "fix: draft_pr is suggest (an approver opens each draft pull request" in out
+    assert "  draft_pr            auto        -         suggest" in out

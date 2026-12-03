@@ -261,7 +261,10 @@ files, Firstline picks it up. No label or button is needed. It goes in three ste
 
 `draft_pr` starts in `shadow`: the spec and the built change are stored and shown, and no PR
 opens. In `suggest`, an approver clicks "Open draft PR" on each built change. `auto` still
-needs reviewers to agree with it often enough (the bar is `promotion.bars.draft_pr`).
+needs reviewers to agree with it often enough (the bar is `promotion.bars.draft_pr`), however
+it was set: while the bar does not clear, `auto` acts as `suggest`, and `firstline doctor`
+reports a `draft_pr: auto` below the bar as an error. Each built change counts once toward the
+bar, however many times it was proposed.
 
 **Two processes.** Builds take minutes, so run the fix lane in its own process, next to the
 main loop:

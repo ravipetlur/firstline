@@ -593,6 +593,7 @@ def build_app(
             fix_repos=fix.fix_repos if fix is not None else None,
             fixes=FixStore(wb_conn) if fix is not None else None,
             approvers=frozenset(fix_cfg.approvers) if fix is not None else frozenset(),
+            bars=cfg.promotion.bars,
         )
         worker.writeback = writeback
         intake = [
