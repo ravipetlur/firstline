@@ -1118,6 +1118,20 @@ def test_timeline_built_change_expired(
     text = text_of(make_client(empty_db).get(f"/tickets/fake/{KEY}").text)
     assert "Expired" in text
     assert "The built change was not opened in time" in text
+    assert "Approved by maya" in text  # the approval it carried is kept
+    assert text.index("Approved by maya") < text.index("Expired")
+
+
+def test_timeline_withdrawn_built_change_keeps_its_approval(
+    empty_db: Path, make_client: MakeClient, cfg: FirstlineConfig
+) -> None:
+    spec_id, _ = seed_built(empty_db)
+    conn = connect(empty_db)
+    FixStore(conn, clock=lambda: _parse(_at(50))).withdraw(spec_id, "maya")
+    conn.close()
+    text = text_of(make_client(empty_db).get(f"/tickets/fake/{KEY}").text)
+    assert "Approved by maya" in text and "Withdrawn by maya" in text
+    assert text.index("Approved by maya") < text.index("Withdrawn by maya")
 
 
 # -- one reviewable row per fix ---------------------------------------------------------------

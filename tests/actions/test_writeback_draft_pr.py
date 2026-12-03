@@ -704,23 +704,72 @@ def test_draft_pr_auto_uses_the_configured_bar() -> None:
     assert env.wb.submit(env.proposal(), job=env.job()) == WriteOutcome.WRITTEN
 
 
-def test_draft_pr_fresh_suggestion_from_a_resubmission_becomes_the_specs_row() -> None:
-    """A resubmission that is not an approved one (its approver was removed, or the mode
-    moved from auto to suggest) leaves a new suggested row: that row is now the one to click,
-    and the only one the inbox shows for the fix."""
-    env = Env(Mode.SUGGEST, approvers=frozenset({"omar"}))
-    old = _suggest_then_approve(env, "maya")
-    out = env.wb.submit(env.proposal(suggested_outbox_id=str(old)), job=env.job("fix_pr"))
+def test_draft_pr_fresh_suggestion_replaces_an_unapproved_row() -> None:
+    """A resubmission that is not an approved one (the mode moved from auto to suggest after
+    the cap refused it) leaves a new suggested row: that row is now the one to click, and the
+    only one the inbox shows for the fix."""
+    env = Env(Mode.SUGGEST)
+    capped = int(
+        env.conn.execute(
+            "INSERT INTO outbox (kind, source, key, stage, outcome, payload_json)"
+            " VALUES ('draft_pr', 'fake', ?, 'fix_build', 'refused_cap', ?)",
+            (KEY, env.proposal(stage="fix_build").model_dump_json()),
+        ).lastrowid
+        or 0
+    )
+    env.fixes.set_outbox(env.spec().id, capped)
+    out = env.wb.submit(env.proposal(suggested_outbox_id=str(capped)), job=env.job("fix_pr"))
     assert out == WriteOutcome.SUGGESTED
     new = int(env.outbox()[-1]["id"])
-    assert new != old
+    assert new != capped
     assert env.spec().outbox_id == new
-    env.conn.execute("DELETE FROM jobs WHERE stage='fix_pr'")
-    env.fixes.approve_pr(new, "omar", env.queue)
-    env.conn.execute("DELETE FROM jobs WHERE stage='fix_pr'")
-    out = env.wb.submit(env.proposal(suggested_outbox_id=str(new)), job=env.job("fix_pr"))
+
+
+def test_draft_pr_approved_row_keeps_the_link_for_a_new_click() -> None:
+    """The approver on the row was removed: the resubmission is a fresh suggestion, but the
+    spec stays on the approved row, which a current approver clicks again."""
+    env = Env(Mode.SUGGEST, approvers=frozenset({"omar"}))
+    old = _suggest_then_approve(env, "maya")
+    job = env.job("fix_pr")
+    out = env.wb.submit(env.proposal(suggested_outbox_id=str(old)), job=job)
+    assert out == WriteOutcome.SUGGESTED
+    assert env.spec().outbox_id == old
+    env.queue.ack(job)
+    env.fixes.approve_pr(old, "omar", env.queue)  # the re-click re-arms the finished job
+    out = env.wb.submit(env.proposal(suggested_outbox_id=str(old)), job=env.job("fix_pr"))
     assert out == WriteOutcome.WRITTEN
     assert env.spec().status is FixStatus.OPENED
+
+
+def test_draft_pr_kill_switch_during_the_pr_job_keeps_the_approved_click() -> None:
+    """The kill switch was on when the fix_pr job ran (shadowed). Once it is off, the
+    approved row can be clicked again and the PR opens: the paid build is not stranded."""
+    env = Env(Mode.SUGGEST)
+    oid = _suggest_then_approve(env)
+    env.settings.set_kill_switch(True, actor="test")
+    job = env.job("fix_pr")
+    out = env.wb.submit(env.proposal(suggested_outbox_id=str(oid)), job=job)
+    assert out == WriteOutcome.SHADOWED
+    assert env.spec().outbox_id == oid
+    assert env.host.opened == []
+    env.queue.ack(job)
+    env.settings.set_kill_switch(False, actor="test")
+    env.fixes.approve_pr(oid, "maya", env.queue)  # the re-click
+    out = env.wb.submit(env.proposal(suggested_outbox_id=str(oid)), job=env.job("fix_pr"))
+    assert out == WriteOutcome.WRITTEN
+    assert len(env.host.opened) == 1
+    assert env.spec().status is FixStatus.OPENED
+
+
+@pytest.mark.parametrize("outcome", ["uncertain", "posting"])
+def test_draft_pr_never_relinks_away_from_a_row_that_may_have_opened_it(outcome: str) -> None:
+    """Only find_pr (a write attempt) settles a row that may have reached the host."""
+    env = Env(Mode.SUGGEST)
+    maybe = _unsettled(env, outcome, NOW - timedelta(minutes=30))
+    env.fixes.set_outbox(env.spec().id, maybe)
+    out = env.wb.submit(env.proposal(suggested_outbox_id=str(maybe)), job=env.job("fix_pr"))
+    assert out == WriteOutcome.SUGGESTED
+    assert env.spec().outbox_id == maybe
 
 
 def test_draft_pr_refused_resubmission_keeps_the_specs_row() -> None:

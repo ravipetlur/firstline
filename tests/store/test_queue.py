@@ -1,3 +1,4 @@
+import json
 import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -325,19 +326,57 @@ def test_fail_runs_on_dead_only_when_the_job_dies() -> None:
     assert len(seen) == 1
 
 
-def test_fail_rolls_back_the_dead_letter_when_the_hook_fails() -> None:
+def _broken_hook(conn: Any) -> Any:
+    """A dead-letter hook that writes, then fails (its write must not survive)."""
+
+    def hook(job: Any) -> None:
+        conn.execute("INSERT INTO settings (key, value, updated_at) VALUES ('hook', 'x', 't')")
+        raise RuntimeError("disk full near jane.doe@acme.example")
+
+    return hook
+
+
+def _hook_failures(conn: Any) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT actor, detail_json FROM audit WHERE event='queue.on_dead_failed' ORDER BY id"
+    ).fetchall()
+    return [{"actor": r["actor"], **json.loads(r["detail_json"])} for r in rows]
+
+
+def test_a_failing_hook_never_stops_the_dead_letter() -> None:
+    """A hook that raises is logged and audited (its type only); the job dies all the same
+    and the hook's own writes are rolled back."""
     q, _ = make()
+    conn = q._conn  # pyright: ignore[reportPrivateUsage]
     q.enqueue("jira", "ACME-1", "r1", stage="fix_build")
     job = q.claim("w")
     assert job is not None
+    assert q.fail(job, "bad", retryable=False, on_dead=_broken_hook(conn)) is True
+    assert conn.execute("SELECT state FROM jobs").fetchone()["state"] == "dead"
+    assert conn.execute("SELECT COUNT(*) FROM settings WHERE key='hook'").fetchone()[0] == 0
+    assert _hook_failures(conn) == [
+        {"actor": "queue", "error": "RuntimeError", "job_id": job.id, "stage": "fix_build"}
+    ]
+    assert "jane.doe" not in json.dumps(_hook_failures(conn))
 
-    def broken(job: Any) -> None:
-        raise RuntimeError("disk full")
 
-    with pytest.raises(RuntimeError):
-        q.fail(job, "bad", retryable=False, on_dead=broken)
-    row = q._conn.execute("SELECT state FROM jobs").fetchone()  # pyright: ignore[reportPrivateUsage]
-    assert row["state"] == "leased"
+def test_a_failing_hook_never_stops_the_claim() -> None:
+    """A persistent hook failure at claim time must not roll the claim back on every pass
+    (no job could ever be claimed again)."""
+    q, clock = make(max_attempts=1)
+    conn = q._conn  # pyright: ignore[reportPrivateUsage]
+    q.enqueue("jira", "ACME-1", "r1", stage="fix_build")
+    assert q.claim("w", lease_seconds=10) is not None
+    q.enqueue("jira", "ACME-2", "r1", stage="triage")
+    clock.advance(11)
+    hook = _broken_hook(conn)
+    claimed = q.claim("w", on_dead=hook)
+    assert claimed is not None and claimed.key == "ACME-2"
+    states = dict(conn.execute("SELECT key, state FROM jobs").fetchall())
+    assert states == {"ACME-1": "dead", "ACME-2": "leased"}
+    assert [f["job_id"] for f in _hook_failures(conn)] == [1]
+    assert q.claim("w", on_dead=hook) is None  # the dead job is not dead-lettered again
+    assert len(_hook_failures(conn)) == 1
 
 
 def test_claim_runs_on_dead_for_each_lease_it_dead_letters() -> None:

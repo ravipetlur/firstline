@@ -10,19 +10,26 @@ attempts, and a drain returns when only such jobs are left.
 
 Whoever dead-letters a job (`fail`, or `claim` for a lease that expired at its last attempt)
 may pass `on_dead`: it runs inside the same transaction, once per job that died, so what the
-caller records about a dead job (the fix lane fails its spec) commits with the dead-letter or
-not at all.
+caller records about a dead job (the fix lane fails its spec) commits with the dead-letter. A
+hook that raises an `Exception` is rolled back to a savepoint, logged and audited
+(`queue.on_dead_failed`, the error's type only): the dead-letter still commits, so a broken
+hook can never stop the queue from claiming. Anything else (the process dying) rolls the
+whole transaction back.
 """
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from firstline.clock import utcnow
+from firstline.store.audit import audit
 from firstline.store.db import iso, transaction
+
+log = logging.getLogger(__name__)
 
 
 def _iso_aware(dt: datetime) -> str:
@@ -127,7 +134,7 @@ class JobQueue:
             ).fetchall()
             if on_dead is not None:
                 for r in dead:
-                    on_dead(_job(r))
+                    self._on_dead(on_dead, _job(r))
             capped = ""
             capped_args: list[object] = []
             for stage, limit in (stage_limits or {}).items():
@@ -172,8 +179,29 @@ class JobQueue:
                 (1 if retryable else 0, self._max_attempts, error, job.id, job.fence),
             ).fetchone()
             if row is not None and row["state"] == "dead" and on_dead is not None:
-                on_dead(job)
+                self._on_dead(on_dead, job)
         return row is not None
+
+    def _on_dead(self, on_dead: OnDead, job: Job) -> None:
+        """Run the hook inside the open transaction, behind a savepoint: its failure undoes
+        only its own writes and is recorded (type name only: messages can carry ticket
+        text), and the dead-letter commits all the same."""
+        self._conn.execute("SAVEPOINT on_dead")
+        try:
+            on_dead(job)
+        except Exception as exc:
+            self._conn.execute("ROLLBACK TO on_dead")
+            self._conn.execute("RELEASE on_dead")
+            log.error("dead-letter hook failed for job %s (%s)", job.id, type(exc).__name__)
+            audit(
+                self._conn,
+                actor="queue",
+                event="queue.on_dead_failed",
+                detail={"job_id": job.id, "stage": job.stage, "error": type(exc).__name__},
+                clock=self._clock,
+            )
+            return
+        self._conn.execute("RELEASE on_dead")
 
     def defer(self, job: Job, until: datetime, reason: str) -> bool:
         """Queue the job again, not claimable before `until`, giving back the attempt its claim

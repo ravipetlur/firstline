@@ -500,3 +500,38 @@ def test_withdrawn_is_in_the_status_check() -> None:
     conn.execute("UPDATE fix_specs SET status='withdrawn' WHERE id=?", (sid,))
     row = store.get(sid)
     assert row is not None and row.status is FixStatus.WITHDRAWN
+
+
+@pytest.mark.parametrize("status", [FixStatus.APPROVED, FixStatus.BUILDING, FixStatus.BUILT])
+def test_withdraw_refused_while_the_build_job_holds_a_live_lease(status: FixStatus) -> None:
+    """In auto the fix_build job itself moves the spec to built and opens the PR under its
+    own lease: a withdrawal then would leave an open PR with no blocking spec."""
+    conn, store, queue = _store()
+    sid = _add(store, status)
+    queue.enqueue("jira", "ACME-1", "r1", stage="fix_build")
+    assert queue.claim("w1", lease_seconds=900) is not None
+    with pytest.raises(FixStateError, match="build is running"):
+        store.withdraw(sid, "maya")
+    row = store.get(sid)
+    assert row is not None and row.status is status
+    assert _audits(conn, "fix.withdrawn") == []
+
+
+def _unsettled_row(conn: sqlite3.Connection, outcome: str) -> None:
+    """Another draft_pr row of the spec's revision that may have reached the host."""
+    conn.execute(
+        "INSERT INTO outbox (kind, source, key, outcome, payload_json, created_at, updated_at)"
+        " VALUES ('draft_pr', 'jira', 'ACME-1', ?, json_object('revision', 'r1'), ?, ?)",
+        (outcome, iso(NOW), iso(NOW)),
+    )
+
+
+@pytest.mark.parametrize("outcome", ["uncertain", "posting"])
+def test_expire_built_keeps_a_change_whose_pr_may_exist(outcome: str) -> None:
+    conn, store, _ = _store()
+    sid, _ = _built_with_row(conn, store, "suggested")
+    _unsettled_row(conn, outcome)
+    late = FixStore(conn, clock=lambda: NOW + timedelta(days=30))
+    assert late.expire_built(timedelta(days=7)) == 0
+    row = store.get(sid)
+    assert row is not None and row.status is FixStatus.BUILT

@@ -1122,3 +1122,29 @@ def test_lease_lost_while_preparing_defers_and_releases(monkeypatch: pytest.Monk
     assert [r["status"] for r in env.ledger_rows(run_id)] == ["released"]
     assert env.spec().status is FixStatus.APPROVED
     assert env.build_agent.build_requests == []
+
+
+def test_withdraw_refused_while_the_build_opens_its_pr(monkeypatch: pytest.MonkeyPatch) -> None:
+    """In auto the build moves the spec to built and opens the PR under its own lease. A
+    withdrawal in between is refused: the PR opens and the spec is opened, never an open PR
+    behind a withdrawn (non-blocking) spec."""
+    from firstline.store.fixes import FixStateError
+
+    env = BuildEnv(draft_pr_mode=Mode.AUTO)
+    real = env.host.open_draft_pr
+    refused: list[str] = []
+
+    def open_while_someone_withdraws(draft: Any) -> Any:
+        assert env.spec().status is FixStatus.BUILT
+        try:
+            env.fixes.withdraw(env.spec().id, APPROVER)
+        except FixStateError as exc:
+            refused.append(str(exc))
+        return real(draft)
+
+    monkeypatch.setattr(env.host, "open_draft_pr", open_while_someone_withdraws)
+    env.run_build()
+    assert refused and "build is running" in refused[0]
+    assert len(env.host.opened) == 1
+    assert env.spec().status is FixStatus.OPENED
+    assert env.fixes.blocking("fake", KEY) is not None

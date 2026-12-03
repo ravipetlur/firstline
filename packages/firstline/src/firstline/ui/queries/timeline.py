@@ -49,7 +49,9 @@ TICKET_LIMIT = 200
 
 _LANE_ORDER = {"triage": 0, "assist": 1}
 _STAGE_ORDER = {"triage": 0, "investigate": 1, "fix_spec": 2, "fix_build": 3, "fix_pr": 4}
-_DECIDED = frozenset({"approved", "building", "built", "failed", "opened"})
+# Statuses that carried an approval when `decided_by` is set (a pending spec that expired
+# has none; a withdrawn one reads as the status it left, from `fix_withdrawals`).
+_DECIDED = frozenset({"approved", "building", "built", "failed", "opened", "expired"})
 _WITHDRAWABLE = tuple(sorted(status.value for status in WITHDRAWABLE))
 _PR_SCHEMES = ("https://",)
 

@@ -371,11 +371,9 @@ class Writeback:
                 if (
                     proposal.kind == ActionKind.DRAFT_PR
                     and "suggested_outbox_id" in proposal.payload
-                    and outcome in (WriteOutcome.SHADOWED, WriteOutcome.SUGGESTED)
+                    and outcome == WriteOutcome.SUGGESTED
                 ):
-                    # A fresh suggestion replaces the old one: the spec points at this row,
-                    # the one an approver clicks now (and the only one the inbox shows).
-                    self._link_spec(row_id, proposal)
+                    self._relink_fresh_suggestion(row_id, proposal)
                 return self._done(row_id, proposal, outcome)
 
         try:
@@ -470,6 +468,24 @@ class Writeback:
             return True
         log.error("could not link fix spec %s to outbox row %s", spec.id, row_id)
         return False
+
+    def _relink_fresh_suggestion(self, row_id: int, proposal: ActionProposal) -> None:
+        """A resubmission left a fresh `suggested` row: point the built spec at it (the row an
+        approver clicks now, and the only one the inbox shows) unless its current row must
+        keep the link: one holding an approval (a new click there re-arms it), or one that
+        may have reached the host (`uncertain`, `posting`: only `find_pr` settles those)."""
+        if self._fixes is None:
+            return
+        spec = self._fixes.for_revision(proposal.source, proposal.key, proposal.revision)
+        if spec is None or spec.status is not FixStatus.BUILT:
+            return
+        if spec.outbox_id is not None:
+            if self._fixes.pr_approver(spec.outbox_id) is not None:
+                return
+            if self._row_outcome(spec.outbox_id) in ("uncertain", "posting"):
+                return
+        if not self._fixes.set_outbox(spec.id, row_id):
+            log.error("could not link fix spec %s to outbox row %s", spec.id, row_id)
 
     def _draft_pr_bar(self, mode: Mode) -> Mode:
         """`auto` for `draft_pr` only while its agreement bar clears now (the Wilson check the

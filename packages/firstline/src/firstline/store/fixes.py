@@ -270,8 +270,10 @@ class FixStore:
     def expire_built(self, ttl: timedelta) -> int:
         """Expire built changes nobody opened within `ttl`: the spec's `draft_pr` row was
         never sent (shadow, off) or waits for a click (suggest), and no `fix_pr` job is
-        queued or running. The clock starts at the later of the spec's last change and the
-        last "Open draft PR" click (a click whose job ended unopened restarts it)."""
+        queued or running, and no `draft_pr` row of the revision may have reached the host
+        (`uncertain`, `posting`: only a write attempt's `find_pr` settles those). The clock
+        starts at the later of the spec's last change and the last "Open draft PR" click (a
+        click whose job ended unopened restarts it)."""
         now = iso(self._clock())
         cutoff = iso(self._clock() - ttl)
         marks = ",".join("?" for _ in UNOPENED_OUTCOMES)
@@ -285,6 +287,10 @@ class FixStore:
                 " AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.source = f.source"
                 "   AND j.key = f.key AND j.revision = f.revision AND j.stage = 'fix_pr'"
                 "   AND j.state IN ('queued', 'leased'))"
+                " AND NOT EXISTS (SELECT 1 FROM outbox u WHERE u.kind = 'draft_pr'"
+                "   AND u.source = f.source AND u.key = f.key"
+                "   AND json_extract(u.payload_json, '$.revision') = f.revision"
+                "   AND u.outcome IN ('uncertain', 'posting'))"
                 ") AND status='built' RETURNING id",
                 (now, *UNOPENED_OUTCOMES, cutoff),
             ).fetchall()
@@ -317,9 +323,10 @@ class FixStore:
     ) -> FixStatus:
         """An approver withdraws a spec that cannot or should not go on: any blocking status
         but `opened` becomes `withdrawn` (not blocking), recorded in `fix_withdrawals` (with
-        the optional `reason`) and audited as `fix.withdrawn`. Refused while the build runs
-        (its `fix_build` job holds a live lease) or while a pull request may be opening (a
-        live `fix_pr` lease). Returns the status the spec left."""
+        the optional `reason`) and audited as `fix.withdrawn`. Refused, whatever the status,
+        while the revision's `fix_build` job holds a live lease (it builds, and in auto it
+        opens the PR itself under that lease) or its `fix_pr` job does (a pull request may be
+        opening). Returns the status the spec left."""
         with transaction(self._conn):
             row = self._conn.execute(
                 "SELECT id, source, key, revision, status FROM fix_specs WHERE id=?", (spec_id,)
@@ -329,9 +336,9 @@ class FixStore:
             status = FixStatus(row["status"])
             if status not in WITHDRAWABLE:
                 raise FixStateError(f"a spec that is {status.value} cannot be withdrawn")
-            if status is FixStatus.BUILDING and self._live_job(row, "fix_build"):
+            if self._live_job(row, "fix_build"):
                 raise FixStateError("the build is running; withdraw it once it ends")
-            if status is FixStatus.BUILT and self._live_job(row, "fix_pr"):
+            if self._live_job(row, "fix_pr"):
                 raise FixStateError("the pull request is being opened")
             now = iso(self._clock())
             cur = self._conn.execute(
