@@ -16,6 +16,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Mapping
 from decimal import Decimal
@@ -1191,12 +1192,16 @@ def test_spec_user_message_contains_finding_and_escaped_ticket(tmp_path: Path) -
 
 
 def test_build_user_message_has_no_ticket_text(tmp_path: Path) -> None:
+    # The spec run for this case saw the sentinel in its ticket; the build request for the
+    # same case is made from the approved spec and the evidence only.
     spec_req = _spec_request(tmp_path, case_text=safe_json({"title": _SENTINEL}))
-    assert _SENTINEL in spec_req.case_text
-    # The build request has no field that could carry the ticket.
-    fields = {f.name for f in dataclasses.fields(BuildRequest)}
-    assert not fields & {"case_text", "triage_summary", "finding_text"}
-    message = build_user_message(_build_request(tmp_path))
+    build_req = _build_request(tmp_path)
+    assert spec_req.case_key == build_req.case_key
+    # The build request has no field that could carry the ticket, and none that does.
+    fields = dataclasses.fields(BuildRequest)
+    assert not {f.name for f in fields} & {"case_text", "triage_summary", "finding_text"}
+    assert not any(_SENTINEL in str(getattr(build_req, f.name)) for f in fields)
+    message = build_user_message(build_req)
     assert _SENTINEL not in message
     assert "<ticket>" not in message and _TRIAGE not in message
     for tag, text in (("spec", _SPEC_TEXT), ("evidence", _EVIDENCE_TEXT)):
@@ -1238,6 +1243,98 @@ def test_fix_tool_handler_runs_off_loop() -> None:
     result, ticks = asyncio.run(main())
     assert result == {"content": [{"type": "text", "text": "exit=0 duration=1s"}]}
     assert ticks >= 10
+
+
+class _Overlap(_FixTools):
+    """Fix tools that record how many calls run at once; each call blocks for `hold` s."""
+
+    def __init__(self, hold: float) -> None:
+        super().__init__()
+        self._hold = hold
+        self._count = threading.Lock()
+        self.active = 0
+        self.most = 0
+        self.started: list[str] = []
+
+    def _work(self, name: str) -> str:
+        with self._count:
+            self.started.append(name)
+            self.active += 1
+            self.most = max(self.most, self.active)
+        time.sleep(self._hold)
+        with self._count:
+            self.active -= 1
+        return f"{name} done"
+
+    def edit_file(self, path: str, old_text: str, new_text: str) -> str:
+        return self._work("edit_file")
+
+    def create_file(self, path: str, content: str) -> str:
+        return self._work("create_file")
+
+    def run_tests(self) -> str:
+        return self._work("run_tests")
+
+    def view_diff(self) -> str:
+        return self._work("view_diff")
+
+
+def test_fix_tool_calls_never_overlap_and_keep_the_loop_free() -> None:
+    """The CLI may send tool calls in parallel: they run one at a time, still off the loop."""
+    tools = _Overlap(hold=0.3)
+    defs = {t.name: t for t in fix_mcp_tools(tools, Redactor("c", b"k"), 20000)}
+
+    async def main() -> tuple[list[dict[str, Any]], int]:
+        ticks = 0
+
+        async def ticker() -> None:
+            nonlocal ticks
+            while True:
+                await asyncio.sleep(0.05)
+                ticks += 1
+
+        task = asyncio.create_task(ticker())
+        results = await asyncio.gather(
+            defs["edit_file"].handler({"path": "src/a.py", "old_text": "a", "new_text": "b"}),
+            defs["create_file"].handler({"path": "src/b.py", "content": "x\n"}),
+            defs["run_tests"].handler({}),
+            defs["view_diff"].handler({}),
+        )
+        task.cancel()
+        return list(results), ticks
+
+    results, ticks = asyncio.run(main())
+    assert tools.most == 1
+    assert sorted(tools.started) == ["create_file", "edit_file", "run_tests", "view_diff"]
+    assert [r["content"][0]["text"] for r in results] == [
+        "edit_file done",
+        "create_file done",
+        "run_tests done",
+        "view_diff done",
+    ]
+    assert ticks >= 15  # four calls of 0.3 s each, one after another, with the loop free
+
+
+def test_cancelled_queued_fix_tool_call_never_starts() -> None:
+    """A call cancelled while it waits for its turn never reaches the tools."""
+    tools = _Overlap(hold=0.3)
+    defs = {t.name: t for t in fix_mcp_tools(tools, Redactor("c", b"k"), 20000)}
+
+    async def main() -> dict[str, Any]:
+        first = asyncio.create_task(defs["run_tests"].handler({}))
+        await asyncio.sleep(0.05)  # the test run holds the turn, on its worker thread
+        queued = asyncio.create_task(
+            defs["edit_file"].handler({"path": "src/a.py", "old_text": "a", "new_text": "b"})
+        )
+        await asyncio.sleep(0.05)
+        queued.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await queued
+        return await first
+
+    result = asyncio.run(main())
+    assert result == {"content": [{"type": "text", "text": "run_tests done"}]}
+    assert tools.started == ["run_tests"]
 
 
 def test_fix_mcp_tools_wrap_fix_tools() -> None:

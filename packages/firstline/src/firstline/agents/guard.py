@@ -247,7 +247,7 @@ class ToolGuard:
         if not resolved.is_dir():
             raise ValueError(f"snapshot root is not a directory: {root}")
         self._root = resolved
-        self.profile = profile
+        self._profile = profile
         self._allowed = ALLOWED_BUILTINS | frozenset(profile.mcp_args)
         self._arg_keys: Mapping[str, frozenset[str]] = {**_BUILTIN_ARGS, **profile.mcp_args}
         self._limits = limits
@@ -260,6 +260,11 @@ class ToolGuard:
         self._pending_ids: dict[str, int] = {}  # tool_use_id -> record index
         self.records: list[ToolCallRecord] = []
         self.aborted = False
+
+    @property
+    def profile(self) -> ToolProfile:
+        """The profile this guard enforces (fixed for the guard's life)."""
+        return self._profile
 
     # --- PreToolUse ----------------------------------------------------------------------
 
@@ -309,7 +314,7 @@ class ToolGuard:
             if key not in self._arg_keys[tool]:
                 raise _Denied(f"unexpected argument {_clip(key)!r} for {tool}")
         str_args = cast(Mapping[str, object], args)
-        for field in self.profile.name_args.get(tool, ()):
+        for field in self._profile.name_args.get(tool, ()):
             value = str_args.get(field)
             if not (isinstance(value, str) and _NAME.fullmatch(value) and ".." not in value):
                 raise _Denied(
@@ -341,14 +346,14 @@ class ToolGuard:
     def _check_paths(self, tool: str, args: Mapping[str, object], shape: dict[str, str]) -> None:
         base = self._root
         search_path = args.get("path")
-        writes = tool in self.profile.write_paths
+        writes = tool in self._profile.write_paths
         if search_path is None and writes:
             raise _Denied("path: required")
         if search_path is None or (search_path == "" and tool in _SEARCH_TOOLS):
             if tool in _SEARCH_TOOLS:
                 shape["path"] = DEFAULT_PATH_SHAPE  # tool's cwd, which is the snapshot root
         else:
-            if tool in self.profile.relative_paths and isinstance(search_path, str):
+            if tool in self._profile.relative_paths and isinstance(search_path, str):
                 forms = (search_path, unicodedata.normalize("NFKC", search_path))
                 if any(PurePosixPath(form).is_absolute() for form in forms):
                     raise _Denied("path: must be a relative path")

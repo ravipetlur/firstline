@@ -164,6 +164,15 @@ def test_investigate_profile_unchanged(root: Path) -> None:
     assert _guard(root).pre(_CHANGES, {"repo": "acme-api", "path": "src\\app.py"}).allow
 
 
+def test_guard_profile_is_read_only(root: Path) -> None:
+    guard = _profile_guard(root, BUILD_PROFILE)
+    assert guard.profile is BUILD_PROFILE
+    with pytest.raises(AttributeError):
+        guard.profile = INVESTIGATE_PROFILE  # type: ignore[misc]
+    assert guard.profile is BUILD_PROFILE
+    assert not guard.pre("mcp__firstline__kb_search", {"query": "x"}).allow
+
+
 def test_build_profile_allows_edit_tools_only_there(root: Path) -> None:
     assert BUILD_PROFILE.name == "build"
     assert dict(BUILD_PROFILE.mcp_args) == {

@@ -637,22 +637,31 @@ def fix_mcp_tools(tools: FixTools, redactor: Redactor, max_chars: int) -> list[S
 
     Each handler runs its tool on a worker thread (`asyncio.to_thread`): a test run can take
     minutes, and the event loop must keep serving the watchdog (lease renewal, kill switch)
-    and the hooks meanwhile. The tools serialize their own writes. Only the tool runs there:
-    its answer is capped and redacted back on the event loop thread (as for the read-only
-    tools), because the request's `Redactor` records what it replaces and must not be used
-    from two threads at once. So test output from the real repository's tests reaches the
-    model only redacted. A `ToolError` is an error result with its message; any other
-    exception shows its type only.
+    and the hooks meanwhile.
+
+    The calls run one at a time. The SDK starts a task for each MCP request, so calls the
+    CLI sends in parallel would otherwise run on parallel threads against tools that check
+    and then change the scratch tree. One `asyncio.Lock` per tool set is held across the
+    whole call: a waiting call holds no thread (the loop stays free), and a call cancelled
+    while it waits never starts. A lock inside the tools is a second layer, not relied on.
+
+    Only the tool runs on the worker thread: its answer is capped and redacted back on the
+    event loop thread (as for the read-only tools), because the request's `Redactor` records
+    what it replaces and must not be used from two threads at once. So test output from the
+    real repository's tests reaches the model only redacted. A `ToolError` is an error
+    result with its message; any other exception shows its type only.
     """
+    turn = asyncio.Lock()  # one per tool set; `_build` makes a new set for every run
 
     async def threaded(run: Callable[[], str]) -> dict[str, Any]:
         failed = False
-        try:
-            text = await asyncio.to_thread(run)
-        except ToolError as exc:  # a refusal meant for the model; still capped and redacted
-            text, failed = str(exc), True
-        except Exception as exc:  # the message may carry data; the model gets the type only
-            return _error_result(f"tool failed ({type(exc).__name__})")
+        async with turn:
+            try:
+                text = await asyncio.to_thread(run)
+            except ToolError as exc:  # a refusal meant for the model; capped and redacted
+                text, failed = str(exc), True
+            except Exception as exc:  # the message may carry data; the model gets the type
+                return _error_result(f"tool failed ({type(exc).__name__})")
         return _safe_result(text, failed, redactor, max_chars)
 
     async def edit_file(args: dict[str, Any]) -> dict[str, Any]:
