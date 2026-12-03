@@ -16,15 +16,28 @@ finishes, so raw PII is not retained; any other ref raises KeyError (Writeback f
 Lanes run to completion before anything is submitted. A BudgetExceeded (or any failure) in a
 later lane therefore discards earlier lanes' outputs: there is no partial submit.
 
-Stages: a job is either `triage` (the lanes above) or `investigate`. When a triage job has
-submitted every proposal, its ack and the enqueue of the investigate job for the same
-(source, key, revision) commit in one transaction on `conn` (which must be the queue's
-connection, as `app.build_app` wires it), and only when the investigate lane is enabled, the
-verdict's route is in `on_routes` and the finding could reach someone (for a source without
-internal notes, only through Slack: `InvestigateJob.has_visible_output`). A crash before that
-commit replays the triage job: its writes dedupe in the outbox and the enqueue happens exactly
-once. An investigate job runs `InvestigateJob.run` (see `engine/investigate_job.py`) and never
-touches triage's results. Every claim passes the investigate stage's concurrency cap.
+Stages: a job is `triage` (the lanes above), `investigate`, or one of the fix lane's
+`fix_spec`, `fix_build` and `fix_pr`. When a triage job has submitted every proposal, its ack
+and the enqueue of the investigate job for the same (source, key, revision) commit in one
+transaction on `conn` (which must be the queue's connection, as `app.build_app` wires it), and
+only when the investigate lane is enabled, the verdict's route is in `on_routes` and the
+finding could reach someone (for a source without internal notes, only through Slack:
+`InvestigateJob.has_visible_output`). A crash before that commit replays the triage job: its
+writes dedupe in the outbox and the enqueue happens exactly once. An investigate job runs
+`InvestigateJob.run` (see `engine/investigate_job.py`) and never touches triage's results; its
+ack and, after a DONE run whose stored finding `FixSpecJob.wants`, the enqueue of the
+`fix_spec` job commit the same way. A `fix_spec` job runs `FixSpecJob.run`; `fix_build` runs
+`FixBuildJob.run` and `fix_pr` `FixBuildJob.run_pr`. Those two re-fetch and redact the case but
+skip the revision check: a ticket edit after an approval does not cancel the build or its PR;
+a case that can no longer be redacted safely fails an approved spec (`redaction`), so the
+ticket is not left blocked. A `fix_spec` job whose lane is off (or not wired) is acked as
+SKIPPED; `fix_build` and `fix_pr` jobs are then not claimed at all: they wait for the lane, as
+an approval acked away would leave its spec blocking the ticket for good.
+
+Every claim passes the stages' concurrency caps (`investigate`, `fix_spec` and `fix_build` from
+their lanes' `max_concurrent`, `fix_pr` one at a time) and, when the worker was given
+`stages`, takes only jobs of those stages (`firstline run --stages`). With a `FixStore`, every
+pass first expires pending fix specs older than `lanes.fix.spec_ttl_days`.
 """
 
 from __future__ import annotations
@@ -39,8 +52,13 @@ from pydantic import BaseModel, ValidationError
 from firstline.actions.models import ActionProposal
 from firstline.actions.writeback import Writeback, WriteOutcome
 from firstline.case import Case, case_revision
-from firstline.config import InvestigateConfig
+from firstline.config import FixConfig, InvestigateConfig
 from firstline.connectors.base import PermanentError, RetryableError, TicketReader
+from firstline.engine.fix_build_job import BUILD_STAGE as FIX_BUILD
+from firstline.engine.fix_build_job import PR_STAGE as FIX_PR
+from firstline.engine.fix_build_job import FixBuildJob
+from firstline.engine.fix_spec_job import STAGE as FIX_SPEC
+from firstline.engine.fix_spec_job import FixSpecJob, stored_finding
 from firstline.engine.investigate_job import STAGE as INVESTIGATE
 from firstline.engine.investigate_job import InvestigateJob, StageHooks
 from firstline.lanes.base import ContextPack, Lane, LaneContext, LaneResult
@@ -58,12 +76,15 @@ from firstline.safety.scrub import scrub
 from firstline.store import Job, JobQueue, RunStatus, RunStore, audit
 from firstline.store.cases import CaseSnapshotStore
 from firstline.store.db import transaction
+from firstline.store.fixes import FixStatus, FixStore
 
 log = logging.getLogger(__name__)
 
 ACTOR = "engine"
 STALE_RESERVATION_AGE = timedelta(hours=1)
 TRIAGE = "triage"
+# Every job stage, in pipeline order (`firstline run --stages` takes these names).
+STAGES: tuple[str, ...] = (TRIAGE, INVESTIGATE, FIX_SPEC, FIX_BUILD, FIX_PR)
 SNAPSHOT_TITLE_CHARS = 200
 SNAPSHOT_EXCERPT_CHARS = 600
 
@@ -119,7 +140,16 @@ class Worker:
         conn: sqlite3.Connection,
         allowed_hosts: frozenset[str] = frozenset(),
         investigate: InvestigateJob | None = None,
+        fix_spec: FixSpecJob | None = None,
+        fix_build: FixBuildJob | None = None,
+        fixes: FixStore | None = None,
+        stages: frozenset[str] | None = None,
     ) -> None:
+        """`fix_spec` and `fix_build` run the fix lane's stages (`fix_build` serves `fix_pr`
+        too); `fixes` (on `conn`) expires pending specs. `stages`: claim only jobs of these
+        stages (None: every stage)."""
+        if stages is not None and (unknown := sorted(stages - set(STAGES))):
+            raise ValueError(f"unknown stage(s) {', '.join(unknown)}; stages: {', '.join(STAGES)}")
         self._queue = queue
         self._runs = runs
         self._readers = readers
@@ -139,19 +169,38 @@ class Worker:
         # and by run id; dropped as soon as the job finishes.
         self._active: dict[str, Redactor] = {}
         self._investigate = investigate
-        # Passed on every claim, lane on or off: queued investigate jobs stay capped either way.
+        self._fix_spec = fix_spec
+        self._fix_build = fix_build
+        self._fixes = fixes
+        claimable = set(STAGES if stages is None else stages)
+        if fix_build is None or not fix_build.cfg.enabled:
+            claimable -= {FIX_BUILD, FIX_PR}  # they wait for the lane (an approval is kept)
+        self._stages = None if claimable == set(STAGES) else frozenset(claimable)
+        # Passed on every claim, lane on or off: queued jobs stay capped either way.
         inv_cfg = investigate.cfg if investigate is not None else InvestigateConfig()
-        self._stage_limits = {INVESTIGATE: inv_cfg.max_concurrent}
-        if investigate is not None:
-            investigate.attach(
-                StageHooks(
-                    hold=self._hold,
-                    submit=self._submit,
-                    revision=self._revision,
-                    stored=self._stored_json,
-                    safe_error=self._safe_error,
-                )
-            )
+        self._fix_cfg = (
+            fix_spec.cfg
+            if fix_spec is not None
+            else fix_build.cfg
+            if fix_build is not None
+            else FixConfig()
+        )
+        self._stage_limits = {
+            INVESTIGATE: inv_cfg.max_concurrent,
+            FIX_SPEC: self._fix_cfg.max_concurrent,
+            FIX_BUILD: self._fix_cfg.max_concurrent,
+            FIX_PR: 1,
+        }
+        hooks = StageHooks(
+            hold=self._hold,
+            submit=self._submit,
+            revision=self._revision,
+            stored=self._stored_json,
+            safe_error=self._safe_error,
+        )
+        for stage in (investigate, fix_spec, fix_build):
+            if stage is not None:
+                stage.attach(hooks)
 
     def start(self) -> None:
         if self._started:
@@ -176,7 +225,11 @@ class Worker:
         if self.writeback is None:
             raise RuntimeError("Worker.writeback is not set")
         self.start()
-        job = self._queue.claim(self._worker_id, stage_limits=self._stage_limits)
+        if self._fixes is not None:
+            self._fixes.expire_pending(timedelta(days=self._fix_cfg.spec_ttl_days))
+        job = self._queue.claim(
+            self._worker_id, stage_limits=self._stage_limits, stages=self._stages
+        )
         if job is None:
             return False
         open_runs: list[str] = []
@@ -234,6 +287,9 @@ class Worker:
     def _process(self, job: Job, open_runs: list[str]) -> None:
         if job.stage == INVESTIGATE:
             self._process_investigate(job)
+            return
+        if job.stage in (FIX_SPEC, FIX_BUILD, FIX_PR):
+            self._process_fix(job)
             return
         if job.stage != TRIAGE:
             raise PermanentError(f"unknown job stage {job.stage!r}")
@@ -296,22 +352,90 @@ class Worker:
             and inv.has_visible_output(job.source)
         )
 
+    def _skip_disabled(self, job: Job) -> None:
+        rid = self._runs.start(job, job.stage)
+        self._runs.finish(rid, RunStatus.SKIPPED, {"reason": "disabled"})
+        self._queue.ack(job)
+
     def _process_investigate(self, job: Job) -> None:
         inv = self._investigate
         if inv is None or not inv.cfg.enabled:
-            rid = self._runs.start(job, INVESTIGATE)
-            self._runs.finish(rid, RunStatus.SKIPPED, {"reason": "disabled"})
-            self._queue.ack(job)
+            self._skip_disabled(job)
             return
         prepared = self._prepare(job)
         if prepared is None:
             return
         case, redactor, _ = prepared
-        inv.run(job, case, redactor)
+        status = inv.run(job, case, redactor)
+        wanted = status is RunStatus.DONE and self._wants_fix_spec(job, case)
+        # The ack and the fix_spec enqueue commit together, as triage's handoff does: a crash
+        # before this point replays the investigate job, and the enqueue happens exactly once.
+        with transaction(self._conn):
+            if self._queue.ack(job) and wanted:
+                self._queue.enqueue(job.source, job.key, job.revision, stage=FIX_SPEC)
+
+    def _wants_fix_spec(self, job: Job, case: Case) -> bool:
+        """Whether the finding the investigation just stored makes the ticket a fix candidate
+        (`FixSpecJob.wants`: the lane, `draft_pr`, the candidate rules, no blocking spec, the
+        kill switch). A failure here costs the ticket its fix spec, never the investigation."""
+        spec = self._fix_spec
+        if spec is None or not spec.cfg.enabled:
+            return False
+        try:
+            found = stored_finding(self._runs, job.source, job.key, job.revision)
+            return found is not None and spec.wants(job, case, found)
+        except Exception as exc:
+            log.warning(
+                "job %s: fix candidate check failed (%s); no fix spec queued",
+                job.id,
+                type(exc).__name__,
+            )
+            return False
+
+    def _process_fix(self, job: Job) -> None:
+        spec, build = self._fix_spec, self._fix_build
+        if job.stage == FIX_SPEC:
+            if spec is None or not spec.cfg.enabled:
+                self._skip_disabled(job)
+                return
+            prepared = self._prepare(job)
+            if prepared is None:
+                return
+            case, redactor, _ = prepared
+            spec.run(job, case, redactor)
+        else:
+            if build is None or not build.cfg.enabled:  # not claimed then; kept as a backstop
+                self._skip_disabled(job)
+                return
+            # Owner decision 9: a ticket edit after the approval does not cancel the build
+            # or its PR; the case is still fetched and redacted as it is now.
+            prepared = self._prepare(job, check_revision=False)
+            if prepared is None:  # the case cannot be redacted safely any more
+                if job.stage == FIX_BUILD:
+                    self._fail_approved_spec(job, "redaction")
+                return
+            case, redactor, _ = prepared
+            if job.stage == FIX_BUILD:
+                build.run(job, case, redactor)
+            else:
+                build.run_pr(job, case, redactor)
         self._queue.ack(job)
 
-    def _prepare(self, job: Job) -> tuple[Case, Redactor, Case] | None:
-        """Re-fetch the case, re-check its revision and redact it (shared by every stage).
+    def _fail_approved_spec(self, job: Job, reason: str) -> None:
+        """Fail the job's spec if it is still approved: its build can never run, and an
+        approved spec blocks a new one for the ticket."""
+        fixes = self._fixes
+        row = fixes.for_revision(job.source, job.key, job.revision) if fixes else None
+        if fixes is not None and row is not None:
+            fixes.transition(
+                row.id, FixStatus.FAILED, expect={FixStatus.APPROVED}, reasons=[reason]
+            )
+
+    def _prepare(
+        self, job: Job, *, check_revision: bool = True
+    ) -> tuple[Case, Redactor, Case] | None:
+        """Re-fetch the case, re-check its revision (unless `check_revision` is False) and
+        redact it (shared by every stage).
 
         Returns (case, redactor, redacted), or None when the job was finished here: superseded
         by a newer revision, or refused because the case cannot be redacted safely.
@@ -320,7 +444,10 @@ class Worker:
         if reader is None:
             raise PermanentError(f"no reader for source {job.source}")
         case = reader.get_case(job.key)
-        if case_revision(case, bot_account_ids=self._bots) != job.revision:  # raw case
+        if (
+            check_revision
+            and case_revision(case, bot_account_ids=self._bots) != job.revision  # raw case
+        ):
             rid = self._runs.start(job, "engine")
             self._runs.finish(rid, RunStatus.SUPERSEDED, {})
             self._queue.ack(job)
@@ -345,7 +472,7 @@ class Worker:
         self._active[case.key] = redactor
         return case, redactor, redacted
 
-    # -- hooks lent to the investigate stage -----------------------------------------------
+    # -- hooks lent to the investigate and fix stages -------------------------------------
 
     def _hold(self, run_id: str, redactor: Redactor) -> None:
         self._active[run_id] = redactor

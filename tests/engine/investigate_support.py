@@ -402,12 +402,13 @@ class InvEnv:
             conn=self.conn,
             allowed_hosts=frozenset({"example.com"}),
             investigate=self.investigate if with_investigate else None,
+            **self._worker_extra(),
         )
         self.wb = Writeback(
             self.conn,
             settings=self.settings,
             queue=self.queue,
-            autonomy={k: autonomy for k in ActionKind},
+            autonomy=self._autonomy(autonomy),
             readers={source_name: self.source},
             note_writers={}
             if source_name in SOURCES_WITHOUT_INTERNAL_NOTES
@@ -419,10 +420,25 @@ class InvEnv:
             allowed_hosts=frozenset({"example.com"}),
             clock=self.clock,
             config_kill_switch=config_kill_switch,
+            **self._writeback_extra(),
         )
         self.worker.writeback = self.wb
         for k in keys:
             self.queue.enqueue(source_name, k, self.revision(k))
+
+    # -- hooks for a subclass that wires more stages ---------------------------------------
+
+    def _autonomy(self, mode: Mode) -> dict[ActionKind, Mode]:
+        return {k: mode for k in ActionKind}
+
+    def _worker_extra(self) -> dict[str, Any]:
+        """More Worker arguments; called once the shared parts (conn, queue, runs, ledger,
+        source, tools) exist."""
+        return {}
+
+    def _writeback_extra(self) -> dict[str, Any]:
+        """More Writeback arguments; called after `_worker_extra`."""
+        return {}
 
     # -- helpers -----------------------------------------------------------------------
 

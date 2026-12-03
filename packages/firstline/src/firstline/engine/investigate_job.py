@@ -2,7 +2,8 @@
 
 The worker claims an investigate-stage job, re-fetches the case, re-checks its revision and
 builds its Redactor exactly as for triage, then calls `InvestigateJob.run(job, case, redactor)`.
-The worker acks the job when `run` returns. An exception fails the job as for any other stage,
+The worker acks the job when `run` returns (with the fix_spec enqueue, after a DONE run, in the
+same transaction). An exception fails the job as for any other stage,
 except that a failure after the agent was called is never retried (a retry would pay for a
 second investigation of the same revision).
 
@@ -320,7 +321,9 @@ class InvestigateJob:
 
     # -- entry point -----------------------------------------------------------------------
 
-    def run(self, job: Job, case: Case, redactor: Redactor) -> None:
+    def run(self, job: Job, case: Case, redactor: Redactor) -> RunStatus:
+        """Run the stage; returns how the run ended (the worker queues a fix spec only after
+        a DONE run)."""
         hooks = self._hooks
         if hooks is None:
             raise RuntimeError("InvestigateJob is not attached to a worker")
@@ -340,6 +343,7 @@ class InvestigateJob:
                 ) from exc
             raise
         self._runs.finish(run_id, status, progress.output)
+        return status
 
     # -- steps -----------------------------------------------------------------------------
 

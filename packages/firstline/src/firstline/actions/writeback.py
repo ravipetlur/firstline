@@ -21,6 +21,7 @@ from firstline.actions.models import ActionProposal
 from firstline.autonomy import ActionKind, Mode, effective_mode
 from firstline.case import case_revision
 from firstline.clock import utcnow
+from firstline.config import ConfigError
 from firstline.connectors.base import (
     SOURCES_WITHOUT_INTERNAL_NOTES,
     NoteCapability,
@@ -32,7 +33,7 @@ from firstline.connectors.base import (
     VisibilityNotConfirmedError,
 )
 from firstline.connectors.code.catalog import FixRepoSpec
-from firstline.ports.codehost import CodeHostWriter, NotSentError
+from firstline.ports.codehost import CodeHostWriter, NotSentError, OpenedPr, PullRequestDraft
 from firstline.safety.scrub import scrub
 from firstline.store import Job, JobQueue, SettingsStore, audit
 from firstline.store.db import iso, transaction
@@ -91,6 +92,40 @@ def _render(proposal: ActionProposal) -> str:
 
 def _short(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {str(exc)[:200]}"
+
+
+class LazyCodeHost:
+    """A `CodeHostWriter` that builds the real host on its first call.
+
+    The host resolves its tokens when it is built, so a deployment whose `draft_pr` never
+    leaves `shadow` never needs them. A host that cannot be built (a token that does not
+    resolve) sent nothing: `find_pr` raises `PermanentError` and `open_draft_pr` a non-retryable
+    `NotSentError`, as for any other failure before a request. A failed build is tried again
+    on the next call; a built host is kept.
+    """
+
+    def __init__(self, build: Callable[[], CodeHostWriter]) -> None:
+        self._build = build
+        self._host: CodeHostWriter | None = None
+
+    def _get(self) -> CodeHostWriter:
+        if self._host is None:
+            self._host = self._build()
+        return self._host
+
+    def find_pr(self, draft: PullRequestDraft) -> OpenedPr | None:
+        try:
+            host = self._get()
+        except ConfigError as exc:
+            raise PermanentError(f"code host not configured: {exc}") from None
+        return host.find_pr(draft)
+
+    def open_draft_pr(self, draft: PullRequestDraft) -> OpenedPr:
+        try:
+            host = self._get()
+        except ConfigError as exc:
+            raise NotSentError(f"code host not configured: {exc}", retryable=False) from None
+        return host.open_draft_pr(draft)
 
 
 class Writeback:

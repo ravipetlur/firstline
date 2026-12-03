@@ -12,7 +12,7 @@ attempts, and a drain returns when only such jobs are left.
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -81,11 +81,13 @@ class JobQueue:
         lease_seconds: int = 300,
         *,
         stage_limits: Mapping[str, int] | None = None,
+        stages: Collection[str] | None = None,
     ) -> Job | None:
         """Lease the oldest queued (or lease-expired) job, or return None.
 
         `stage_limits` caps concurrency per stage: a stage already holding that many live
         (unexpired) leases is skipped, so later jobs of other stages can still be claimed.
+        `stages`, when given, limits the claim to jobs of those stages (none: nothing).
         """
         with transaction(self._conn):
             now = self._clock()
@@ -107,6 +109,10 @@ class JobQueue:
                     " AND stage = ? AND lease_expires_at > ?) >= ?)"
                 )
                 capped_args += [stage, stage, now_s, limit]
+            if stages is not None:
+                names = sorted(set(stages))
+                capped += f" AND stage IN ({','.join('?' for _ in names)})" if names else " AND 0"
+                capped_args += names
             row = self._conn.execute(
                 "UPDATE jobs SET state='leased', attempts=attempts+1, fence=fence+1,"
                 " lease_owner=?, lease_expires_at=?, not_before=NULL"

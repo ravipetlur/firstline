@@ -211,7 +211,9 @@ def test_every_claim_passes_stage_limits(
     monkeypatch.setattr(JobQueue, "claim", spy)
     env.drain()
     assert len(seen) >= 2
-    assert seen == [{"investigate": limit}] * len(seen)
+    # The fix stages are capped too, lane on or off (FixConfig's max_concurrent default 1).
+    expected = {"investigate": limit, "fix_spec": 1, "fix_build": 1, "fix_pr": 1}
+    assert seen == [expected] * len(seen)
 
 
 def test_triage_job_still_runs_lanes_as_before(tmp_path: Path) -> None:

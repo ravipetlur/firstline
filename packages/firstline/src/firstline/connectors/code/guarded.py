@@ -215,6 +215,11 @@ class GuardedCodeReader:
         """The repo catalog this reader serves (read once, when the reader was built)."""
         return self._catalog
 
+    @property
+    def limits(self) -> CodeLimits:
+        """The limits this reader applies (the fix lane's test trees reuse `max_file_bytes`)."""
+        return self._limits
+
     # -- rules -------------------------------------------------------------------------
 
     def visible(self, spec: RepoSpec, entry: Entry) -> bool:

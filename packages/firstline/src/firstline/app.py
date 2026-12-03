@@ -8,6 +8,11 @@ in production.
 The investigate stage gets the code reader (snapshots and recent changes, over the local
 mirrors of the repos in the pack's `repos.yaml`) and, when `logs:` is configured, the named log
 source. The lane and the engine only see them as `firstline.ports` types.
+
+The fix lane (`lanes.fix.enabled`, which needs investigate) adds the `fix_spec`, `fix_build` and
+`fix_pr` stages over the same code reader and tools, with its own Claude agent (its own key,
+`fix_api_key_ref`), a container test runner and the GitHub code host behind Writeback. The code
+host is built on the first draft PR that leaves `shadow`, so its tokens are read only then.
 """
 
 from __future__ import annotations
@@ -17,13 +22,13 @@ import os
 import secrets
 import socket
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from firstline.actions.writeback import Writeback
+from firstline.actions.writeback import LazyCodeHost, Writeback
 from firstline.autonomy import ActionKind, Mode
 from firstline.case import Case
 from firstline.config import (
@@ -34,10 +39,12 @@ from firstline.config import (
     SecretRef,
 )
 from firstline.connectors.base import NoteWriter, Notifier, TicketReader
+from firstline.engine.fix_build_job import FixBuildJob
+from firstline.engine.fix_spec_job import FixSpecJob
 from firstline.engine.intake import Intake
 from firstline.engine.investigate_job import InvestigateJob
 from firstline.engine.investigate_tools import tools_factory
-from firstline.engine.worker import Worker
+from firstline.engine.worker import TRIAGE, Worker
 from firstline.lanes.assist import AssistLane
 from firstline.lanes.base import ContextPack, Lane
 from firstline.lanes.investigate import RepoEntry
@@ -47,17 +54,21 @@ from firstline.llm.gateway import LLMGateway
 from firstline.llm.ledger import Ledger
 from firstline.llm.pricing import Pricing
 from firstline.llm.types import Provider, UnknownModelError
-from firstline.ports.agent import AgentTools, CodeAgent
+from firstline.ports.agent import AgentTools, CodeAgent, FixAgent
 from firstline.ports.code import SnapshotExporter
+from firstline.ports.codehost import CodeHostWriter
 from firstline.ports.logs import LogSource
+from firstline.ports.tests import TestRunner
 from firstline.safety.redact import Redactor
 from firstline.store import JobQueue, RunStore, SettingsStore, open_db
+from firstline.store.fixes import FixStore
 from firstline.tools.kb import MarkdownKB
 from firstline.tools.similar import SimilarIndex
 
 if TYPE_CHECKING:
-    from firstline.connectors.code.catalog import RepoCatalog
+    from firstline.connectors.code.catalog import FixRepoSpec, RepoCatalog, RepoSpec
     from firstline.connectors.code.guarded import GuardedCodeReader
+    from firstline.connectors.container import ContainerTestRunner
 
 log = logging.getLogger(__name__)
 
@@ -97,6 +108,11 @@ def resolve_paths(cfg: FirstlineConfig, base: Path) -> FirstlineConfig:
     )
 
 
+def polls_intake(stages: frozenset[str] | None) -> bool:
+    """Whether a process working `stages` polls the sources: intake only feeds triage."""
+    return stages is None or TRIAGE in stages
+
+
 @dataclass
 class App:
     conn: sqlite3.Connection
@@ -109,7 +125,15 @@ class App:
     ledger: Ledger
     bot_account_ids: frozenset[str]
     investigate: InvestigateJob | None = None
+    fix_spec: FixSpecJob | None = None
+    fix_build: FixBuildJob | None = None
+    fixes: FixStore | None = None
+    stages: frozenset[str] | None = None  # the job stages this process works (None: all)
     _closed: bool = field(default=False, repr=False)
+
+    @property
+    def polls_intake(self) -> bool:
+        return polls_intake(self.stages)
 
     def drain(self) -> int:
         """Run the worker until the queue is empty; return how many jobs it took."""
@@ -122,7 +146,7 @@ class App:
         """Poll every intake and drain the queue until a round finds nothing new."""
         total = 0
         for _ in range(max_rounds):
-            new = sum(i.poll_once() for i in self.intake)
+            new = sum(i.poll_once() for i in self.intake) if self.polls_intake else 0
             worked = self.drain()
             total += worked
             if new == 0 and worked == 0:
@@ -194,18 +218,27 @@ def _lanes(
 ANTHROPIC_KEY_ENV = "ANTHROPIC_API_KEY"
 
 
+def _lane_key_ref(cfg: FirstlineConfig, own: SecretRef | None) -> SecretRef:
+    if own is not None:
+        return own
+    if cfg.llm.provider == "anthropic" and cfg.llm.api_key is not None:
+        return cfg.llm.api_key
+    return SecretRef(f"env:{ANTHROPIC_KEY_ENV}")
+
+
 def investigate_api_key_ref(cfg: FirstlineConfig) -> SecretRef:
     """The Anthropic key the investigate lane uses, even when `llm.provider` is another one.
 
     `lanes.investigate.api_key` when set; else `llm.api_key` when the provider is anthropic
     (it defaults to env:ANTHROPIC_API_KEY); else env:ANTHROPIC_API_KEY.
     """
-    own = cfg.lanes.investigate.api_key
-    if own is not None:
-        return own
-    if cfg.llm.provider == "anthropic" and cfg.llm.api_key is not None:
-        return cfg.llm.api_key
-    return SecretRef(f"env:{ANTHROPIC_KEY_ENV}")
+    return _lane_key_ref(cfg, cfg.lanes.investigate.api_key)
+
+
+def fix_api_key_ref(cfg: FirstlineConfig) -> SecretRef:
+    """The Anthropic key the fix lane uses, by the same rule: `lanes.fix.api_key` when set;
+    else `llm.api_key` when the provider is anthropic; else env:ANTHROPIC_API_KEY."""
+    return _lane_key_ref(cfg, cfg.lanes.fix.api_key)
 
 
 def repo_entries(catalog: RepoCatalog) -> list[RepoEntry]:
@@ -231,6 +264,7 @@ class _InvestigateParts:
     repos: list[RepoEntry]
     tools_factory: Callable[[Case, Redactor], AgentTools]
     log_query_names: list[str]
+    reader: GuardedCodeReader | None  # the code reader behind `exporter` (the fix lane's too)
 
 
 def _investigate_parts(
@@ -280,7 +314,86 @@ def _investigate_parts(
         logs_cfg=cfg.logs,
     )
     names = list(cfg.logs.queries) if cfg.logs is not None else []
-    return _InvestigateParts(code_agent, code_reader, repos, factory, names)
+    return _InvestigateParts(code_agent, code_reader, repos, factory, names, code_reader)
+
+
+def fix_repo_specs(catalog: RepoCatalog) -> dict[str, FixRepoSpec]:
+    """The catalog's fix repos (those with a `fix:` block), by name."""
+    return {spec.name: spec.fix for spec in catalog.repos if spec.fix is not None}
+
+
+def fix_test_runner(
+    cfg: FirstlineConfig, fix_repos: Mapping[str, FixRepoSpec]
+) -> ContainerTestRunner:
+    """The container test runner for the fix repos, as `lanes.fix.container` configures it."""
+    from firstline.connectors.container import ContainerTestRunner
+
+    fix = cfg.lanes.fix
+    return ContainerTestRunner(
+        fix.container.runtime,
+        fix_repos,
+        memory=fix.container.memory,
+        cpus=fix.container.cpus,
+        pids=fix.container.pids,
+        max_output_chars=fix.max_test_output_chars,
+    )
+
+
+@dataclass
+class _FixParts:
+    agent: FixAgent
+    reader: GuardedCodeReader
+    repos: dict[str, RepoSpec]
+    fix_repos: dict[str, FixRepoSpec]
+    runner: TestRunner
+    code_host: CodeHostWriter
+
+
+def _fix_parts(
+    cfg: FirstlineConfig,
+    pricing: Pricing,
+    reader: GuardedCodeReader | None,
+    fix_agent: FixAgent | None,
+    test_runner: TestRunner | None,
+    code_host: CodeHostWriter | None,
+) -> _FixParts:
+    """Everything the fix stages need that can fail, built before any database opens.
+
+    `reader` is the investigate stage's code reader; the lane needs one (a `repos.yaml`). The
+    agent is a Claude agent on the lane's own key unless one is injected. The GitHub code host
+    (unless injected) is built on its first call (`LazyCodeHost`)."""
+    fix = cfg.lanes.fix
+    try:
+        pricing.rates(fix.model)
+    except UnknownModelError as exc:
+        raise ConfigError(f"lanes.fix: {exc}") from exc
+    if reader is None:
+        raise ConfigError(
+            "lanes.fix: needs repos.yaml in the context pack (it fixes only repos with a"
+            " fix: block)"
+        )
+    if fix.github is None:  # the config validator requires it; kept for the type checker
+        raise ConfigError("lanes.fix needs lanes.fix.github")
+    repos = {spec.name: spec for spec in reader.catalog.repos}
+    fix_repos = fix_repo_specs(reader.catalog)
+    if fix_agent is None:
+        key = fix_api_key_ref(cfg).resolve("lanes.fix (needs an Anthropic key)")
+        try:
+            from firstline.agents.claude_sdk import ClaudeSdkAgent
+        except ImportError:
+            raise ConfigError(
+                "lanes.fix: claude-agent-sdk not installed (uv sync --extra investigate)"
+            ) from None
+        fix_agent = ClaudeSdkAgent(key)
+    runner = test_runner if test_runner is not None else fix_test_runner(cfg, fix_repos)
+    if code_host is None:
+        from firstline.connectors.github.code import GitHubCodeHost
+
+        github, real = fix.github, reader
+        code_host = LazyCodeHost(
+            lambda: GitHubCodeHost.from_config(github, real, fix_repos=fix_repos)
+        )
+    return _FixParts(fix_agent, reader, repos, fix_repos, runner, code_host)
 
 
 def _initial_lookback(cfg: FirstlineConfig, source: str) -> timedelta:
@@ -306,6 +419,10 @@ def build_app(
     code_agent: CodeAgent | None = None,
     code_reader: GuardedCodeReader | None = None,
     rule_timeout_s: float | None = None,
+    fix_agent: FixAgent | None = None,
+    code_host: CodeHostWriter | None = None,
+    test_runner: TestRunner | None = None,
+    stages: frozenset[str] | None = None,
 ) -> App:
     """Build the whole pipeline. `cfg` paths should already be resolved (`resolve_paths`).
 
@@ -313,7 +430,10 @@ def build_app(
     (offline replay only) polls from the epoch instead. `code_agent` and `code_reader` replace
     the investigate stage's Claude agent and mirror-backed code reader (replay and tests).
     `rule_timeout_s` bounds each routing-rule regex search (None: the live default,
-    `lanes.rules.MATCH_TIMEOUT_S`; replay passes a looser one).
+    `lanes.rules.MATCH_TIMEOUT_S`; replay passes a looser one). `fix_agent`, `code_host` and
+    `test_runner` replace the fix lane's Claude agent, GitHub code host and container runner;
+    they are used only when `lanes.fix.enabled`. `stages` limits the worker to those job
+    stages (`firstline run --stages`; None: every stage).
     """
     if not cfg.context_pack.is_dir():
         raise ConfigError(f"context pack not found: {cfg.context_pack}")
@@ -353,6 +473,19 @@ def build_app(
         if inv_cfg.enabled
         else None
     )
+    fix_cfg = cfg.lanes.fix
+    fix = (
+        _fix_parts(
+            cfg,
+            pricing,
+            inv.reader if inv is not None else None,
+            fix_agent,
+            test_runner,
+            code_host,
+        )
+        if fix_cfg.enabled
+        else None
+    )
 
     conn = open_db(cfg.store_path)
     wb_conn = open_db(cfg.store_path)
@@ -382,6 +515,47 @@ def build_app(
             if inv is not None
             else None
         )
+        fixes = FixStore(conn) if fix is not None else None
+        fix_spec: FixSpecJob | None = None
+        fix_build: FixBuildJob | None = None
+        if fix is not None and inv is not None:
+            assert fixes is not None
+            fix_spec = FixSpecJob(
+                queue=queue,
+                runs=runs,
+                ledger=ledger,
+                pricing=pricing,
+                agent=fix.agent,
+                exporter=fix.reader,
+                real=fix.reader,
+                tools_factory=inv.tools_factory,
+                repos=fix.repos,
+                cfg=fix_cfg,
+                fixes=fixes,
+                settings_conn=conn,
+                draft_pr_mode=autonomy[ActionKind.DRAFT_PR],
+                log_query_names=inv.log_query_names,
+                allowed_hosts=allowed_hosts,
+                config_kill_switch=cfg.safety.kill_switch,
+                bot_account_ids=bots,
+                slack_configured=notifier is not None and bool(cfg.notify),
+            )
+            fix_build = FixBuildJob(
+                queue=queue,
+                runs=runs,
+                ledger=ledger,
+                pricing=pricing,
+                agent=fix.agent,
+                exporter=fix.reader,
+                real=fix.reader,
+                runner=fix.runner,
+                repos=fix.repos,
+                cfg=fix_cfg,
+                fixes=fixes,
+                settings_conn=conn,
+                config_kill_switch=cfg.safety.kill_switch,
+                max_binary_bytes=fix.reader.limits.max_file_bytes,
+            )
         worker = Worker(
             queue=queue,
             runs=runs,
@@ -397,6 +571,10 @@ def build_app(
             conn=conn,
             allowed_hosts=allowed_hosts,
             investigate=investigate,
+            fix_spec=fix_spec,
+            fix_build=fix_build,
+            fixes=fixes,
+            stages=stages,
         )
         writeback = Writeback(
             wb_conn,
@@ -411,6 +589,10 @@ def build_app(
             originals=worker.originals,
             allowed_hosts=allowed_hosts,
             config_kill_switch=cfg.safety.kill_switch,
+            code_host=fix.code_host if fix is not None else None,
+            fix_repos=fix.fix_repos if fix is not None else None,
+            fixes=FixStore(wb_conn) if fix is not None else None,
+            approvers=frozenset(fix_cfg.approvers) if fix is not None else frozenset(),
         )
         worker.writeback = writeback
         intake = [
@@ -438,4 +620,8 @@ def build_app(
         ledger=ledger,
         bot_account_ids=bots,
         investigate=investigate,
+        fix_spec=fix_spec,
+        fix_build=fix_build,
+        fixes=fixes,
+        stages=stages,
     )
