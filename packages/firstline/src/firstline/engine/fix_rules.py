@@ -142,9 +142,6 @@ def _check_file(
             reasons.append(f"{f.path}: path is a directory in the repo")
         elif any(p in real_folded for p in _prefixes(folded)):
             reasons.append(f"{f.path}: a parent of this path is a file in the repo")
-        why = text_refusal(f.path, originals)
-        if why:
-            reasons.append(f"{f.path}: path {why}")
         if len(f.hunks) != 1 or f.hunks[0].start != 1 or f.hunks[0].old:
             reasons.append(f"{f.path}: a new file must be one insert at line 1")
     else:
@@ -191,7 +188,13 @@ def check_change(
     real_folded = frozenset(p.casefold() for p in real_paths)
     real_dirs = frozenset(d for p in real_folded for d in _prefixes(p))
     seen: set[str] = set()
-    for f in change.files:
+    for number, f in enumerate(change.files, start=1):
+        if f.action == "create":
+            # A refused new path is never echoed: it may hold the text it was refused for.
+            why = text_refusal(f.path, originals)
+            if why:
+                reasons.append(f"<new file #{number}>: path {why}")
+                continue
         if f.path in seen:
             reasons.append(f"{f.path}: listed more than once")
             continue

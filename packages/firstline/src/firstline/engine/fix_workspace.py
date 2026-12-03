@@ -19,12 +19,12 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
+from firstline.connectors.code.guarded import DEFAULT_LIMITS
 from firstline.connectors.code.paths import normalize_path
 from firstline.connectors.code.text import is_binary, split_lines
 from firstline.engine.fix_rules import PathRules, check_change, hunks
 from firstline.ports.agent import ToolError
 from firstline.ports.code import (
-    CodeReaderError,
     PathNotAllowedError,
     RealCodeReader,
     SnapshotInfo,
@@ -75,8 +75,8 @@ def _real_text(snapshot: SnapshotInfo, real: RealCodeReader, path: str) -> str |
     """The real file decoded as the exporter decodes it, or None when it cannot be read."""
     try:
         file = real.real_file(snapshot.repo, snapshot.commit, path)
-    except CodeReaderError:
-        return None
+    except PathNotAllowedError:
+        return None  # protected; unavailable or timeout errors propagate
     if file is None:
         return None
     return file.data.decode("utf-8", errors="replace")
@@ -110,7 +110,9 @@ class Workspace:
         max_files: int,
         max_changed_lines: int,
         originals: frozenset[str],
+        max_binary_bytes: int = DEFAULT_LIMITS.max_file_bytes,
     ) -> None:
+        self._max_binary_bytes = max_binary_bytes
         self._snapshot = snapshot
         self.scratch_root = scratch_root
         self._clean = clean
@@ -136,6 +138,7 @@ class Workspace:
         max_files: int,
         max_changed_lines: int,
         originals: frozenset[str],
+        max_binary_bytes: int = DEFAULT_LIMITS.max_file_bytes,
     ) -> Workspace:
         """Copy `snapshot.repo_dir` to `<scratch_root>/<repo>` (dirs 0700, files 0600)."""
         scratch_root.mkdir(parents=True, exist_ok=True)
@@ -167,6 +170,7 @@ class Workspace:
             max_files=max_files,
             max_changed_lines=max_changed_lines,
             originals=originals,
+            max_binary_bytes=max_binary_bytes,
         )
 
     @property
@@ -302,13 +306,14 @@ class Workspace:
         return diff or "no changes yet"
 
     def test_tree(self, dest: Path, real: RealCodeReader) -> Path:
-        """`<dest>/<repo>`: the scratch tree plus the binary files the snapshot skipped.
+        """`<dest>/<repo>`: the scratch tree plus the real tree's binary files.
 
-        Only paths the snapshot listed as skipped for being `binary` are added, and only
-        when the real tree holds them and they are not snapshot files: denied, oversized
-        and every other skip stay out, and so does a real path whose skip reason is not
-        listed. `dest` is created `0700`; the tree is world read/write so a container
-        user can run in it.
+        Candidates are the real tree's paths that are not snapshot files, whatever the
+        snapshot's (capped) skip list says. Each must be a clean path, readable through
+        `real_file` (denied and excluded paths are refused there), no larger than
+        `max_binary_bytes` (checked against the tree's size before the blob is read) and
+        binary in its real bytes. `dest` is created `0700`; the tree is world read/write so
+        a container user can run in it.
         """
         dest.mkdir(parents=True, exist_ok=True)
         os.chmod(dest, 0o700)
@@ -316,16 +321,19 @@ class Workspace:
         if tree.exists():
             shutil.rmtree(tree)
         shutil.copytree(self.repo_dir, tree, symlinks=True)
-        binaries = {s.path for s in self._snapshot.skipped if s.reason == "binary"}
-        missing = real.real_paths(self._snapshot.repo, self._snapshot.commit) - self._files
-        for path in sorted(binaries & missing):
+        candidates = real.real_paths(self._snapshot.repo, self._snapshot.commit) - self._files
+        for path in sorted(candidates):
             self._add_binary(tree, real, path)
         _open_up(tree)
         return tree
 
     def _add_binary(self, tree: Path, real: RealCodeReader, path: str) -> None:
         try:
-            file = real.real_file(self._snapshot.repo, self._snapshot.commit, path)
+            if normalize_path(path) != path:
+                return
+            file = real.real_file(
+                self._snapshot.repo, self._snapshot.commit, path, max_bytes=self._max_binary_bytes
+            )
         except PathNotAllowedError:
             return
         if file is None or not is_binary(file.data):

@@ -83,3 +83,9 @@ def test_git_backend_tree_at_and_executable_bit(tmp_path: Path) -> None:
         reader.real_file(REPO, "c" * 40, "README.md")
     with pytest.raises(PathNotAllowedError):
         reader.real_file(REPO, head, ".env")
+
+
+def test_real_file_max_bytes_skips_large_files() -> None:
+    real = _real()
+    assert real.real_file(REPO, SHA, "README.md", max_bytes=10) is None
+    assert real.real_file(REPO, SHA, "README.md", max_bytes=10_000) is not None

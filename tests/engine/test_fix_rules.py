@@ -225,6 +225,16 @@ def test_check_change_create_path_text_refused(path: str) -> None:
     assert all("jane.doe" not in r.split(": path ", 1)[-1] for r in reasons)
 
 
+def test_check_change_refused_create_path_never_echoed() -> None:
+    secret_path = "src/jane.doe@acme.example.py"
+    new = FileChange(path=secret_path, action="create", hunks=[Hunk(start=1, old=[], new=["x"])])
+    ok = FileChange(path="b.py", action="create", hunks=[Hunk(start=1, old=[], new=["x"])])
+    reasons = _check(Change(repo="r", base_commit=SHA, files=[ok, new, new]))
+    assert reasons and all("jane.doe" not in r and "acme.example" not in r for r in reasons)
+    assert any("<new file #2>" in r for r in reasons)
+    assert not any("listed more than once" in r for r in reasons)
+
+
 def test_check_change_create_over_directory_or_under_file() -> None:
     new = lambda p: FileChange(  # noqa: E731
         path=p, action="create", hunks=[Hunk(start=1, old=[], new=["x"])]

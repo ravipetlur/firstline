@@ -214,8 +214,13 @@ class RealCodeReader(Protocol):
     `RepoUnavailableError`.
     """
 
-    def real_file(self, repo: str, commit: str, path: str) -> RealFile | None:
-        """The file's bytes at `commit`, or None when no regular file is at `path`."""
+    def real_file(
+        self, repo: str, commit: str, path: str, *, max_bytes: int | None = None
+    ) -> RealFile | None:
+        """The file's bytes at `commit`, or None when no regular file is at `path`.
+
+        With `max_bytes`, a file larger than that is not read and None is returned.
+        """
         ...
 
     def real_paths(self, repo: str, commit: str) -> frozenset[str]:

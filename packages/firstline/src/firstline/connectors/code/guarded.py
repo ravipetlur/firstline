@@ -566,11 +566,14 @@ class GuardedCodeReader:
 
     # -- RealCodeReader ----------------------------------------------------------------
 
-    def real_file(self, repo: str, commit: str, path: str) -> RealFile | None:
+    def real_file(
+        self, repo: str, commit: str, path: str, *, max_bytes: int | None = None
+    ) -> RealFile | None:
         """The real bytes of `path` at `commit`; None when it is not a regular file there.
 
         Only for the fix lane's own checks (never shown to a model). The deny-list and the
         catalog's include/exclude still apply: such a path raises `PathNotAllowedError`.
+        A file over `max_bytes` (when given) is not read: None.
         """
         spec = self._catalog.get(repo)
         _check_commit(commit)
@@ -580,6 +583,8 @@ class GuardedCodeReader:
         entry = self._backend.tree_at(spec, commit).entries.get(norm)
         if entry is None or entry.kind != "file":
             return None
+        if max_bytes is not None and entry.size > max_bytes:
+            return None  # the tree's size, checked before the blob is read
         return RealFile(data=self._backend.blob(spec, entry.oid), executable=entry.executable)
 
     def real_paths(self, repo: str, commit: str) -> frozenset[str]:

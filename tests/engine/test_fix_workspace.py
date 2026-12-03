@@ -10,10 +10,11 @@ from contract.code_reader_contract import make_writable
 from contract.code_repo import REPO, spec
 
 from firstline.connectors.code.fake import FakeCodeReader, FakeRepo
+from firstline.connectors.code.guarded import CodeLimits
 from firstline.engine.fix_rules import PathRules
 from firstline.engine.fix_workspace import CleanMap, Workspace
 from firstline.ports.agent import ToolError
-from firstline.ports.code import SnapshotInfo
+from firstline.ports.code import RealFile, RepoUnavailableError, SnapshotInfo
 
 SHA = "f" * 40
 APP = "\n".join(
@@ -57,8 +58,9 @@ def _setup(
     *,
     max_files: int = 10,
     max_lines: int = 300,
+    limits: CodeLimits | None = None,
 ) -> tuple[Workspace, SnapshotInfo, FakeCodeReader, CleanMap]:
-    reader = FakeCodeReader([repo or _repo()])
+    reader = FakeCodeReader([repo or _repo()], limits=limits or CodeLimits())
     snap = reader.export_snapshot(REPO, tmp_path / "snap")
     clean = CleanMap.build(snap, reader)
     ws = Workspace.create(
@@ -263,3 +265,52 @@ def test_test_tree_ignores_binary_skip_missing_from_real_tree(tmp_path: Path) ->
     os.makedirs(ws2.repo_dir)
     tree = ws2.test_tree(tmp_path / "run2", reader)
     assert not (tree / "gone.bin").exists()
+
+
+def test_clean_map_build_propagates_reader_errors(tmp_path: Path) -> None:
+    _, snap, _, _ = _setup(tmp_path)
+
+    class _Down:
+        def real_file(
+            self, repo: str, commit: str, path: str, *, max_bytes: int | None = None
+        ) -> RealFile | None:
+            raise RepoUnavailableError("mirror is gone")
+
+        def real_paths(self, repo: str, commit: str) -> frozenset[str]:
+            return frozenset()
+
+    with pytest.raises(RepoUnavailableError):
+        CleanMap.build(snap, _Down())
+
+
+def test_test_tree_copies_binaries_not_listed_as_binary_skips(tmp_path: Path) -> None:
+    limits = CodeLimits(max_file_bytes=4096)
+    repo = _repo(
+        {
+            "assets/big.bin": b"\0" * 5000,
+            "keys/id_rsa": b"\0private",
+            "assets/small.bin": b"\0ok",
+            "docs/notes.txt": "plain text\n",
+        }
+    )
+    _, snap, reader, _ = _setup(tmp_path, repo, limits=limits)
+    # forget every skip listing: the tree must not depend on it
+    ws2 = Workspace(
+        snap.model_copy(update={"skipped": ()}),
+        tmp_path / "scratch3",
+        clean=CleanMap({}),
+        rules=RULES,
+        real_paths=frozenset(),
+        max_files=1,
+        max_changed_lines=1,
+        originals=frozenset(),
+        max_binary_bytes=limits.max_file_bytes,
+    )
+    ws2.repo_dir.mkdir(parents=True)
+    tree = ws2.test_tree(tmp_path / "run3", reader)
+    assert (tree / "assets/small.bin").read_bytes() == b"\0ok"
+    assert (tree / "assets/logo.png").exists()
+    assert not (tree / "assets/big.bin").exists()  # over the size cap
+    assert not (tree / "keys/id_rsa").exists()  # denied
+    assert not (tree / ".env").exists()
+    assert not (tree / "docs/notes.txt").exists()  # snapshot file, and not binary
