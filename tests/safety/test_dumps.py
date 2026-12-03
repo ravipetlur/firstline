@@ -8,6 +8,7 @@ import pprint
 import random
 import re
 import time
+import unicodedata
 import uuid
 from array import array
 from collections.abc import Callable
@@ -25,7 +26,7 @@ from firstline.safety.dumps import (
     withheld_note,
     withhold_dumps,
 )
-from firstline.safety.redact import normalize
+from firstline.safety.redact import Redactor, normalize
 
 DATA = random.Random(7).randbytes(64)
 PNG = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + random.Random(11).randbytes(48)
@@ -356,25 +357,47 @@ def test_a_label_before_a_dump_on_its_line_is_kept() -> None:
     assert withhold_dumps(line) == (f"Actual: {WITHHELD}", 1)
 
 
-def test_dates_times_and_dashed_words_pass() -> None:
+@pytest.mark.parametrize(
+    "form",
+    [lambda d: d.hex("-", 2), lambda d: d.hex("-", 4).upper(), lambda d: "got " + d.hex("-", 2)],
+    ids=["2-byte groups", "4-byte groups", "labelled"],
+)
+def test_dash_groups_of_one_width_withheld(form: Callable[[bytes], str]) -> None:
+    held, count = withhold_dumps(wrap(form(BIG)))
+    assert count >= 1
+    assert rebuilt(BIG, held) == 0
+
+
+def test_dates_times_and_dashed_numbers_pass() -> None:
     r = random.Random(4)
     dates = [f"2026-{r.randint(1, 12):02d}-{r.randint(1, 28):02d}" for _ in range(20)]
     times = [f"{d} {r.randint(0, 23):02d}:{r.randint(0, 59):02d}:00" for d in dates]
+    numbers = [
+        f"{r.randint(1000, 9999)}-{r.randint(1000, 9999)}-{r.randint(1000, 9999)}" for _ in dates
+    ]
     for text in (
         str(dates),
         "\n".join(dates),
         "\n".join(times),
         "\n".join(f"{d}T10:00:00Z" for d in dates),
-        "\n".join(["dead-beef-cafe-babe-face-feed"] * 4),
+        "\n".join(f"order {n} shipped" for n in numbers),
+        "\n".join(numbers),
     ):
         assert withhold_dumps(text) == (text, 0)
 
 
-LABELLED: dict[str, Callable[[int, int, bytes], str]] = {
-    "row": lambda i, n, chunk: f"row {i}: {chunk.hex()}",
-    "chunk": lambda i, n, chunk: f"chunk {n}: {chunk.hex()}",
-    "log record": lambda i, n, chunk: f"DEBUG    app.reader:reader.py:42 chunk {chunk.hex()}",
-    "repr": lambda i, n, chunk: f"offset {i}: {chunk!r}",
+def test_short_hashes_and_seven_digit_numbers_pass() -> None:
+    short = [hashlib.sha1(str(i).encode()).hexdigest()[:7] for i in range(12)]
+    for text in ("\n".join(short), "\n".join(str(1_000_000 + 7_919 * i) for i in range(12))):
+        assert withhold_dumps(text) == (text, 0)
+
+
+# (label, piece): the line prints label + piece.
+LABELLED: dict[str, Callable[[int, int, bytes], tuple[str, str]]] = {
+    "row": lambda i, n, chunk: (f"row {i}: ", chunk.hex()),
+    "chunk": lambda i, n, chunk: (f"chunk {n}: ", chunk.hex()),
+    "log record": lambda i, n, chunk: ("DEBUG    app.reader:reader.py:42 chunk ", chunk.hex()),
+    "repr": lambda i, n, chunk: (f"offset {i}: {repr(chunk)[:2]}", repr(chunk)[2:]),
 }
 
 
@@ -382,11 +405,22 @@ LABELLED: dict[str, Callable[[int, int, bytes], str]] = {
 @pytest.mark.parametrize("form", sorted(LABELLED))
 def test_labelled_lines_withheld_as_one_run(form: str, per_line: int) -> None:
     # One piece per line after the same label, numbers aside: one run, as a bare dump is.
-    rows = range(0, len(KB), per_line)
-    dump = "\n".join(LABELLED[form](i, n, KB[i : i + per_line]) for n, i in enumerate(rows))
-    held, count = withhold_dumps(wrap(dump))
-    assert (held, count) == (wrap(WITHHELD), 1)
+    # Each piece goes and each label stays.
+    rows = [
+        LABELLED[form](i, n, KB[i : i + per_line]) for n, i in enumerate(range(0, 1024, per_line))
+    ]
+    held, count = withhold_dumps(wrap("\n".join(label + piece for label, piece in rows)))
+    assert (held, count) == (wrap("\n".join(label + WITHHELD for label, _ in rows)), 1)
     assert rebuilt(KB, held) == 0
+
+
+def test_request_log_lines_keep_their_labels() -> None:
+    statuses = (200, 500, 404, 200)
+    ids = [random.Random(s + i).randbytes(16).hex() for i, s in enumerate(statuses)]
+    text = "\n".join(f"GET /items {s} trace_id={t}" for s, t in zip(statuses, ids, strict=True))
+    held, count = withhold_dumps(text)
+    assert count == 1
+    assert held == "\n".join(f"GET /items {s} trace_id={WITHHELD}" for s in statuses)
 
 
 def test_hash_listings_pass() -> None:
@@ -489,9 +523,11 @@ def test_uuids_pass() -> None:
         assert withhold_dumps(text) == (text, 0)
 
 
-@pytest.mark.parametrize("joiner", ["​", "⁠", "﻿", "­"], ids=["ZWSP", "WJ", "BOM", "SHY"])
+@pytest.mark.parametrize(
+    "joiner", ["\u200b", "\u2060", "\ufeff", "\u00ad"], ids=["ZWSP", "WJ", "BOM", "SHY"]
+)
 def test_format_characters_do_not_hide_a_dump(joiner: str) -> None:
-    # The redactor drops format characters, which would put the dump back together.
+    # The redactor's view A drops format characters, which would put the dump back together.
     held, count = withhold_dumps(wrap(joiner.join(f"{b:02x}" for b in BIG)))
     assert count >= 1
     assert rebuilt(BIG, held) == 0
@@ -502,14 +538,37 @@ def test_fullwidth_hex_and_split_base64_withheld() -> None:
     held, count = withhold_dumps(wrap(fullwidth))
     assert count >= 1 and rebuilt(BIG, held) == 0
     b64 = base64.b64encode(BIG).decode()
-    split = "​".join(b64[i : i + 8] for i in range(0, len(b64), 8))
+    split = "\u200b".join(b64[i : i + 8] for i in range(0, len(b64), 8))
     held, count = withhold_dumps(wrap(split))
     assert count >= 1 and not leftovers(b64, normalize(held), 16)
 
 
-def test_text_comes_back_in_the_redactors_normal_form() -> None:
-    text = "ﬁle ＡＢＣ café​ retried in 5 s"
-    assert withhold_dumps(text) == (normalize(text), 0)
+def test_text_with_nothing_withheld_comes_back_unchanged() -> None:
+    text = "\ufb01le \uff21\uff22\uff23 caf\u00e9\u200b retried in 5\u2009s"
+    assert withhold_dumps(text) == (text, 0)
+
+
+GLUED = [
+    "env: AKIAABCDEFGHIJKLMNOP\u200bX\n1 failed",
+    "token=X\u200bsk-abcdefgh12345678\n1 failed",
+    "AKIAABCDEFGHIJKLMNOP\u20609 leaked\n1 failed",
+]
+
+
+@pytest.mark.parametrize(
+    "text", GLUED, ids=["AKIA+ZWSP+letter", "letter+ZWSP+sk-", "AKIA+WJ+digit"]
+)
+def test_format_characters_are_kept_for_the_redactor(text: str) -> None:
+    # The redactor's view B reads a format character as a space, which is what separates a
+    # key glued to a letter or digit; dropping it here would hand the redactor the glued form.
+    dump = "\u200b".join(f"{b:02x}" for b in BIG)
+    for output in (text, f"{text}\n{dump}"):
+        held, _ = withhold_dumps(output)
+        redacted = Redactor("SUP-1", b"test-secret").redact(held)
+        assert "ABCDEFGHIJKLMNOP" not in redacted and "abcdefgh12345678" not in redacted
+        assert "<SECRET_" in redacted
+    held, count = withhold_dumps(f"{text}\n{dump}")
+    assert count == 1 and held == unicodedata.normalize("NFKC", f"{text}\n{WITHHELD}")
 
 
 # -- the property -------------------------------------------------------------------------------
@@ -595,6 +654,13 @@ ADVERSARIAL = [
     "\u200b".join(["ab"] * 6_667),
     "\uff41" * 20_000,
     "12345678\n" * 2_222,
+    "\ufdfa" * 20_000,
+    "\u3300" * 20_000,
+    "a\u200b" * 10_000,
+    ("row 1:\u200b " + "ab" * 16 + "\n") * 480,
+    "\u200b".join(["ab"] * 6_000) + "\u200bAKIAABCDEFGHIJKLMNOP",
+    "ab12-" * 4_000,
+    "abcd-ef01-" * 2_000,
 ]
 
 

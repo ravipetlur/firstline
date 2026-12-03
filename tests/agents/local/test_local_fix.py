@@ -693,12 +693,17 @@ def test_run_tests_dump_never_reaches_provider(tmp_path: Path) -> None:
 
 def test_run_tests_hidden_labelled_and_dashed_dumps_never_reach_provider(tmp_path: Path) -> None:
     # The forms redaction alone would pass or even put back together: hex pairs split by
-    # zero-width spaces (the redactor drops them), one labelled piece per line, and dashes.
+    # zero-width spaces (the redactor's view A drops them), one labelled piece per line, and
+    # dashes. A key glued to a letter by a zero-width space must still be redacted: a fresh
+    # Redactor, which never saw the key, finds it only through its view B.
     data = random.Random(7).randbytes(64)
     hidden = "\u200b".join(f"{b:02x}" for b in data)
     labelled = "\n".join(f"row {i}: {data[i : i + 16].hex()}" for i in range(0, 64, 16))
-    tail = f"{hidden}\nok\n{labelled}\nok\nActual: {data.hex('-').upper()}\n1 failed"
-    redactor = ticket_redactor()
+    tail = (
+        f"env: {SECRET}\u200bX\n{hidden}\nok\n{labelled}\nok\n"
+        f"Actual: {data.hex('-').upper()}\n1 failed"
+    )
+    redactor = Redactor(CASE, KEY)
     real = Real(tmp_path, redactor, TestRun(1, 0.5, tail))
     p = provider(
         "fix_build",
@@ -710,10 +715,13 @@ def test_run_tests_hidden_labelled_and_dashed_dumps_never_reach_provider(tmp_pat
 
     assert result.terminal == "completed"
     [ran] = results(p.converse_requests[1]).results
-    assert ran.content == (
-        f"exit=1 duration=0.5s\n{WITHHELD}\nok\n{WITHHELD}\nok\nActual: {WITHHELD}\n"
-        f"1 failed\n{withheld_note(3)}"
-    )
+    head, glued, rest = ran.content.split("\n", 2)
+    assert head == "exit=1 duration=0.5s"
+    assert glued.startswith("env: <SECRET_") and glued.endswith(">X")
+    rows = "\n".join(f"row {i}: {WITHHELD}" for i in range(0, 64, 16))  # labels kept
+    assert rest == (f"{WITHHELD}\nok\n{rows}\nok\nActual: {WITHHELD}\n1 failed\n{withheld_note(3)}")
+    for request in p.converse_requests:
+        assert SECRET not in repr(request)
     plain = data.hex()
     pieces = {plain[i : i + 16] for i in range(len(plain) - 15)}
     for request in p.converse_requests:

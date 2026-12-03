@@ -5,9 +5,11 @@ through Read, Grep or Glob. A test it writes can still print one, and redaction 
 hex or base64 dump. `withhold_dumps` replaces each dump-shaped run with `WITHHELD`:
 
 - hex: more than 32 bytes' worth of hex digits, bare (`0x` or `\\x` first, as PostgreSQL
-  prints `bytea`, included) or as groups separated by spaces, colons or commas, or as byte
-  pairs separated by dashes (`bytes.hex("-")`, .NET's `BitConverter`), including `xxd`,
-  `hexdump -C` and `od` lines. A UUID never counts: it names something;
+  prints `bytea`, included) or as groups separated by spaces, colons or commas, or by dashes:
+  byte pairs (`bytes.hex("-")`, .NET's `BitConverter`), or three or more groups of one wider
+  even width with a hex letter among them (`bytes.hex("-", 2)`; a date or a dashed number
+  is not one), including `xxd`, `hexdump -C` and `od` lines. A UUID never counts: it names
+  something;
 - base64, standard or URL-safe, encoding more than 32 bytes. The run must look random (both
   cases, short word pieces, few separators), so identifiers, paths and long test names pass,
   and a run of hex digits alone is judged as hex (a lone SHA-256 passes);
@@ -17,18 +19,20 @@ hex or base64 dump. `withhold_dumps` replaces each dump-shaped run with `WITHHEL
 - raw bytes: a line with 8 or more replacement or control characters. Tab, a line's final
   carriage return and ANSI colour codes do not count.
 
-The text is scanned in the redactor's normal form (`normalize`: NFKC, format characters
-dropped) and comes back in it, so zero-width characters or full-width digits cannot hide a
-dump that redaction would then put back together; both callers redact right after, which
-gives the same form, so normal output is unchanged.
+Dumps are looked for on the redactor's view A of each line (NFKC, format characters
+dropped), so zero-width characters or full-width digits cannot hide one that redaction would
+put back together. They are replaced in the NFKC text with its format characters kept,
+through an index map, so the redactor's view B (format characters as spaces) still finds a
+secret glued to one. Text with nothing withheld comes back exactly as it was.
 
 A line made of nothing but dump material (give or take an `xxd` or `hexdump` offset and text
 column, quotes, brackets, commas, a `b` prefix or pytest's `E`) joins the lines next to it, so
 a dump split across lines is held back as one run, even when each line alone is small. So do
 lines that print one piece of 8 bytes or more after the same short label (`row 3: <hex>`, a
-log record's prefix), numbers in the label aside; a hash listing (`sha256sum`, `git ls-tree`)
-has text after its hash and stays. On any other line, a run that is large enough on its own
-is replaced in place and the rest of the line is kept. A byte list is replaced in place only
+log record's prefix), numbers in the label aside: each piece is held back and each label
+kept, counted as one run. A hash listing (`sha256sum`, `git ls-tree`) has text after its
+hash and stays. On any other line, a run that is large enough on its own is replaced in
+place and the rest of the line is kept. A byte list is replaced in place only
 when it is bracketed, so a coverage report's "Missing" column passes.
 
 Pure and thread-safe: the build tools call it on a worker thread, and it never touches the
@@ -39,13 +43,12 @@ lines.
 
 from __future__ import annotations
 
+import unicodedata
 from collections.abc import Iterator
 from dataclasses import dataclass
 from fractions import Fraction
 
 import regex
-
-from firstline.safety.redact import normalize
 
 __all__ = [
     "BYTE_LIST_MIN",
@@ -92,10 +95,10 @@ _HEX = regex.compile(
     r"|(?:0[xX]|\\x)?+(?P<hex>[0-9A-Fa-f]++))"
     r"(?![0-9A-Za-z_])"
 )
-_HEX_SEP = regex.compile(r"[ \t]{1,2}|[ \t]?[,:][ \t]?")
+_HEX_SEP = regex.compile(r"[ \t]{1,2}|[ \t]?,[ \t]?|:")
 _HEX_ONLY = regex.compile(r"[0-9A-Fa-f-]++")
 _HEX_LETTER = regex.compile(r"[A-Fa-f]")
-_HEX_WORD = regex.compile(r"[ \t]*+[0-9A-Fa-f]{7,8}+[ \t]*+")
+_HEX_WORD = regex.compile(r"[ \t]*+[0-9A-Fa-f]{8}+[ \t]*+")
 # An `xxd` (`00000000: 8950`), `hexdump -C` (`00000000  89 50`) or `od` offset.
 _OFFSET = regex.compile(
     r"[ \t]*+(?:0[xX])?+[0-9A-Fa-f]{4,16}+(?::[ \t]?|[ \t]{1,2})(?=[0-9A-Fa-f])"
@@ -135,12 +138,14 @@ class _Line:
 
 
 def withhold_dumps(text: str) -> tuple[str, int]:
-    """`text` in the redactor's normal form with each dump-shaped run replaced by `WITHHELD`,
-    and how many were replaced."""
-    if not text.isascii():
-        text = normalize(text)
-    lines = text.split("\n")
-    scans = [_scan(line) for line in lines]
+    """`text` with each dump-shaped run replaced by `WITHHELD`, and how many were replaced.
+
+    With anything replaced, the text comes back in NFKC with its format characters kept;
+    with nothing replaced, exactly as it was.
+    """
+    source = text if text.isascii() else unicodedata.normalize("NFKC", text)
+    lines = [_View.of(line) for line in source.split("\n")]
+    scans = [_scan(line.text) for line in lines]
     out: list[str] = []
     count = 0
     i = 0
@@ -151,9 +156,14 @@ def withhold_dumps(text: str) -> tuple[str, int]:
             while j < len(lines) and (scans[j].full, scans[j].label) == (first.full, first.label):
                 total += scans[j].score
                 j += 1
-        # One labelled line is left to the in-place pass, which keeps its label.
-        if total >= _WHOLE and (first.full or j - i > 1):
-            out.append(WITHHELD)
+        if total >= _WHOLE:
+            if first.full:
+                out.append(WITHHELD)
+            else:  # labelled lines: each piece goes, each label stays
+                for k in range(i, j):
+                    kept, n = _relabel(lines[k], scans[k].spans)
+                    out.append(kept)
+                    count += n
             count += 1
             i = j
             continue
@@ -162,7 +172,7 @@ def withhold_dumps(text: str) -> tuple[str, int]:
             out.append(kept)
             count += n
         i = max(j, i + 1)
-    return "\n".join(out), count
+    return ("\n".join(out), count) if count else (text, 0)
 
 
 def withheld_note(count: int) -> str:
@@ -171,6 +181,31 @@ def withheld_note(count: int) -> str:
     return (
         f"[{count} byte {dumps} withheld: Firstline does not show binary file content to the model]"
     )
+
+
+@dataclass(frozen=True, slots=True)
+class _View:
+    """One line of the NFKC text (`line`) and the redactor's view A of it (`text`: format
+    characters dropped). `index[k]` is where `text[k]` sits in `line` (None: the same)."""
+
+    line: str
+    text: str
+    index: tuple[int, ...] | None
+
+    @classmethod
+    def of(cls, line: str) -> _View:
+        if line.isascii():
+            return cls(line, line, None)
+        keep = [k for k, ch in enumerate(line) if unicodedata.category(ch) != "Cf"]
+        if len(keep) == len(line):
+            return cls(line, line, None)
+        return cls(line, "".join([line[k] for k in keep]), tuple(keep))
+
+    def at(self, start: int, end: int) -> tuple[int, int]:
+        """The span `[start, end)` of `text` (not empty) as a span of `line`."""
+        if self.index is None:
+            return start, end
+        return self.index[start], self.index[end - 1] + 1
 
 
 def _scan(line: str) -> _Line:
@@ -238,26 +273,54 @@ def _offset_line(line: str) -> Fraction | None:
 
 def _hex_runs(line: str) -> Iterator[tuple[int, int, int]]:
     """(start, end, hex digits) of each run of hex groups. Groups join a run only when both
-    have an even number of digits and a space, colon or comma separates them, or a dash
-    separates two byte pairs (`38-b4`, never a date's `2026-12`). A UUID ends a run."""
+    have an even number of digits and a space, a comma or a colon separates them, or a dash
+    separates two byte pairs (`38-b4`, never a date's `2026-12`) or groups of a dash chain
+    (`_dash_chains`). A UUID ends a run."""
+    groups = [(m.start(), m.end(), m.group("hex")) for m in _HEX.finditer(line)]
+    chained = _dash_chains(line, groups)
     start = end = digits = last = 0  # last: the run's last group's digits (0: no run)
-    for m in _HEX.finditer(line):
-        group = m.group("hex")
+    for k, (s, e, group) in enumerate(groups):
         if group is None:  # a UUID
             if last:
                 yield start, end, digits
             last = 0
             continue
         n = len(group)
-        if last and _joins(line[end : m.start()], last, n):
-            end, digits = m.end(), digits + n
+        if last and (k in chained or _joins(line[end:s], last, n)):
+            end, digits = e, digits + n
         else:
             if last:
                 yield start, end, digits
-            start, end, digits = m.start(), m.end(), n
+            start, end, digits = s, e, n
         last = n
     if last:
         yield start, end, digits
+
+
+def _dash_chains(line: str, groups: list[tuple[int, int, str | None]]) -> set[int]:
+    """Which groups join the one before them across a dash as part of a chain of three or
+    more groups of one even width over 2 with a hex letter among them (`8950-4e47-0d0a`):
+    a date (`2026-12-04`), a dashed number (`1234-5678-9012`) or a UUID never is one."""
+    chained: set[int] = set()
+    k = 0
+    while k < len(groups):
+        first = groups[k][2]
+        width = len(first) if first is not None else 0
+        m = k + 1
+        if width > 2 and width % 2 == 0:
+            while m < len(groups):
+                group = groups[m][2]
+                if group is None or len(group) != width:
+                    break
+                if line[groups[m - 1][1] : groups[m][0]] != "-":
+                    break
+                m += 1
+        if m - k >= 3 and any(
+            _HEX_LETTER.search(line, groups[x][0], groups[x][1]) for x in range(k, m)
+        ):
+            chained.update(range(k + 1, m))
+        k = m
+    return chained
 
 
 def _joins(gap: str, before: int, after: int) -> bool:
@@ -323,10 +386,12 @@ def _escapes(line: str) -> Iterator[_Span]:
 
 def _escape_run(line: str, start: int, end: int, n: int) -> _Span:
     """The run widened to its bytes literal's quotes when they are close, so the printable
-    bytes at either end of the literal go with it."""
+    bytes at either end of the literal go with it. The opening quote follows a `b`; a
+    quote among the bytes does not, as a rule."""
     head = max(0, start - _ESCAPE_REACH)
     before = line[head:start]
-    quote = max(before.rfind("'"), before.rfind('"'))
+    opening = max(before.rfind("b'"), before.rfind('b"'))
+    quote = opening + 1 if opening >= 0 else max(before.rfind("'"), before.rfind('"'))
     if quote >= 0:
         start = head + quote + 1
     after = line[end : end + _ESCAPE_REACH]
@@ -388,15 +453,24 @@ def _alnum_outside(line: str, spans: tuple[_Span, ...]) -> int:
     return count + sum(map(str.isalnum, line[pos:]))
 
 
-def _in_place(line: str, spans: tuple[_Span, ...]) -> tuple[str, int]:
+def _in_place(view: _View, spans: tuple[_Span, ...]) -> tuple[str, int]:
     parts: list[str] = []
     pos = n = 0
     for s in spans:
         if s.inline >= _WHOLE:
-            parts += (line[pos : s.start], WITHHELD)
-            pos = s.end
+            start, end = view.at(s.start, s.end)
+            parts += (view.line[pos:start], WITHHELD)
+            pos = end
             n += 1
     if not n:
-        return line, 0
-    parts.append(line[pos:])
+        return view.line, 0
+    parts.append(view.line[pos:])
     return "".join(parts), n
+
+
+def _relabel(view: _View, spans: tuple[_Span, ...]) -> tuple[str, int]:
+    """A labelled line with its piece and what follows it (a text column) held back, its
+    label kept; runs in the label large enough on their own go in place, and are counted."""
+    start, _ = view.at(spans[-1].start, spans[-1].end)
+    label, n = _in_place(_View(view.line[:start], view.text, view.index), spans[:-1])
+    return label + WITHHELD + ("\r" if view.line.endswith("\r") else ""), n

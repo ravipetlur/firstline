@@ -1031,7 +1031,22 @@ def test_stored_output_tail_holds_back_hidden_labelled_and_dashed_dumps() -> Non
     env.run_build()
     _, _, out = env.build_run()
     stored = out["test_runs"]["output"][0]["output_tail"]
-    assert stored == f"{WITHHELD}\nok\n{WITHHELD}\nok\n{WITHHELD}\n1 failed"
+    rows = "\n".join(f"chunk {n}: {WITHHELD}" for n in range(4))  # labels kept
+    assert stored == f"{WITHHELD}\nok\n{rows}\nok\n{WITHHELD}\n1 failed"
+
+
+def test_stored_output_tail_keeps_format_characters_for_the_redactor() -> None:
+    # A key glued to a letter by a zero-width space: the redactor's view B reads that as a
+    # space and catches the key, so holding the dump back must keep the format character.
+    hidden = "\u200b".join(f"{b:02x}" for b in random.Random(7).randbytes(64))
+    tail = f"env: AKIAABCDEFGHIJKLMNOP\u200bX\n{hidden}\n1 failed"
+    loud = FakeTestRunner({REPO: [TestRun(exit_code=1, duration_s=2.0, output_tail=tail)]})
+    env = BuildEnv(runner=loud)
+    env.run_build()
+    _, _, out = env.build_run()
+    stored = out["test_runs"]["output"][0]["output_tail"]
+    assert "ABCDEFGHIJKLMNOP" not in stored
+    assert stored.startswith("env: <SECRET_") and stored.endswith(f"X\n{WITHHELD}\n1 failed")
 
 
 def test_auto_moved_to_suggest_before_a_deferred_pr_opens_by_a_click() -> None:

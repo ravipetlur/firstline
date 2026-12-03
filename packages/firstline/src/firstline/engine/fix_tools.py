@@ -3,8 +3,9 @@
 `BuildTools` implements `FixTools`. The adapter calls it on a worker thread (a test run takes
 minutes and the event loop must keep serving the watchdog), so it never touches the database
 and never uses the request's Redactor, which is not thread-safe: `run_tests` answers with the
-runner's text in the redactor's normal form, byte dumps held back (`withhold_dumps` is pure),
-and the adapter redacts it on the event loop before the model sees it.
+runner's text with byte dumps held back (`withhold_dumps` is pure, and keeps the format
+characters the redactor reads), and the adapter redacts it on the event loop before the model
+sees it.
 
 The adapter already runs one call at a time; a lock here is a second layer around every
 workspace change and the copy of the scratch tree for a test run. Each run copies the scratch
@@ -36,9 +37,8 @@ COPY_FAILED = "could not prepare a copy of the change for testing; try again lat
 def _answer(run: TestRun, max_chars: int) -> str:
     """`exit=<code> duration=<s>s`, what stopped the run if anything, then the output's end.
 
-    Byte dumps are held back on the whole output (in the redactor's normal form) before it is
-    cut to `max_chars`, so the cut never leaves a dump's piece large enough to pass; a note at
-    the end says how many.
+    Byte dumps are held back on the whole output before it is cut to `max_chars`, so the cut
+    never leaves a dump's piece large enough to pass; a note at the end says how many.
     """
     code = "none" if run.exit_code is None else str(run.exit_code)
     head = f"exit={code} duration={run.duration_s:.1f}s"

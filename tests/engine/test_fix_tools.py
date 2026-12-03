@@ -173,8 +173,25 @@ def test_run_tests_answer_holds_back_labelled_and_dashed_dumps(tmp_path: Path) -
     tail = f"{labelled}\nok\nActual: {DUMPED.hex('-').upper()}\n1 failed"
     run = TestRun(exit_code=1, duration_s=0.5, output_tail=tail)
     env = Env(tmp_path, FakeTestRunner({REPO: [run]}))
+    rows = "\n".join(f"row {i}: {WITHHELD}" for i in range(0, 64, 16))  # labels kept
     assert env.tools.run_tests() == (
-        f"exit=1 duration=0.5s\n{WITHHELD}\nok\nActual: {WITHHELD}\n1 failed\n{withheld_note(2)}"
+        f"exit=1 duration=0.5s\n{rows}\nok\nActual: {WITHHELD}\n1 failed\n{withheld_note(2)}"
+    )
+
+
+def test_run_tests_answer_keeps_format_characters_for_the_redactor(tmp_path: Path) -> None:
+    # The adapter's redactor reads a format character as a space (its view B): that is what
+    # separates a key glued to a letter. The answer keeps it; only the dump goes.
+    glued = "env: AKIAABCDEFGHIJKLMNOP\u200bX"
+    hidden = "\u200b".join(f"{b:02x}" for b in DUMPED)
+    runs = [
+        TestRun(exit_code=1, duration_s=0.5, output_tail=glued),
+        TestRun(exit_code=1, duration_s=0.5, output_tail=f"{glued}\n{hidden}"),
+    ]
+    env = Env(tmp_path, FakeTestRunner({REPO: runs}))
+    assert env.tools.run_tests() == f"exit=1 duration=0.5s\n{glued}"
+    assert env.tools.run_tests() == (
+        f"exit=1 duration=0.5s\n{glued}\n{WITHHELD}\n{withheld_note(1)}"
     )
 
 
