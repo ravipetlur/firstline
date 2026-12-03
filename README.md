@@ -220,8 +220,11 @@ CI runs the same checks plus a [gitleaks](https://github.com/gitleaks/gitleaks) 
   Jira, Slack and three model providers.
 - **Phase 1, investigate (done):** the investigate lane, log summaries, the code reader,
   GitHub Issues and the admin UI.
-- **v0.5, fix lane:** spec, review and draft PR; Zendesk; Postgres; a data gateway.
-- **v1.0:** a stable connector SDK and config, and a security review.
+- **v0.5, fix lane:** spec, review and draft PR; a `CodeAgent` interface with Firstline's own
+  agent loop as the default and an external coding agent (sandboxed) as the option; Zendesk;
+  Postgres; a first cut of the data gateway; connector contracts published as JSON Schema.
+- **v1.0:** a stable connector SDK and config, a TypeScript connector SDK, the full data
+  gateway, and a security review.
 
 The full plan, with every decision and its reasoning, is in [docs/PLAN.md](docs/PLAN.md).
 The specs and build plans each part was built from are in

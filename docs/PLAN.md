@@ -2,8 +2,10 @@
 
 Plan and proposed structure for an open-source tool that any team can run against its own ticket system, code host, logs and chat.
 
-Status: reviewed 1 Dec 2026 (CEO + eng review). Decisions are in section 10 and override earlier sections where they differ.
+Status: reviewed 1 Dec 2026 (CEO + eng review); owner decisions updated 3 Dec 2026. Decisions are in section 10 and override earlier sections where they differ.
 
+> **Provenance.** Firstline is an independent project, owned and published by its author under their own GitHub account. It is not derived from, and is not a release of, any employer's or third party's code. Its design is Firstline's own.
+>
 > **From-scratch rule.** Firstline is written from scratch. No third-party code, prompts, ticket data, customer names or internal URLs are copied in. Every fixture is synthetic.
 
 ---
@@ -109,6 +111,8 @@ flowchart LR
 ### Connector contracts
 
 Each connector is a small Python class implementing one interface, discovered through entry points (`firstline.connectors`). Third parties can ship connectors as separate packages.
+
+The core is Python. The connector contracts are also published as a language-neutral schema (JSON Schema; protobuf if a binary transport is ever needed), so a connector written with the **TypeScript connector SDK** can plug in as an out-of-process connector. Writes still go only through Writeback, whatever language the connector is written in (decision D3).
 
 | Interface | Methods (sketch) | v1 implementations | Later |
 | --- | --- | --- | --- |
@@ -271,8 +275,8 @@ This ladder is the product as much as the code is. Ship it as `docs/operating-gu
 | --- | --- | --- |
 | **0. Foundations** (2–3 wks) | New repo, written from scratch. Implement engine, Case model, writeback + autonomy, redaction, quote guard, LLM gateway + budget, SQLite store, CLI. Jira connector, Slack notifier, Anthropic provider. Triage + assist lanes with generic prompts | `firstline replay` over synthetic fixtures runs in CI, shadow, zero writes, balanced ledger; unit and connector contract tests green; live JSM smoke run optional |
 | **1. MVP / v0.1** (4–6 wks) | GitHub Issues source, GitHub code host (read), Loki + Datadog + Elastic log summaries, `investigate` lane, cluster alerts, daily digest, admin UI (review, settings, health), `replay` + agreement metrics, docs site | Two design partners running in shadow for 2 weeks |
-| **2. v0.5** (6–8 wks) | `fix` lane (spec → review → draft PR), Zendesk source, Postgres + Redis, Helm chart, Gateway sidecar (Postgres named queries), MCP client for read tools, MCP server mode, Wilson gates in UI | One partner with notes in `auto` and a measured triage agreement number |
-| **3. v1.0** | Connector SDK frozen, GitLab, CloudWatch, Sentry, Teams, Linear, OpenAI-compatible provider, Terraform modules, eval suites published | Stable config schema, semver, security review done |
+| **2. v0.5** (6–8 wks) | `fix` lane (spec → review → draft PR), `CodeAgent` interface with both backends (Firstline's own agent loop as the default, and an external coding agent in a sandbox), Zendesk source, Postgres + Redis, Helm chart, Gateway sidecar (first cut: Postgres named queries), connector contracts published as JSON Schema, MCP client for read tools, MCP server mode, Wilson gates in UI | One partner with notes in `auto` and a measured triage agreement number |
+| **3. v1.0** | Connector SDK frozen (Python), **TypeScript connector SDK** on the published schema, **full Gateway** (named queries with typed args, tenant from the signed request, masked rows, audit of shape not values; Postgres, MySQL and HTTP JSON sources), GitLab, CloudWatch, Sentry, Teams, Linear, Terraform modules, eval suites published | Stable config schema, semver, security review done |
 | Later | Customer reply drafts lane (opt-in, gated), Freshdesk/Intercom, multi-tenant hosted option | |
 
 ### Work breakdown for phase 0
@@ -307,10 +311,9 @@ The original ten items, as decided in review (section 10). Each item is implemen
 
 ## 8. Open questions
 
-1. Python-only, or a TypeScript connector SDK too (many SaaS SDKs and MCP servers are TS)?
-2. Which two design partners, and which stacks do they use? That decides the v0.1 connector list.
-3. Should the code-reading agent run as our own agent loop, or delegate to an existing coding agent (OpenHands, Claude Agent SDK, Aider) in a sandbox? See [prior-art.md](prior-art.md). (Answered by decision D4.)
-4. How much of the Gateway (data proxy) to ship in v1: it is the strongest safety story, and also the hardest part to install.
+1. Which two design partners, and which stacks do they use? **Still open** (R3). Without partners, the v0.1 connector list is the most common stack: Jira, GitHub, Slack and one log source.
+
+Answered on 3 Dec 2026 (section 10): TypeScript connector SDK (D3), our own agent loop or an external coding agent (D4), and how much of the Gateway ships in v1 (D7).
 
 ---
 
@@ -322,7 +325,7 @@ Moved to [prior-art.md](prior-art.md): the survey table and what Firstline takes
 
 ## 10. Decisions (review, 1 Dec 2026)
 
-Reviewed with a CEO/strategy pass and an engineering pass (independent Claude reviewers). The owner decided D1–D5 (D5 added after review: multi-provider LLM backends); the rest follow from the hard constraints or are safety fixes.
+Reviewed with a CEO/strategy pass and an engineering pass (independent Claude reviewers). The owner decided D1–D7 (D5 added after review: multi-provider LLM backends; D3 and D4 revised and D6–D7 added on 3 Dec 2026); the rest follow from the hard constraints or are safety fixes.
 
 ### Owner decisions
 
@@ -330,17 +333,19 @@ Reviewed with a CEO/strategy pass and an engineering pass (independent Claude re
 | --- | --- | --- | --- |
 | D1 | Phase 0 scope: triage + assist (as planned) or investigate-first? | **Keep the planned ten items**, hardened per the eng review | The strategy review argued triage/notes are commodity and the differentiator is investigate. Accepted as the Phase 1 headline: the `investigate` lane is the first Phase 1 deliverable |
 | D2 | Name | **Keep "Firstline"** as the working name | PyPI `firstline` free; GitHub `firstline` and `firstline-dev` taken, `firstlinehq` free; firstline .com/.dev/.ai/.io/.sh registered, `getfirstline.dev` and `firstline.run` free (DNS check, 1 Dec 2026). Same-market names exist: firstline.cc (support chatbot builder), First Line Software (AI support agent). Trademark search (USPTO/EUIPO class 9/42) before announcing |
-| D3 | Python-only or TypeScript SDK too? (Q2) | **Python-only**; TS-ecosystem tools are consumed as read-only MCP servers | Revisit only if connector contributors ask |
+| D3 | Python-only or TypeScript SDK too? (Q2) | **Both** (revised 3 Dec 2026). The core stays Python. Connector contracts are published as a schema (JSON Schema, protobuf if needed), and a TypeScript connector SDK lets a TS connector plug in. Schema in v0.5, TS SDK in v1.0 | Replaces "Python-only" (1 Dec). TS connectors run out of process; writes still go only through Writeback. Read-only MCP servers remain a quick way to add a source |
 | D5 | LLM backends | **Claude (default), OpenAI and Gemini in Phase 0**, behind one `Provider` interface; the OpenAI adapter also takes a `base_url` for OpenAI-compatible / self-hosted servers. Vendor SDKs are optional extras, imported only in `firstline/llm/providers/` | Unpriced models fail closed (`llm.pricing` in config). Redaction and scrub are identical for every provider. The delegated code agent (D4) defaults to the Claude Agent SDK; other vendors' agents are a Phase 1+ question |
-| D4 | Own agent loop or delegate? (Q4) | **Delegate** in Phase 1+: default `CodeAgent` backend is the Claude Agent SDK (Python) in a sandbox, OpenHands optional | Firstline owns the single-call lanes, the tool allowlists and every safety guard around the agent |
+| D4 | Own agent loop or delegate? (Q4) | **Ship both** (revised 3 Dec 2026), behind one `CodeAgent` interface: `local` (Firstline's own agent loop) and an external coding agent in a sandbox (Claude Agent SDK or OpenHands). A setting (`code_agent.backend`) picks the default; out of the box it is `local` | Replaces "delegate" (1 Dec). The investigate lane shipped in Phase 1 on the Claude Agent SDK; it moves behind `CodeAgent` with the fix lane (v0.5). Firstline owns the tool allowlists and every safety guard around either backend |
+| D6 | Provenance | **Independent project** under the owner's own GitHub. Not derived from, and not a release of, any employer's code. No employer is named anywhere: docs, code, comments, examples, commit messages or "inspired by" lines | Repo and full history scanned on 3 Dec 2026: clean |
+| D7 | Gateway in v1 (Q4) | **Ship the full Gateway in v1.0**: first cut (Postgres named queries) in v0.5, full Gateway (typed args, signed tenant, masking, shape-only audit, more sources) in v1.0 | Supersedes R2's "stays the v0.5 design". Still optional to install; logs keep going through vendor APIs as `LogSummary` |
 
 ### Decided by constraint or review
 
 | # | Topic | Decision |
 | --- | --- | --- |
 | R1 | From scratch | **Written from scratch.** Nothing is copied from other codebases. Fixtures are synthetic only |
-| R2 | Q5 Gateway | Not in Phase 0 or v0.1. Logs go read-only through vendor APIs, returned as `LogSummary`. Gateway stays the v0.5 design |
-| R3 | Q3 design partners | **Open, owner to act.** Recruit from OSS / indie SaaS communities before Phase 1 code; their stacks choose the v0.1 connectors |
+| R2 | Q5 Gateway | Not in Phase 0 or v0.1. Logs go read-only through vendor APIs, returned as `LogSummary`. First cut in v0.5, full Gateway in v1.0 (D7) |
+| R3 | Q3 design partners | **Open, owner to act.** Recruit from OSS / indie SaaS communities; their stacks choose further connectors. Without partners, the connector list is the most common stack: Jira, GitHub, Slack and one log source |
 | R4 | Packaging | uv workspace with **one package** (`firstline`) in Phase 0; connectors are modules with extras (`[jira]`, `[slack]`, `[anthropic]`) and the `firstline.connectors` entry-point group. Split into packages when the connector SDK freezes (v1.0) |
 | R5 | Queue | A SQLite table is the queue (leases, attempts, dead letter); no separate in-process queue |
 | R6 | Writeback scope | Writeback owns all external effects, Slack included (safety model item 11) |
