@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -621,9 +621,15 @@ def test_spec_retryable_not_started_releases_and_retries() -> None:
     assert isinstance(exc, RetryableError) and not isinstance(exc, PermanentError)
     assert str(exc) == "agent provider unavailable; retrying later"
     run_id, status, out = env.spec_run()
-    assert status == "failed" and out["error"].endswith("retrying later")
+    assert (status, out["reason"]) == ("skipped", "deferred: agent_provider_unavailable")
+    assert out["error"].endswith("retrying later")
+    assert out["agent"] == {"output": {"spec": None, "error": "429"}}
     assert [r["status"] for r in env.ledger_rows(run_id)] == ["released"]
     assert env.ledger.spent("run", run_id) == D(0)
     assert env.spec_rows() == []
-    row = env.conn.execute("SELECT state, attempts FROM jobs WHERE stage='fix_spec'").fetchone()
-    assert row["state"] == "queued"
+    row = env.conn.execute(
+        "SELECT state, attempts, not_before FROM jobs WHERE stage='fix_spec'"
+    ).fetchone()
+    # Deferred five minutes, no attempt used.
+    assert (row["state"], row["attempts"]) == ("queued", 0)
+    assert row["not_before"] == iso(env.clock.now + timedelta(minutes=5))

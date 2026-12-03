@@ -33,8 +33,9 @@ the agent was called is never retried. `fix_pr` jobs (an approver's "Open draft 
    wall-clock deadline `max_wall_seconds` from now. The checkpoint wrapper sets the tools'
    `stop` event when the checkpoint says stop (lost lease, kill switch), which kills a running
    test container; `stop` is also set when the agent returns or raises. The SDK gets 0.8x the
-   reservation. The spend is settled; `started=False` (nothing booked) is released, puts the
-   spec back to `approved` and defers the job a few minutes.
+   reservation. The spend is settled; `started=False` (nothing booked; also
+   `retryable`, the provider being unavailable) is released, puts the spec back to `approved`
+   and defers the job a few minutes without using an attempt.
 8. A terminal other than `completed` fails the spec (`terminal:<state>`), as does no report
    (`no_output`). The change is the snapshot against the scratch tree: none fails the spec
    (`no_change`); `check_change` on the whole change fails it with its reasons.
@@ -95,7 +96,7 @@ from firstline.config import FixConfig
 from firstline.connectors.base import PermanentError, RetryableError
 from firstline.connectors.code.catalog import FixRepoSpec, RepoSpec
 from firstline.connectors.code.guarded import DEFAULT_LIMITS
-from firstline.engine.agent_spend import SDK_BUDGET_SHARE
+from firstline.engine.agent_spend import NOT_STARTED_RETRY, SDK_BUDGET_SHARE
 from firstline.engine.agent_stage import (
     AgentStage,
     Progress,
@@ -156,8 +157,6 @@ WITHHELD_REASONS = "the change fails the final checks (reasons withheld by the s
 PR_TEXT_WITHHELD = "draft PR text fails the scrub"
 NOT_SENT = "draft PR not sent"
 INTERRUPTED = "interrupted"
-# How long a refusal waits before the job is tried again (it is deferred, never spun).
-NOT_STARTED_RETRY = timedelta(minutes=5)
 PR_RETRY = timedelta(minutes=2)  # a draft PR refused for a passing reason (fence, host)
 # The draft_pr outcomes after which a fix_pr job opens the PR later instead.
 _PR_LATER = frozenset({WriteOutcome.REFUSED_CAP, WriteOutcome.REFUSED_STALE_FENCE})
@@ -555,24 +554,22 @@ class FixBuildJob:
         out["sandbox_active"] = result.sandbox_active
         runs = list(tools.runs)
         out["test_runs"] = hooks.stored([self._stored_run(r, redactor) for r in runs], redactor)
-        if not result.started and result.retryable:
-            # The provider was unavailable: nothing was billed, so the spec goes back to
-            # approved and the job retries later.
-            out.update(reason="agent_provider_unavailable", terminal=result.terminal)
-            if self._fixes.transition(row.id, FixStatus.APPROVED, expect={FixStatus.BUILDING}):
-                out["spec_status"] = FixStatus.APPROVED.value
-            progress.spent = False
-            raise RetryableError("agent provider unavailable; retrying later")
         if not result.started:
             # The agent proved no model request was made: nothing was booked, so the spec goes
-            # back to approved and the job is tried again a little later.
-            out.update(reason="agent_not_started", terminal=result.terminal)
+            # back to approved and the job is tried again a little later (no attempt used).
+            # `retryable`: the provider was unavailable, a cause kept apart in the reason.
+            reason = "agent_provider_unavailable" if result.retryable else "agent_not_started"
+            out.update(reason=reason, terminal=result.terminal)
+            out["agent"] = hooks.stored({"report": None, "error": result.error}, redactor)
             if self._fixes.transition(row.id, FixStatus.APPROVED, expect={FixStatus.BUILDING}):
                 out["spec_status"] = FixStatus.APPROVED.value
             progress.spent = False
-            raise RetryableError(
-                f"{LANE}: agent_not_started", retry_at=self._clock() + NOT_STARTED_RETRY
+            message = (
+                "agent provider unavailable; retrying later"
+                if result.retryable
+                else f"{LANE}: agent_not_started"
             )
+            raise RetryableError(message, retry_at=self._clock() + NOT_STARTED_RETRY)
         return self._conclude(
             job, redactor, run_id, hooks, row, spec, repo_spec, ready, result, runs, out
         )

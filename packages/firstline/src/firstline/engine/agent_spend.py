@@ -13,7 +13,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -24,13 +24,16 @@ from firstline.llm.types import UnknownModelError, Usage
 from firstline.ports.agent import AgentRunInfo, ModelSpend
 from firstline.store import audit
 
-__all__ = ["ACTOR", "SDK_BUDGET_SHARE", "release_quietly", "settle_agent_run"]
+__all__ = ["ACTOR", "NOT_STARTED_RETRY", "SDK_BUDGET_SHARE", "release_quietly", "settle_agent_run"]
 
 log = logging.getLogger(__name__)
 
 ACTOR = "engine"
 # The SDK's own budget stop sits below the reservation, so the ledger ceiling is rarely reached.
 SDK_BUDGET_SHARE = Decimal("0.8")
+# How long a run that did not start (provider unavailable) waits before the job is tried
+# again: the job is deferred, never spun, and no attempt is used.
+NOT_STARTED_RETRY = timedelta(minutes=5)
 
 
 def _usage(spend: list[ModelSpend]) -> Usage:

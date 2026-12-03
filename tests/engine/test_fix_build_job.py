@@ -1265,8 +1265,12 @@ def test_build_retryable_not_started_releases_and_retries() -> None:
     assert isinstance(exc, RetryableError) and not isinstance(exc, PermanentError)
     assert str(exc) == "agent provider unavailable; retrying later"
     run_id, status, out = env.build_run()
-    assert status == "failed" and out["error"].endswith("retrying later")
+    assert (status, out["reason"]) == ("skipped", "deferred: agent_provider_unavailable")
+    assert out["error"].endswith("retrying later")
+    assert out["agent"] == {"output": {"report": None, "error": None}}
     assert [r["status"] for r in env.ledger_rows(run_id)] == ["released"]
     assert env.ledger.spent("run", run_id) == D(0)
     assert env.spec().status is FixStatus.APPROVED
-    assert env.job_row("fix_build")["state"] == "queued"
+    row = env.job_row("fix_build")
+    assert (row["state"], row["attempts"]) == ("queued", 0)  # deferred, no attempt used
+    assert row["not_before"] == iso(T0 + timedelta(minutes=5))

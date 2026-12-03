@@ -31,7 +31,9 @@ second investigation of the same revision).
    agent, once the lease is lost or the kill switch is on.
 7. Calls the agent. A result with `started=False` (the agent proved it made no model request:
    it was never launched, or never handed the prompt) releases the reservation and ends the
-   run SKIPPED (`agent_not_started`, the agent's reason stored behind the scrub).
+   run SKIPPED (`agent_not_started`, the agent's reason stored behind the scrub). With
+   `retryable` too (the provider was unavailable) the job is deferred a few minutes instead,
+   no attempt used.
 8. Otherwise settles the ledger (`agent_spend.settle_agent_run`), one rule for every
    terminal: pricing.toml applied to the SDK's per-model usage when it reported any; else the
    SDK's own total cost when it reported one; else (no usage report at all, or the agent
@@ -80,7 +82,12 @@ from firstline.connectors.base import (
     PermanentError,
     RetryableError,
 )
-from firstline.engine.agent_spend import SDK_BUDGET_SHARE, release_quietly, settle_agent_run
+from firstline.engine.agent_spend import (
+    NOT_STARTED_RETRY,
+    SDK_BUDGET_SHARE,
+    release_quietly,
+    settle_agent_run,
+)
 from firstline.lanes._prompting import render_case
 from firstline.lanes.investigate import RepoEntry, proposals, select_repos, validate_finding
 from firstline.lanes.triage import TriageVerdict
@@ -335,8 +342,15 @@ class InvestigateJob:
         try:
             status = self._execute(job, case, redactor, run_id, hooks, progress)
         except BaseException as exc:
-            progress.output["error"] = hooks.safe_error(exc, redactor)
-            self._runs.finish(run_id, RunStatus.FAILED, progress.output)
+            out = progress.output
+            out["error"] = hooks.safe_error(exc, redactor)
+            if not progress.spent and isinstance(exc, RetryableError) and exc.retry_at is not None:
+                # Deferred, nothing spent: a skip until `retry_at`, not a failure.
+                why = out.get("reason")
+                out["reason"] = f"deferred: {why if isinstance(why, str) and why else out['error']}"
+                self._runs.finish(run_id, RunStatus.SKIPPED, out)
+                raise
+            self._runs.finish(run_id, RunStatus.FAILED, out)
             if progress.spent and isinstance(exc, RetryableError | LLMRetryable):
                 raise PermanentError(
                     f"investigation failed after the agent ran: {type(exc).__name__}"
@@ -452,8 +466,14 @@ class InvestigateJob:
                 self._ledger.release(rid)
                 if result.retryable:
                     # The provider was unavailable: nothing was billed, so try again later.
+                    # The job waits a few minutes (no attempt used) and tries again.
+                    out.update(reason="agent_provider_unavailable", terminal=result.terminal)
+                    out["agent"] = hooks.stored({"finding": None, "error": result.error}, redactor)
                     progress.spent = False
-                    raise RetryableError("agent provider unavailable; retrying later")
+                    raise RetryableError(
+                        "agent provider unavailable; retrying later",
+                        retry_at=self._clock() + NOT_STARTED_RETRY,
+                    )
                 out.update(reason="agent_not_started", terminal=result.terminal)
                 out["agent"] = hooks.stored({"finding": None, "error": result.error}, redactor)
                 return RunStatus.SKIPPED

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -1041,10 +1042,18 @@ def test_investigate_retryable_not_started_releases_and_retries(tmp_path: Path) 
     env = InvEnv(tmp_path, agent=FakeCodeAgent({KEY: result}))
     _triage_then_investigate(env)
     run_id, status, out = env.inv_run()
-    # A retryable error (not the permanent one an agent that ran gets): the job is queued again.
-    assert status == "failed"
+    # A retryable error (not the permanent one an agent that ran gets): the job is deferred.
+    assert status == "skipped"
+    assert out["reason"] == "deferred: agent_provider_unavailable"
     assert out["error"].endswith("agent provider unavailable; retrying later")
+    assert out["agent"] == {"output": {"finding": None, "error": "429"}}
     assert [r["status"] for r in env.ledger_rows(run_id)] == ["released"]
     assert env.ledger.spent("run", run_id) == D(0)
     assert "settled_usd" not in out
-    assert [r["state"] for r in env.jobs("investigate")] == ["queued"]
+    [job] = env.jobs("investigate")
+    not_before = env.conn.execute(
+        "SELECT not_before FROM jobs WHERE id=?", (job["id"],)
+    ).fetchone()["not_before"]
+    # Deferred five minutes, no attempt used.
+    assert (job["state"], job["attempts"]) == ("queued", 0)
+    assert not_before == iso(env.clock.now + timedelta(minutes=5))
