@@ -569,3 +569,79 @@ def test_model_available_connection_error_is_none(
 ) -> None:
     openai_mock.model_route.mock(side_effect=httpx.ConnectError("down"))
     assert provider.model_available(MODEL) is None
+
+
+def _bad(message: str, **error: Any) -> httpx.Response:
+    return httpx.Response(400, json={"error": {"message": message, "type": "invalid", **error}})
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Invalid value for reasoning effort: supported values include 'low', 'medium'.",
+        "Item with id 'rs_1' not found. Items are not persisted when `store` is set to false. "
+        "Try again with `store` set to true.",
+        "Please include a valid model and store the request properly.",
+    ],
+)
+def test_compat_prose_mentioning_a_field_drops_nothing(
+    compat: tuple[OpenAIProvider, OpenAIConverseMock], message: str
+) -> None:
+    provider, mock = compat
+    mock.route.mock(return_value=_bad(message), side_effect=None)
+    with pytest.raises(LLMRejected):
+        provider.converse(make_converse_request())
+    assert len(mock.bodies()) == 1
+    mock.route.mock(return_value=_ok(), side_effect=None)
+    provider.converse(make_converse_request())
+    assert {"store", "include", "reasoning"} <= set(mock.bodies()[-1])
+
+
+def test_compat_structured_param_decides(
+    compat: tuple[OpenAIProvider, OpenAIConverseMock],
+) -> None:
+    provider, mock = compat
+    mock.route.mock(
+        side_effect=[
+            _bad("Bad request.", param="reasoning.effort"),
+            _bad("Mentions 'store' and unsupported things.", param="max_output_tokens"),
+        ]
+    )
+    with pytest.raises(LLMRejected):
+        provider.converse(make_converse_request())
+    first, second = mock.bodies()
+    assert "reasoning" in first and "reasoning" not in second
+    assert "store" in second  # a structured param naming something else wins over the prose
+
+
+def test_compat_body_without_error_wrapper_is_read(
+    compat: tuple[OpenAIProvider, OpenAIConverseMock],
+) -> None:
+    provider, mock = compat
+    bare = httpx.Response(400, json={"message": "Unknown parameter: 'include'."})
+    mock.route.mock(side_effect=[bare, _ok()])
+    provider.converse(make_converse_request())
+    assert "include" not in mock.bodies()[1]
+
+
+def test_dropping_store_warns_once_with_fixed_text(
+    compat: tuple[OpenAIProvider, OpenAIConverseMock], caplog: pytest.LogCaptureFixture
+) -> None:
+    provider, mock = compat
+    mock.route.mock(
+        side_effect=[_bad("Unsupported parameter: 'store'. jane.doe@acme.example"), _ok(), _ok()]
+    )
+    with caplog.at_level("WARNING"):
+        provider.converse(make_converse_request())
+        provider.converse(make_converse_request())
+    [record] = [r for r in caplog.records if "store" in r.getMessage()]
+    assert "jane.doe" not in record.getMessage()
+
+
+def test_complete_errors_carry_only_the_type_name(
+    openai_mock: OpenAIConverseMock, provider: OpenAIProvider
+) -> None:
+    openai_mock.respond_status(500)
+    with pytest.raises(LLMRetryable) as info:
+        provider.complete(make_request())
+    assert str(info.value) == "InternalServerError" and info.value.__cause__ is None

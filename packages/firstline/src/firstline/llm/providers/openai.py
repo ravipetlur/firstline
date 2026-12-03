@@ -11,9 +11,11 @@ includes cached tokens; `Usage` keeps them disjoint (`input_tokens` excludes `ca
 The client is built with `max_retries=0` and an explicit timeout; the engine owns retries. With a
 `base_url`, a 400 that rejects `store`, `include` or `reasoning` drops that one field and retries,
 remembered per instance and shared by `complete` and `converse`; each field is dropped at most
-once. The match is a plain substring test on the 400 text (compat servers have no stable error
-code), `include` before `store` before `reasoning` because an `include` error can quote
-`reasoning.encrypted_content`; the text is used to match and never surfaced. Compat only.
+once. A structured error `param` decides when the 400 has one; otherwise (compat servers have no
+stable error code) the field must be named as a quoted parameter next to a rejection word (a bare
+word or a "not persisted" message never counts), `include` before `store` before `reasoning`.
+Dropping `store` logs one fixed warning per
+instance. The text is used to match and never surfaced. Compat only.
 
 Every call sends `store=False` (nothing is kept on the vendor's side).
 
@@ -61,7 +63,9 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import math
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, cast
@@ -106,6 +110,55 @@ _Stop = Literal["tool_use", "end_turn", "max_tokens", "other"]
 # A compat server that rejects one of these fields loses it for good (see `_post`). `include` is
 # first: its error text can quote `reasoning.encrypted_content`.
 _DROPPABLE = ("include", "store", "reasoning")
+_REJECTION = re.compile(
+    r"unsupported|unknown|unrecognized|not supported|extra|not permitted|not allowed", re.I
+)
+_log = logging.getLogger(__name__)
+
+
+def _error_object(exc: openai.APIStatusError) -> dict[str, Any]:
+    body: Any = exc.body
+    if not isinstance(body, dict):
+        return {}
+    outer = cast("dict[str, Any]", body)
+    inner: Any = outer.get("error", outer)
+    return cast("dict[str, Any]", inner) if isinstance(inner, dict) else outer
+
+
+def _error_message(exc: openai.APIStatusError) -> str:
+    error = _error_object(exc)
+    for key in ("message", "detail"):
+        value = error.get(key)
+        if isinstance(value, str) and value:
+            return value
+    if isinstance(exc.body, str) and exc.body:
+        return exc.body
+    return exc.message
+
+
+def _rejected_field(exc: openai.APIStatusError, sent: Sequence[str]) -> str | None:
+    """The droppable field this 400 rejects, or None.
+
+    The structured `param` decides when the server gives one (a prefix match, so
+    `reasoning.effort` is `reasoning`). Otherwise the message must name the field as a quoted
+    token next to a rejection word; a bare word (`include`, `store`) in prose never counts, and
+    "not persisted" is the stateless-mode complaint about a stored item, not a rejection of
+    `store`. The text is only matched, never surfaced.
+    """
+    param: Any = exc.param or _error_object(exc).get("param")
+    if isinstance(param, str) and param:
+        return next(
+            (f for f in _DROPPABLE if f in sent and re.split(r"[.\[]", param)[0] == f), None
+        )
+    text = _error_message(exc)
+    if not _REJECTION.search(text) or re.search(r"persist", text, re.I):
+        return None
+    for field in _DROPPABLE:
+        if field in sent and re.search(rf"""['"`]{field}(?:[.\[][^'"`]*)?['"`]""", text, re.I):
+            return field
+    return None
+
+
 _EFFORT: dict[ConverseEffort, str] = {
     "low": "low",
     "medium": "medium",
@@ -318,7 +371,7 @@ class OpenAIProvider:
     def _post(self, kwargs: dict[str, Any], **options: Any) -> Any:
         """`responses.create`, minus the fields this compat server has rejected.
 
-        With a `base_url`, a 400 that names `store`, `include` or `reasoning` drops that one field
+        With a `base_url`, a 400 that rejects `store`, `include` or `reasoning` drops that one field
         and retries; a field is dropped at most once, so the loop ends.
         """
         while True:
@@ -326,11 +379,13 @@ class OpenAIProvider:
             try:
                 return self._client.responses.create(**sent, **options)  # pyright: ignore[reportUnknownVariableType]
             except openai.BadRequestError as exc:
-                text = str(exc).lower()
-                field = next((f for f in _DROPPABLE if f in sent and f in text), None)
-                if not self._compat or field is None:
+                field = _rejected_field(exc, list(sent)) if self._compat else None
+                if field is None:
                     raise
                 self._dropped.add(field)
+                if field == "store":
+                    # One line per instance: the server keeps what it is sent from now on.
+                    _log.warning("compatible server rejected `store`; sending without it")
 
     def _create(self, req: LLMRequest) -> Any:
         kwargs: dict[str, Any] = {
@@ -356,7 +411,7 @@ class OpenAIProvider:
         try:
             response = self._create(req)
         except _RETRYABLE as exc:
-            raise LLMRetryable(f"{type(exc).__name__}: {exc}") from exc
+            raise LLMRetryable(type(exc).__name__) from None
 
         usage = _usage(response.usage)
         refusal = _refusal_text(response)
