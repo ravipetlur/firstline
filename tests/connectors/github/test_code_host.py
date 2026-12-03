@@ -459,9 +459,6 @@ def test_doctor_unreadable_setting_warns() -> None:
         _private(router).respond(403, json={})
         out = _host().doctor(UP, FORK)
         assert any(s == "warn" for s, _ in out) and not any(s == "error" for s, _ in out)
-        assert (
-            not any(s == "warn" for s, _ in _host().doctor(UP, FORK, private_check=False)) or True
-        )
 
 
 def test_doctor_private_check_off_skips_setting() -> None:
@@ -580,6 +577,7 @@ def test_find_pr_keeps_rate_limit_retry_after() -> None:
         ("create", ".env"),
         ("create", "docs/readme.md"),  # outside paths=("src/**",)
         ("create", "src/./x.py"),
+        ("create", "src/app.py"),  # exists at the base commit
     ],
 )
 def test_path_policy_reapplied_with_zero_calls(action: str, path: str) -> None:
@@ -592,7 +590,9 @@ def test_path_policy_reapplied_with_zero_calls(action: str, path: str) -> None:
             _host(reader, paths=("src/**",)).open_draft_pr(_draft(files))
         assert err.value.retryable is False
         assert router.calls.call_count == 0
-        assert "x" != str(err.value)
+        if action == "create":
+            assert path not in str(err.value)
+            assert "<new file #1>" in str(err.value)
 
 
 def test_manifest_allowed_when_repo_allows_it() -> None:
@@ -641,3 +641,34 @@ def test_unencodable_text_becomes_not_sent() -> None:
         with pytest.raises(NotSentError, match="UnicodeEncodeError"):
             _host().open_draft_pr(_draft(files))
         assert router.calls.call_count == 0
+
+
+def test_lone_surrogate_title_not_sent() -> None:
+    draft = _draft().model_copy(update={"title": "Fix \ud800"})
+    with respx.mock(assert_all_called=False) as router:
+        _stub(router)
+        with pytest.raises(NotSentError, match="UnicodeEncodeError") as err:
+            _host().open_draft_pr(draft)
+        assert err.value.retryable is False
+        assert not any(c.request.url.path.endswith("/pulls") for c in router.calls)
+
+
+def test_decoding_error_before_pr_not_sent() -> None:
+    with respx.mock(assert_all_called=False) as router:
+        _stub(router)
+        router.post(f"{API}/repos/{FORK}/git/trees").mock(side_effect=httpx.DecodingError("x"))
+        with pytest.raises(NotSentError, match="DecodingError"):
+            _host().open_draft_pr(_draft())
+        assert not any(c.request.url.path.endswith("/pulls") for c in router.calls)
+
+
+def test_file_change_without_hunks_refused_with_zero_calls() -> None:
+    for action, path in (("modify", "src/app.py"), ("create", "src/new.py")):
+        files = [FileChange(path=path, action=action, hunks=[])]  # type: ignore[arg-type]
+        with respx.mock(assert_all_called=False) as router:
+            _stub(router)
+            with pytest.raises(NotSentError, match="no changes") as err:
+                _host().open_draft_pr(_draft(files))
+            assert err.value.retryable is False and router.calls.call_count == 0
+            if action == "create":
+                assert path not in str(err.value)

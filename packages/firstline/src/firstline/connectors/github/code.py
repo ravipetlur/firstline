@@ -131,6 +131,19 @@ def splice(real: bytes, hunks: Sequence[Hunk]) -> bytes:
 # -- host --------------------------------------------------------------------------------
 
 
+def _labels(files: Sequence[FileChange]) -> list[str]:
+    """Names for messages: a modified path as is, a created one as `<new file #N>`."""
+    out: list[str] = []
+    created = 0
+    for f in files:
+        if f.action == "create":
+            created += 1
+            out.append(f"<new file #{created}>")
+        else:
+            out.append(f.path)
+    return out
+
+
 def _retry_after(resp: httpx.Response) -> float | None:
     try:
         return max(0.0, float(resp.headers["Retry-After"]))
@@ -296,15 +309,21 @@ class GitHubCodeHost:
         if fix is None:
             raise NotSentError("repo has no fix settings", retryable=False)
         rules = PathRules(paths=tuple(fix.paths), allow_manifests=fix.allow_manifests)
-        for f in change.files:
+        labels = _labels(change.files)
+        for f, label in zip(change.files, labels, strict=True):
+            if not f.hunks:
+                raise NotSentError(f"{label}: no changes", retryable=False)
             why = rules.refusal(f.path)
             if why:
-                raise NotSentError(f"{f.path}: {why}", retryable=False)
+                raise NotSentError(f"{label}: {why}", retryable=False)
         paths = self._real.real_paths(change.repo, change.base_commit)
-        return [self._file(change.repo, change.base_commit, f, paths) for f in change.files]
+        return [
+            self._file(change.repo, change.base_commit, f, paths, label)
+            for f, label in zip(change.files, labels, strict=True)
+        ]
 
     def _file(
-        self, repo: str, commit: str, f: FileChange, paths: frozenset[str]
+        self, repo: str, commit: str, f: FileChange, paths: frozenset[str], label: str
     ) -> tuple[str, bytes, str]:
         if f.action == "create":
             folded = f.path.casefold()
@@ -316,13 +335,13 @@ class GitHubCodeHost:
                 or any(p.startswith(folded + "/") for p in existing)
                 or parents & existing
             ):
-                raise NotSentError(f"{f.path}: path exists in the repo", retryable=False)
-            return f.path, self._splice(b"", f.hunks, f.path), "100644"
+                raise NotSentError(f"{label}: path exists in the repo", retryable=False)
+            return f.path, self._splice(b"", f.hunks, label), "100644"
         real = self._real.real_file(repo, commit, f.path)
         if real is None:
-            raise NotSentError(f"{f.path}: not a file at the base commit", retryable=False)
+            raise NotSentError(f"{label}: not a file at the base commit", retryable=False)
         mode = "100755" if real.executable else "100644"
-        return f.path, self._splice(real.data, f.hunks, f.path), mode
+        return f.path, self._splice(real.data, f.hunks, label), mode
 
     @staticmethod
     def _splice(real: bytes, hunks: Sequence[Hunk], path: str) -> bytes:
@@ -335,9 +354,17 @@ class GitHubCodeHost:
 
     def open_draft_pr(self, draft: PullRequestDraft) -> OpenedPr:
         files = self._prepare(draft)
+        try:
+            self._push(draft, files)
+        except NotSentError:
+            raise
+        except Exception as exc:
+            raise NotSentError(type(exc).__name__, retryable=False) from None
+        return self._open_pr(draft)
+
+    def _push(self, draft: PullRequestDraft, files: list[tuple[str, bytes, str]]) -> None:
+        """Everything before the create-PR request: the fork gets the branch."""
         fork, base = draft.fork, draft.change.base_commit
-        owner = fork.split("/")[0]
-        head = f"{owner}:{draft.branch}"
         self._call(
             self._write,
             "POST",
@@ -372,6 +399,9 @@ class GitHubCodeHost:
             },
         ).json()
         self._ensure_ref(fork, draft.branch, _sha(commit))
+
+    def _open_pr(self, draft: PullRequestDraft) -> OpenedPr:
+        head = f"{draft.fork.split('/')[0]}:{draft.branch}"
         # From here the request may reach GitHub: failures propagate unchanged.
         resp = self._pr.request(
             "POST",
