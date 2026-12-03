@@ -1057,3 +1057,59 @@ def test_investigate_retryable_not_started_releases_and_retries(tmp_path: Path) 
     # Deferred five minutes, no attempt used.
     assert (job["state"], job["attempts"]) == ("queued", 0)
     assert not_before == iso(env.clock.now + timedelta(minutes=5))
+
+
+# -- the daily cap and provider deferrals -----------------------------------------------
+
+
+class _Flaky:
+    """An agent whose provider is unavailable for the first `down` runs, then answers."""
+
+    backend = "fake"
+    provider: str | None = None
+
+    def __init__(self, down: int) -> None:
+        self.down = down
+        self.calls = 0
+
+    def investigate(self, req: Any) -> AgentResult:
+        self.calls += 1
+        if self.calls <= self.down:
+            return AgentResult(terminal="error", started=False, retryable=True, error="429")
+        return completed()
+
+    def draft_spec(self, req: Any) -> Any:
+        raise AssertionError("never")
+
+    def build_fix(self, req: Any) -> Any:
+        raise AssertionError("never")
+
+
+def test_provider_deferrals_do_not_use_the_daily_cap(tmp_path: Path) -> None:
+    agent = _Flaky(down=4)
+    env = InvEnv(tmp_path, agent=agent, cfg=InvestigateConfig(enabled=True, max_per_day=3))
+    env.worker.run_once()  # triage, which queues the investigate job
+    for _ in range(5):
+        env.worker.run_once()
+        env.clock.advance(5 * 60)
+    runs = env.runs_of("investigate")
+    assert [(s, o.get("reason")) for _, s, o in runs] == [
+        ("skipped", "deferred: agent_provider_unavailable")
+    ] * 4 + [("done", None)]
+    assert agent.calls == 5
+    assert [r["state"] for r in env.jobs("investigate")] == ["done"]
+
+
+def test_cap_reached_by_real_runs_still_skips(tmp_path: Path) -> None:
+    env = InvEnv(
+        tmp_path,
+        agent=FakeCodeAgent({"SUP-1": completed(), "SUP-2": completed()}),
+        keys=("SUP-1", "SUP-2"),
+        cfg=InvestigateConfig(enabled=True, max_per_day=1),
+    )
+    env.drain()
+    runs = env.runs_of("investigate")
+    assert [(s, o.get("reason")) for _, s, o in runs] == [
+        ("done", None),
+        ("skipped", "max_per_day"),
+    ]

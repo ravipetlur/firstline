@@ -70,17 +70,25 @@ class Ledger:
         lane: str,
         scope: Literal["day", "month"] = "day",
         include_released: bool = True,
+        except_run_reason: str | None = None,
     ) -> int:
         """Distinct runs of `lane` with a ledger row created in the window, whatever became of
         it (reserved, settled or released): every run that reached a reservation counts.
         `include_released=False` counts only settled and open reservations: a run that was
-        deferred and released its reservation (nothing spent) uses no slot."""
+        deferred and released its reservation (nothing spent) uses no slot. `except_run_reason`
+        leaves out runs whose stored output carries that `reason` (a run that ended for that
+        cause spent nothing and is tried again)."""
         lo, hi = self._window(scope)
         row = self._conn.execute(
             "SELECT COUNT(DISTINCT l.run_id) AS n FROM ledger l JOIN runs r ON r.run_id = l.run_id"
             " WHERE r.lane = ? AND l.created_at >= ? AND l.created_at < ?"
-            + ("" if include_released else " AND l.status != 'released'"),
-            (lane, lo, hi),
+            + ("" if include_released else " AND l.status != 'released'")
+            + (
+                ""
+                if except_run_reason is None
+                else " AND COALESCE(json_extract(r.output_json, '$.reason'), '') != ?"
+            ),
+            (lane, lo, hi) if except_run_reason is None else (lane, lo, hi, except_run_reason),
         ).fetchone()
         return int(row["n"])
 

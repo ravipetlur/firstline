@@ -128,6 +128,8 @@ TRIAGE_STAGE = "triage"
 TRIAGE_LANE = "triage"
 LEASE_SECONDS = 900
 PROMPT_TAG = "investigate@1"
+# The stored reason of a run deferred because the agent provider was unavailable.
+PROVIDER_DEFERRED = "deferred: agent_provider_unavailable"
 _LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 
 
@@ -385,7 +387,12 @@ class InvestigateJob:
         if self.kill_switch_on():
             out["reason"] = "kill_switch"
             return RunStatus.SKIPPED
-        if self._ledger.runs_reserved(lane=LANE) >= cfg.max_per_day:
+        # A run deferred because the agent provider was unavailable spent nothing and is
+        # tried again: it uses no slot (every other run that reached a reservation does).
+        if (
+            self._ledger.runs_reserved(lane=LANE, except_run_reason=PROVIDER_DEFERRED)
+            >= cfg.max_per_day
+        ):
             out.update(reason="max_per_day", max_per_day=cfg.max_per_day)
             return RunStatus.SKIPPED
 
