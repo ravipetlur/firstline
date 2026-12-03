@@ -270,9 +270,10 @@ def validate_spec(
     when it passes.
 
     Paths: each passes the repo's path rules (`rules`, the fixed deny lists included), is
-    listed once, and a `modify` names a file in the snapshot (`snapshot_files`, what the agent
-    could read) while a `create` names nothing in the real tree (`real_paths`: no file, no
-    directory and no file as a parent, casefolded) and holds no placeholder, original or PII.
+    listed once (casefolded), and a `modify` names a file in the snapshot (`snapshot_files`,
+    what the agent could read) while a `create` names nothing in the real tree (`real_paths`:
+    no file, no directory and no file as a parent, casefolded) and holds no placeholder,
+    original or PII.
     At most `max_files` changes. No prose field copies ticket text (`quote_overlap` against
     `ticket_texts`, the redacted ticket the agent was shown), and nothing fails the scrub.
     """
@@ -289,16 +290,16 @@ def validate_spec(
         if why:
             reasons.append(f"{shown}: {why}")
             continue
-        if path in seen:
+        folded = path.casefold()  # one file on a case-insensitive checkout
+        if folded in seen:
             reasons.append(f"{shown}: listed more than once")
             continue
-        seen.add(path)
+        seen.add(folded)
         if planned.action == "modify":
             if path not in snapshot_files:
                 reasons.append(f"{shown}: not a file in the snapshot")
             continue
         why = text_refusal(path, originals)
-        folded = path.casefold()
         if why:
             reasons.append(f"{shown}: path {why}")
         elif folded in real_folded:

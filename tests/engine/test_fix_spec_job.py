@@ -454,6 +454,34 @@ def test_no_retry_after_agent_ran() -> None:
     assert env.spec_rows() == []
 
 
+def test_failure_after_the_agent_ran_is_not_retried_and_stores_no_spec(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The agent finished; re-reading the ticket for the revision check then fails transiently.
+    env_ref: list[FixEnv] = []
+
+    def source_down(key: str) -> object:
+        raise RetryableError("ticket source unavailable")
+
+    def finish(req: SpecRequest) -> SpecResult:
+        monkeypatch.setattr(env_ref[0].source, "get_case", source_down)
+        return spec_result()
+
+    env = FixEnv(agent=CallbackFixAgent(finish))
+    env_ref.append(env)
+    with pytest.raises(PermanentError, match="after the agent ran"):
+        env.run()
+    run_id, status, out = env.spec_run()
+    assert status == "failed"
+    assert "RetryableError" in out["error"]
+    assert [(r["status"], r["actual_usd"]) for r in env.ledger_rows(run_id)] == [
+        ("settled", out["settled_usd"])
+    ]
+    assert out["settled_basis"] == "priced"
+    assert env.spec_rows() == []
+    assert env.outbox() == []
+
+
 def test_unavailable_mirror_before_the_agent_is_retryable_and_released() -> None:
     env = FixEnv()
     env.repo.synced = False

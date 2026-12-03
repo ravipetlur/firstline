@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
-from firstline.case import Case
-from firstline.clock import utcnow
 from firstline.lanes.fix import (
+    WORD_JOINER,
     fix_candidate,
+    neutralize_mentions,
     pr_body,
     render_evidence,
     render_finding,
@@ -132,8 +133,9 @@ def test_render_evidence_is_code_evidence_for_the_repo_only() -> None:
         ]
     )
     text = render_evidence(f, REPO)
-    assert f"{REPO}:webhooks/retry.py:L10-L12" in text
-    assert "Counter reset" in text
+    # Refs only: the investigate agent's own words (it read the ticket) never reach the build.
+    assert text == f"- {REPO}:webhooks/retry.py:L10-L12"
+    assert "Counter reset" not in text
     assert "billing" not in text and "Unrelated rounding" not in text
     assert SENTINEL not in text
     assert "SUP-9" not in text and "api-errors" not in text and "runbooks" not in text
@@ -185,36 +187,45 @@ def test_spec_ready_message() -> None:
 # -- pr_body -------------------------------------------------------------------------------
 
 
-def _report() -> BuildReport:
-    return BuildReport(
-        summary="Moved the counter out of the loop and added a test.",
-        tests_added=["tests/test_retry.py::test_three_attempts"],
-        notes_for_reviewer=["Check the delay between attempts"],
-    )
+def _report(**over: Any) -> BuildReport:
+    data: dict[str, Any] = {"summary": "Moved the counter out of the loop and added a test."}
+    data.update(over)
+    return BuildReport.model_validate(data)
+
+
+# A GitHub mention or issue reference that would notify someone or add a timeline event.
+_PINGS = re.compile(r"(?<![\w.+-])@[A-Za-z0-9]|[\w.-]+/[\w.-]+#\d|(?<![\w\u2060])#\d")
 
 
 def test_pr_body_has_no_ticket_text_and_has_marker() -> None:
-    case = Case(
-        source="fake",
-        key="SUP-1",
-        title=f"Webhook retries fail {SENTINEL}",
-        body=f"Deliveries time out. {SENTINEL}",
-        status="open",
-        fields={"labels": f"bug,{SENTINEL}"},
-        updated=utcnow(),
+    # Every input that could carry ticket text but is not part of the body: the spec's title
+    # (the PR title, set apart), tests, risks and out-of-scope notes; the report's test list
+    # and reviewer notes; each test run's output and error.
+    tainted = spec(
+        title=f"Fix {SENTINEL}",
+        tests=[f"test {SENTINEL}"],
+        risks=[f"risk {SENTINEL}"],
+        out_of_scope=[f"later {SENTINEL}"],
     )
-    runs = [TestRun(exit_code=0, duration_s=12.34, output_tail=f"1 passed {SENTINEL}")]
-    body = pr_body(spec(), _report(), runs, "maya", case.key, "firstline:run=abcdefgh")
+    report = _report(
+        tests_added=[f"tests/test_retry.py::{SENTINEL}"],
+        notes_for_reviewer=[f"note {SENTINEL}"],
+    )
+    runs = [
+        TestRun(exit_code=0, duration_s=12.34, output_tail=f"1 passed {SENTINEL}"),
+        TestRun(exit_code=1, duration_s=1.0, output_tail="", error=f"boom {SENTINEL}"),
+    ]
+    body = pr_body(tainted, report, runs, "maya", "SUP-1", "firstline:run=abcdefgh")
     assert SENTINEL not in body
+    assert "Tests added" not in body and "Notes for reviewers" not in body
     assert body.endswith("firstline:run=abcdefgh")
     ordered = [
         "The retry counter is reset inside the loop",  # problem
         "modify webhooks/retry.py: Move the counter out of the loop",  # change list
         "create tests/test_retry.py: Cover three attempts",
         "Moved the counter out of the loop and added a test.",  # build summary
-        "tests/test_retry.py::test_three_attempts",
-        "Check the delay between attempts",
         "Run 1: passed (12.3 s)",  # test runs
+        "Run 2: failed (1.0 s)",
         "Opened by Firstline from an approved spec; approved by maya",
         "Ticket: SUP-1",
         "firstline:run=abcdefgh",
@@ -239,3 +250,45 @@ def test_pr_body_reports_each_test_run_outcome_without_output() -> None:
 def test_pr_body_without_test_runs_says_so() -> None:
     body = pr_body(spec(), _report(), [], "maya", "SUP-1", "firstline:run=x")
     assert "No test runs." in body
+
+
+def test_pr_body_pings_nobody_on_github() -> None:
+    pinged = spec(
+        problem="Reported by @octocat; see acme/widgets#12 and #7.",
+        change=[
+            PlannedChange(
+                path="webhooks/@team/retry.py", action="modify", what="cc @acme-org/team"
+            ),
+        ],
+    )
+    body = pr_body(pinged, _report(summary="Fixes #9, thanks @hubot"), [], "maya", "SUP-1", "m")
+    assert _PINGS.search(body) is None, body
+    assert "@" + WORD_JOINER + "octocat" in body
+    assert "acme/widgets" + WORD_JOINER + "#12" in body
+    # Only the joiner was added: the text reads the same.
+    assert "Reported by @octocat; see acme/widgets#12 and #7." in body.replace(WORD_JOINER, "")
+
+
+# -- neutralize_mentions -------------------------------------------------------------------
+
+
+def test_neutralize_mentions_breaks_handles_teams_and_issue_refs() -> None:
+    text = "ping @octocat, (@acme-org/team) about acme/widgets#12, octo#3 and #7"
+    out = neutralize_mentions(text)
+    assert "@" + WORD_JOINER + "octocat" in out
+    assert "(@" + WORD_JOINER + "acme-org/team)" in out
+    assert "acme/widgets" + WORD_JOINER + "#12" in out
+    assert "octo" + WORD_JOINER + "#3" in out
+    assert WORD_JOINER + "#7" in out
+    assert _PINGS.search(out) is None
+    assert out.replace(WORD_JOINER, "") == text
+
+
+def test_neutralize_mentions_leaves_emails_headings_and_colors() -> None:
+    text = "mail a@example.com or ops+bot@example.com\n## Problem\ncolor: #fff; x = 1  # note"
+    assert neutralize_mentions(text) == text
+
+
+def test_neutralize_mentions_is_idempotent() -> None:
+    once = neutralize_mentions("@octocat acme/widgets#12 #7")
+    assert neutralize_mentions(once) == once

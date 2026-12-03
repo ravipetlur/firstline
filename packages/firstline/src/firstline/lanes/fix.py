@@ -7,6 +7,7 @@ agent runs, the ledger and every check that reads code (`engine/fix_rules.py`).
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 
 from firstline.actions.models import SlackMessage
@@ -15,7 +16,9 @@ from firstline.ports.agent import BuildReport, FixSpec
 from firstline.ports.tests import TestRun
 
 __all__ = [
+    "WORD_JOINER",
     "fix_candidate",
+    "neutralize_mentions",
     "pr_body",
     "render_evidence",
     "render_finding",
@@ -24,6 +27,15 @@ __all__ = [
 ]
 
 NO_CODE_EVIDENCE = "No code evidence."
+# Invisible, zero width: breaks GitHub's mention and issue-reference autolinking without
+# changing how the text reads.
+WORD_JOINER = "\u2060"
+# An `@` that starts a GitHub handle or `@org/team`: not preceded by what an email address's
+# local part may hold, so `a@example.com` is left alone.
+_MENTION = re.compile(r"(?<![\w.+\-])@(?=[A-Za-z0-9])")
+# `#N`, `owner#N` and `owner/repo#N` (each would add an event to that issue's timeline, and a
+# closing keyword before one would link the PR to it); never twice.
+_ISSUE_REF = re.compile(r"(?<!\u2060)#(?=\d)")
 
 
 def fix_candidate(
@@ -89,15 +101,22 @@ def render_spec(spec: FixSpec) -> str:
 
 
 def render_evidence(finding: CheckedFinding, repo: str) -> str:
-    """The finding's `code` evidence in `repo`, and nothing else: no other kind (a `ticket` or
-    `log` entry's detail can carry ticket text) and no other repo. This is what the build agent
-    sees of the investigation."""
+    """The refs of the finding's `code` evidence in `repo`, and nothing else: no `detail` (the
+    investigate agent wrote it after reading the ticket, and it is never checked against the
+    ticket), no other kind and no other repo. This is what the build agent sees of the
+    investigation."""
     lines = [
-        f"- {e.ref}: {e.detail}"
-        for e in finding.evidence
-        if e.kind == "code" and code_ref_repo(e.ref) == repo
+        f"- {e.ref}" for e in finding.evidence if e.kind == "code" and code_ref_repo(e.ref) == repo
     ]
     return "\n".join(lines) if lines else NO_CODE_EVIDENCE
+
+
+def neutralize_mentions(text: str) -> str:
+    """`text` with every GitHub mention (`@user`, `@org/team`) and issue reference (`#N`,
+    `owner/repo#N`) broken by a word joiner, so public PR text notifies nobody and adds no
+    timeline events. Email addresses are left as they are; applying it twice changes nothing.
+    For every model-written line of a PR (body, title, commit message)."""
+    return _ISSUE_REF.sub(WORD_JOINER + "#", _MENTION.sub("@" + WORD_JOINER, text))
 
 
 def spec_ready_message(key: str, repo: str) -> SlackMessage:
@@ -118,25 +137,22 @@ def pr_body(
     key: str,
     marker: str,
 ) -> str:
-    """The draft PR's body. Never ticket text: the approved spec, the build report, the test run
-    outcomes (never their output), who approved, the ticket key and, last, the run marker."""
+    """The draft PR's body, in the spec's order: the spec's problem and change list, the build
+    summary, the test run outcomes (never their output), who approved, the ticket key (never
+    ticket text) and, last, the run marker. Model-written text has its GitHub mentions and
+    issue references neutralized."""
     runs_lines = [
         f"- Run {n}: {_outcome(r)} ({r.duration_s:.1f} s)" for n, r in enumerate(runs, start=1)
     ]
-    build = [report.summary]
-    if report.tests_added:
-        build += ["", "Tests added:", *_items(report.tests_added)]
-    if report.notes_for_reviewer:
-        build += ["", "Notes for reviewers:", *_items(report.notes_for_reviewer)]
     out = [
         "## Problem",
-        spec.problem,
+        neutralize_mentions(spec.problem),
         "",
         "## Change",
-        *_items([f"{c.action} {c.path}: {c.what}" for c in spec.change]),
+        *_items([neutralize_mentions(f"{c.action} {c.path}: {c.what}") for c in spec.change]),
         "",
         "## Build",
-        *build,
+        neutralize_mentions(report.summary),
         "",
         "## Test runs",
         *(runs_lines or ["No test runs."]),

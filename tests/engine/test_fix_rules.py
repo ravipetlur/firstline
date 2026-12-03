@@ -309,7 +309,6 @@ def test_validate_spec_create_must_be_new() -> None:
     reasons = _validate(
         _fix_spec(
             _plan("src/app.py", "create"),
-            _plan("SRC/App.py", "create"),
             _plan("src/pkg", "create"),
             _plan("src/app.py/extra.py", "create"),
             _plan("src/new.py", "create"),
@@ -317,9 +316,12 @@ def test_validate_spec_create_must_be_new() -> None:
     )
     assert reasons == [
         "src/app.py: file already exists in the repo",
-        "SRC/App.py: file already exists in the repo",
         "src/pkg: path is a directory in the repo",
         "src/app.py/extra.py: a parent of this path is a file in the repo",
+    ]
+    # Existence is casefolded too.
+    assert _validate(_fix_spec(_plan("SRC/App.py", "create"))) == [
+        "SRC/App.py: file already exists in the repo"
     ]
 
 
@@ -352,6 +354,11 @@ def test_validate_spec_max_files() -> None:
 def test_validate_spec_duplicate_path() -> None:
     reasons = _validate(_fix_spec(_plan("src/app.py"), _plan("src/app.py", what="Again")))
     assert reasons == ["src/app.py: listed more than once"]
+    # Paths that differ only in case are the same file on a case-insensitive checkout.
+    reasons = _validate(_fix_spec(_plan("src/new.py", "create"), _plan("SRC/New.py", "create")))
+    assert reasons == ["SRC/New.py: listed more than once"]
+    reasons = _validate(_fix_spec(_plan("SRC/New.py", "create"), _plan("src/new.py", "create")))
+    assert reasons == ["src/new.py: listed more than once"]
 
 
 def test_validate_spec_refuses_ticket_text_copied_verbatim() -> None:

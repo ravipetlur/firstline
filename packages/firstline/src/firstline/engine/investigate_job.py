@@ -79,7 +79,7 @@ from firstline.connectors.base import (
     PermanentError,
     RetryableError,
 )
-from firstline.engine.agent_spend import SDK_BUDGET_SHARE, settle_agent_run
+from firstline.engine.agent_spend import SDK_BUDGET_SHARE, release_quietly, settle_agent_run
 from firstline.lanes._prompting import render_case
 from firstline.lanes.investigate import RepoEntry, proposals, select_repos, validate_finding
 from firstline.lanes.triage import TriageVerdict
@@ -107,6 +107,7 @@ __all__ = [
     "RecordingTools",
     "StageHooks",
     "snapshot_meta",
+    "stored_verdict",
     "triage_summary",
     "without_own_notes",
 ]
@@ -230,6 +231,20 @@ def triage_summary(verdict: TriageVerdict) -> str:
     return f"route={verdict.route} priority={verdict.priority} labels={','.join(labels) or 'none'}"
 
 
+def stored_verdict(runs: RunStore, job: Job) -> TriageVerdict | None:
+    """The triage verdict stored for the job's (source, key, revision); never recomputed."""
+    stored = runs.latest_output(
+        job.source, job.key, job.revision, stage=TRIAGE_STAGE, lane=TRIAGE_LANE
+    )
+    raw = None if stored is None else stored.get("output")
+    if not isinstance(raw, dict):  # missing, or withheld by the output scrub
+        return None
+    try:
+        return TriageVerdict.model_validate(raw)
+    except ValidationError:
+        return None
+
+
 class InvestigateJob:
     def __init__(
         self,
@@ -339,7 +354,7 @@ class InvestigateJob:
     ) -> RunStatus:
         out = progress.output
         cfg = self._cfg
-        verdict = self._stored_verdict(job)
+        verdict = stored_verdict(self._runs, job)
         if verdict is None:
             out["reason"] = "no_triage_verdict"
             return RunStatus.SKIPPED
@@ -371,7 +386,7 @@ class InvestigateJob:
             # A fresh directory per run: the exporter refuses an existing <root>/<repo>.
             run_dir = tempfile.TemporaryDirectory(prefix="firstline-investigate-")
         except BaseException:
-            self._release_quietly(rid)  # the agent never ran: nothing was spent
+            release_quietly(self._ledger, rid, LANE)  # the agent never ran: nothing was spent
             raise
         with run_dir as tmp:
             root = Path(tmp)
@@ -404,7 +419,7 @@ class InvestigateJob:
                     checkpoint=lambda: self._checkpoint(job),
                 )
             except BaseException:
-                self._release_quietly(rid)  # the agent never ran: nothing was spent
+                release_quietly(self._ledger, rid, LANE)  # the agent never ran: nothing was spent
                 raise
             out["snapshots"] = [snapshot_meta(i) for i in infos]
             snapshots = {i.repo: i.repo_dir for i in infos}
@@ -422,7 +437,7 @@ class InvestigateJob:
                         rid,
                         type(settle_exc).__name__,
                     )
-                    self._release_quietly(rid)
+                    release_quietly(self._ledger, rid, LANE)
                 raise
             out["sandbox_active"] = result.sandbox_active
             if not result.started:
@@ -529,18 +544,6 @@ class InvestigateJob:
             log.warning("investigate checkpoint failed (%s); stopping", type(exc).__name__)
             return False
 
-    def _stored_verdict(self, job: Job) -> TriageVerdict | None:
-        stored = self._runs.latest_output(
-            job.source, job.key, job.revision, stage=TRIAGE_STAGE, lane=TRIAGE_LANE
-        )
-        raw = None if stored is None else stored.get("output")
-        if not isinstance(raw, dict):  # missing, or withheld by the output scrub
-            return None
-        try:
-            return TriageVerdict.model_validate(raw)
-        except ValidationError:
-            return None
-
     def _settle(
         self,
         rid: int,
@@ -564,10 +567,3 @@ class InvestigateJob:
             out=out,
             clock=self._clock,
         )
-
-    def _release_quietly(self, rid: int) -> None:
-        """Best effort; never masks the original error (release_stale is the backstop)."""
-        try:
-            self._ledger.release(rid)
-        except Exception:
-            log.warning("could not release investigate reservation %s", rid)

@@ -63,13 +63,13 @@ from firstline.engine.investigate_job import (
     RecordingTools,
     StageHooks,
     snapshot_meta,
+    stored_verdict,
     triage_summary,
     without_own_notes,
 )
 from firstline.lanes._prompting import render_case
 from firstline.lanes.fix import fix_candidate, render_finding, spec_ready_message
 from firstline.lanes.investigate import CheckedFinding
-from firstline.lanes.triage import TriageVerdict
 from firstline.llm.ledger import Ledger
 from firstline.llm.pricing import Pricing
 from firstline.ports.agent import AgentLimits, AgentTools, FixAgent, SpecRequest, SpecResult
@@ -116,23 +116,6 @@ def stored_finding(runs: RunStore, source: str, key: str, revision: str) -> Chec
         return None
     try:
         return CheckedFinding.model_validate(raw)
-    except ValidationError:
-        return None
-
-
-def _stored_verdict(runs: RunStore, job: Job) -> TriageVerdict | None:
-    stored = runs.latest_output(
-        job.source,
-        job.key,
-        job.revision,
-        stage=investigate.TRIAGE_STAGE,
-        lane=investigate.TRIAGE_LANE,
-    )
-    raw = _output(stored, "output")
-    if not isinstance(raw, dict):
-        return None
-    try:
-        return TriageVerdict.model_validate(raw)
     except ValidationError:
         return None
 
@@ -189,7 +172,6 @@ class FixSpecJob:
         self._fix_repos = frozenset(n for n, spec in repos.items() if spec.fix is not None)
         self._cfg = cfg
         self._fixes = fixes
-        self._conn = settings_conn
         self._settings = SettingsStore(settings_conn, clock=clock)
         self._draft_pr_mode = draft_pr_mode
         self._log_queries = list(log_query_names)
@@ -307,7 +289,7 @@ class FixSpecJob:
         try:
             redacted = redactor.redact_case(case)  # the worker already proved this succeeds
             shown = without_own_notes(case, redacted, self._bots)
-            verdict = _stored_verdict(self._runs, job)
+            verdict = stored_verdict(self._runs, job)
             # A fresh directory per run: the exporter refuses an existing <root>/<repo>.
             run_dir = tempfile.TemporaryDirectory(prefix="firstline-fix-spec-")
         except BaseException:
