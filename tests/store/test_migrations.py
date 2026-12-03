@@ -20,8 +20,8 @@ def test_fresh_db_has_ui_tables() -> None:
     conn = open_db(":memory:")
     names = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert {"reviews", "case_snapshots"} <= names
-    # 001 initial, 002 stages, 003 UI reviews
-    assert conn.execute("SELECT MAX(version) AS v FROM schema_version").fetchone()["v"] == 3
+    # 001 initial, 002 stages, 003 UI reviews, 004 fix lane
+    assert conn.execute("SELECT MAX(version) AS v FROM schema_version").fetchone()["v"] == 4
 
 
 def _fk(conn: sqlite3.Connection) -> int:

@@ -1,0 +1,270 @@
+"""Fix specs: status tracking, approvals and the one-open-fix-per-ticket rule."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from collections.abc import Callable, Collection, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from enum import StrEnum
+from typing import Any
+
+from firstline.clock import utcnow
+from firstline.store.audit import audit
+from firstline.store.db import iso, transaction
+from firstline.store.queue import JobQueue
+
+
+class FixStatus(StrEnum):
+    PENDING = "pending"
+    INVALID = "invalid"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    SUPERSEDED = "superseded"
+    EXPIRED = "expired"
+    BUILDING = "building"
+    BUILT = "built"
+    FAILED = "failed"
+    OPENED = "opened"
+
+
+# A spec in one of these statuses blocks drafting another for the same ticket.
+BLOCKING: frozenset[FixStatus] = frozenset(
+    {
+        FixStatus.PENDING,
+        FixStatus.APPROVED,
+        FixStatus.BUILDING,
+        FixStatus.BUILT,
+        FixStatus.OPENED,
+        FixStatus.REJECTED,
+    }
+)
+
+
+class FixStateError(Exception):
+    """The spec is not in a state that allows the requested change."""
+
+
+@dataclass(frozen=True)
+class FixSpecRow:
+    id: int
+    source: str
+    key: str
+    revision: str
+    run_id: str
+    repo: str
+    status: FixStatus
+    spec: dict[str, Any]
+    reasons: list[str]
+    decided_by: str | None
+    decided_at: str | None
+    reason: str | None
+    build_run_id: str | None
+    outbox_id: int | None
+    created_at: str
+    updated_at: str
+
+
+def _row(r: sqlite3.Row) -> FixSpecRow:
+    return FixSpecRow(
+        id=r["id"],
+        source=r["source"],
+        key=r["key"],
+        revision=r["revision"],
+        run_id=r["run_id"],
+        repo=r["repo"],
+        status=FixStatus(r["status"]),
+        spec=json.loads(r["spec_json"]),
+        reasons=json.loads(r["reasons_json"]),
+        decided_by=r["decided_by"],
+        decided_at=r["decided_at"],
+        reason=r["reason"],
+        build_run_id=r["build_run_id"],
+        outbox_id=r["outbox_id"],
+        created_at=r["created_at"],
+        updated_at=r["updated_at"],
+    )
+
+
+def _marks(items: Collection[FixStatus]) -> str:
+    return ",".join("?" for _ in items)
+
+
+class FixStore:
+    def __init__(self, conn: sqlite3.Connection, *, clock: Callable[[], datetime] = utcnow) -> None:
+        self._conn = conn
+        self._clock = clock
+
+    def add(
+        self,
+        *,
+        source: str,
+        key: str,
+        revision: str,
+        run_id: str,
+        repo: str,
+        status: FixStatus,
+        spec: dict[str, Any],
+        reasons: Sequence[str] = (),
+    ) -> int:
+        now = iso(self._clock())
+        cur = self._conn.execute(
+            "INSERT INTO fix_specs (source, key, revision, run_id, repo, status, spec_json,"
+            " reasons_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                source,
+                key,
+                revision,
+                run_id,
+                repo,
+                status.value,
+                json.dumps(spec, sort_keys=True),
+                json.dumps(list(reasons)),
+                now,
+                now,
+            ),
+        )
+        assert cur.lastrowid is not None
+        return cur.lastrowid
+
+    def get(self, spec_id: int) -> FixSpecRow | None:
+        r = self._conn.execute("SELECT * FROM fix_specs WHERE id=?", (spec_id,)).fetchone()
+        return _row(r) if r is not None else None
+
+    def for_revision(self, source: str, key: str, revision: str) -> FixSpecRow | None:
+        r = self._conn.execute(
+            "SELECT * FROM fix_specs WHERE source=? AND key=? AND revision=?"
+            " ORDER BY id DESC LIMIT 1",
+            (source, key, revision),
+        ).fetchone()
+        return _row(r) if r is not None else None
+
+    def blocking(self, source: str, key: str) -> FixSpecRow | None:
+        r = self._conn.execute(
+            "SELECT * FROM fix_specs WHERE source=? AND key=?"
+            f" AND status IN ({_marks(BLOCKING)}) ORDER BY id DESC LIMIT 1",
+            (source, key, *(s.value for s in BLOCKING)),
+        ).fetchone()
+        return _row(r) if r is not None else None
+
+    def transition(
+        self,
+        spec_id: int,
+        to: FixStatus,
+        *,
+        expect: Collection[FixStatus],
+        build_run_id: str | None = None,
+        outbox_id: int | None = None,
+    ) -> bool:
+        """Move to `to` only while the status is in `expect`; False if it was not."""
+        if not expect:
+            return False
+        cur = self._conn.execute(
+            "UPDATE fix_specs SET status=?, updated_at=?,"
+            " build_run_id=COALESCE(?, build_run_id), outbox_id=COALESCE(?, outbox_id)"
+            f" WHERE id=? AND status IN ({_marks(expect)})",
+            (
+                to.value,
+                iso(self._clock()),
+                build_run_id,
+                outbox_id,
+                spec_id,
+                *(s.value for s in expect),
+            ),
+        )
+        return cur.rowcount == 1
+
+    def set_outbox(self, spec_id: int, outbox_id: int) -> None:
+        self._conn.execute(
+            "UPDATE fix_specs SET outbox_id=?, updated_at=? WHERE id=?",
+            (outbox_id, iso(self._clock()), spec_id),
+        )
+
+    def _decide(
+        self, spec_id: int, to: FixStatus, approver: str, reason: str | None
+    ) -> sqlite3.Row:
+        """Move a pending spec to `to`, recording who decided; raises if not pending."""
+        now = iso(self._clock())
+        row = self._conn.execute(
+            "UPDATE fix_specs SET status=?, decided_by=?, decided_at=?, reason=?, updated_at=?"
+            " WHERE id=? AND status='pending' RETURNING source, key, revision, repo",
+            (to.value, approver, now, reason, now, spec_id),
+        ).fetchone()
+        if row is None:
+            raise FixStateError("spec is no longer pending")
+        return row
+
+    def approve(
+        self, spec_id: int, approver: str, queue: JobQueue, *, actor: str | None = None
+    ) -> None:
+        with transaction(self._conn):
+            row = self._decide(spec_id, FixStatus.APPROVED, approver, None)
+            queue.enqueue(row["source"], row["key"], row["revision"], stage="fix_build")
+            audit(
+                self._conn,
+                actor=actor or f"ui:{approver}",
+                event="fix.approved",
+                detail={"spec_id": spec_id, "approver": approver, "repo": row["repo"]},
+                clock=self._clock,
+            )
+
+    def reject(self, spec_id: int, approver: str, reason: str | None) -> None:
+        with transaction(self._conn):
+            self._decide(spec_id, FixStatus.REJECTED, approver, reason)
+            audit(
+                self._conn,
+                actor=f"ui:{approver}",
+                event="fix.rejected",
+                detail={"spec_id": spec_id, "approver": approver, "has_reason": bool(reason)},
+                clock=self._clock,
+            )
+
+    def expire_pending(self, ttl: timedelta) -> int:
+        cutoff = iso(self._clock() - ttl)
+        with transaction(self._conn):
+            rows = self._conn.execute(
+                "UPDATE fix_specs SET status='expired', updated_at=?"
+                " WHERE status='pending' AND created_at < ? RETURNING id",
+                (iso(self._clock()), cutoff),
+            ).fetchall()
+            for r in rows:
+                audit(
+                    self._conn,
+                    actor="system",
+                    event="fix.expired",
+                    detail={"spec_id": r["id"]},
+                    clock=self._clock,
+                )
+        return len(rows)
+
+    def approve_pr(self, outbox_id: int, approver: str, queue: JobQueue) -> None:
+        with transaction(self._conn):
+            r = self._conn.execute(
+                "SELECT id, source, key, revision FROM fix_specs"
+                " WHERE outbox_id=? AND status='built' ORDER BY id DESC LIMIT 1",
+                (outbox_id,),
+            ).fetchone()
+            if r is None:
+                raise FixStateError("spec is not built")
+            try:
+                self._conn.execute(
+                    "INSERT INTO fix_approvals (outbox_id, approver, created_at) VALUES (?, ?, ?)",
+                    (outbox_id, approver, iso(self._clock())),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise FixStateError("pull request already approved") from exc
+            queue.enqueue(r["source"], r["key"], r["revision"], stage="fix_pr")
+            audit(
+                self._conn,
+                actor=f"ui:{approver}",
+                event="fix.pr_approved",
+                detail={"spec_id": r["id"], "outbox_id": outbox_id, "approver": approver},
+                clock=self._clock,
+            )
+
+    def pr_approver(self, outbox_id: int) -> str | None:
+        r = self._conn.execute(
+            "SELECT approver FROM fix_approvals WHERE outbox_id=?", (outbox_id,)
+        ).fetchone()
+        return str(r["approver"]) if r is not None else None
