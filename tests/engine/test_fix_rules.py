@@ -13,7 +13,9 @@ from firstline.engine.fix_rules import (
     hunks,
     slug,
     text_refusal,
+    validate_spec,
 )
+from firstline.ports.agent import FixSpec, PlannedChange
 from firstline.ports.codehost import Change, FileChange, Hunk
 
 SHA = "b" * 40
@@ -244,3 +246,148 @@ def test_check_change_create_over_directory_or_under_file() -> None:
     assert _check(_chg(new("Vendor/lib")), real_paths=real)
     assert _check(_chg(new("data/blob.bin/x.py")), real_paths=real)
     assert _check(_chg(new("vendor/other.go")), real_paths=real) == []
+
+
+# -- validate_spec -------------------------------------------------------------------------
+
+SNAP_FILES = frozenset({"src/app.py", "tests/test_app.py"})
+SPEC_REAL = SNAP_FILES | frozenset({"assets/logo.png", "src/pkg/__init__.py", ".env"})
+TICKET = (
+    "Since the deploy on Monday every webhook delivery to our endpoint fails after the first "
+    "attempt and nothing is retried at all, please help"
+)
+ORIGINAL = "jane.doe@acme.example"
+
+
+def _plan(path: str, action: str = "modify", what: str = "Tighten the retry loop") -> PlannedChange:
+    return PlannedChange.model_validate({"path": path, "action": action, "what": what})
+
+
+def _fix_spec(*changes: PlannedChange, **over: object) -> FixSpec:
+    data: dict[str, object] = {
+        "title": "Keep the retry counter across passes",
+        "problem": "The counter is reset inside the loop, so only one attempt runs.",
+        "change": list(changes) or [_plan("src/app.py")],
+        "tests": ["tests/test_app.py passes"],
+    }
+    data.update(over)
+    return FixSpec.model_validate(data)
+
+
+def _validate(spec: FixSpec, **over: object) -> list[str]:
+    kwargs: dict[str, object] = {
+        "snapshot_files": SNAP_FILES,
+        "real_paths": SPEC_REAL,
+        "rules": RULES,
+        "max_files": 10,
+        "ticket_texts": [TICKET],
+        "originals": frozenset({ORIGINAL}),
+        "allowed_hosts": frozenset({"example.com"}),
+    }
+    kwargs.update(over)
+    return validate_spec(spec, **kwargs)  # type: ignore[arg-type]
+
+
+def test_validate_spec_clean_spec_passes() -> None:
+    spec = _fix_spec(
+        _plan("src/app.py"),
+        _plan("tests/test_retry.py", "create", "Cover three attempts"),
+        risks=["See https://docs.example.com/retries for the policy"],
+    )
+    assert _validate(spec) == []
+
+
+def test_validate_spec_modify_needs_a_snapshot_file() -> None:
+    reasons = _validate(_fix_spec(_plan("src/missing.py"), _plan("assets/logo.png")))
+    assert reasons == [
+        "src/missing.py: not a file in the snapshot",
+        "assets/logo.png: not a file in the snapshot",
+    ]
+
+
+def test_validate_spec_create_must_be_new() -> None:
+    reasons = _validate(
+        _fix_spec(
+            _plan("src/app.py", "create"),
+            _plan("SRC/App.py", "create"),
+            _plan("src/pkg", "create"),
+            _plan("src/app.py/extra.py", "create"),
+            _plan("src/new.py", "create"),
+        )
+    )
+    assert reasons == [
+        "src/app.py: file already exists in the repo",
+        "SRC/App.py: file already exists in the repo",
+        "src/pkg: path is a directory in the repo",
+        "src/app.py/extra.py: a parent of this path is a file in the repo",
+    ]
+
+
+def test_validate_spec_applies_the_path_rules() -> None:
+    rules = PathRules(paths=("src/**", "tests/**"), allow_manifests=False)
+    reasons = _validate(
+        _fix_spec(
+            _plan(".github/workflows/ci.yml", "create"),
+            _plan("pyproject.toml"),
+            _plan("docs/readme.md", "create"),
+            _plan(".env"),
+            _plan("src/../etc/passwd"),
+        ),
+        rules=rules,
+    )
+    assert len(reasons) == 5
+    assert reasons[0].startswith(".github/workflows/ci.yml: path is CI")
+    assert reasons[1].startswith("pyproject.toml: path is a dependency manifest")
+    assert reasons[2].startswith("docs/readme.md: path is outside the paths")
+    assert reasons[3].startswith(".env: path is on the secret deny list")
+    assert reasons[4] == "<change #5>: path is not a clean repo-relative path"
+
+
+def test_validate_spec_max_files() -> None:
+    spec = _fix_spec(*[_plan(f"src/new{i}.py", "create") for i in range(4)])
+    assert _validate(spec, max_files=3) == ["spec changes 4 files; the limit is 3"]
+    assert _validate(spec, max_files=4) == []
+
+
+def test_validate_spec_duplicate_path() -> None:
+    reasons = _validate(_fix_spec(_plan("src/app.py"), _plan("src/app.py", what="Again")))
+    assert reasons == ["src/app.py: listed more than once"]
+
+
+def test_validate_spec_refuses_ticket_text_copied_verbatim() -> None:
+    copied = "every webhook delivery to our endpoint fails after the first attempt and nothing"
+    reasons = _validate(
+        _fix_spec(
+            _plan("src/app.py", what=f"Fix it: {copied}"),
+            problem=f"Reported: {copied} is retried.",
+        )
+    )
+    assert reasons == [
+        "problem copies ticket text verbatim",
+        "change #1 what copies ticket text verbatim",
+    ]
+    assert all(copied not in r for r in reasons)
+
+
+def test_validate_spec_scrubs_every_text_field() -> None:
+    reasons = _validate(
+        _fix_spec(
+            _plan("src/app.py"),
+            title="Retry fix @channel",
+            out_of_scope=[f"Ask {ORIGINAL}"],
+            risks=["See https://evil.example.net/x"],
+        )
+    )
+    assert len(reasons) == 1
+    assert reasons[0].startswith("spec text fails the scrub: ")
+    for category in ("leak:EMAIL", "mention", "link"):
+        assert category in reasons[0]
+    assert "evil.example.net" not in reasons[0] and ORIGINAL not in reasons[0]
+
+
+def test_validate_spec_never_echoes_a_refused_path() -> None:
+    bad = f"notes/{ORIGINAL}.md"
+    reasons = _validate(_fix_spec(_plan(bad, "create"), _plan("src/missing.py")))
+    assert reasons
+    assert all(ORIGINAL not in r and "jane.doe" not in r for r in reasons)
+    assert any(r.startswith("<change #1>") for r in reasons)

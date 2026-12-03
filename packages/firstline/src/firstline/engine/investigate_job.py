@@ -31,11 +31,11 @@ second investigation of the same revision).
 7. Calls the agent. A result with `started=False` (the agent proved it made no model request:
    it was never launched, or never handed the prompt) releases the reservation and ends the
    run SKIPPED (`agent_not_started`, the agent's reason stored behind the scrub).
-8. Otherwise settles the ledger, one rule for every terminal: pricing.toml applied to the
-   SDK's per-model usage when it reported any; else the SDK's own total cost when it reported
-   one; else (no usage report at all, or the agent raised) the full reservation. Spend over
-   the reservation is recorded as is (never capped), audited as `budget.overrun` and raised as
-   a run-scope `budget.alert`.
+8. Otherwise settles the ledger (`agent_spend.settle_agent_run`), one rule for every
+   terminal: pricing.toml applied to the SDK's per-model usage when it reported any; else the
+   SDK's own total cost when it reported one; else (no usage report at all, or the agent
+   raised) the full reservation. Spend over the reservation is recorded as is (never capped),
+   audited as `budget.overrun` and raised as a run-scope `budget.alert`.
 9. Re-checks the revision: a newer one makes the run SUPERSEDED (result stored, not written).
 10. Validates the finding (evidence checked against the snapshots, the log queries that
     answered and the shas `recent_changes` returned), then submits the investigation note and,
@@ -79,26 +79,37 @@ from firstline.connectors.base import (
     PermanentError,
     RetryableError,
 )
+from firstline.engine.agent_spend import SDK_BUDGET_SHARE, settle_agent_run
 from firstline.lanes._prompting import render_case
 from firstline.lanes.investigate import RepoEntry, proposals, select_repos, validate_finding
 from firstline.lanes.triage import TriageVerdict
 from firstline.llm.ledger import Ledger
 from firstline.llm.pricing import Pricing
-from firstline.llm.types import BudgetExceeded, LLMRetryable, UnknownModelError, Usage
+from firstline.llm.types import BudgetExceeded, LLMRetryable
 from firstline.ports.agent import (
     AgentLimits,
     AgentResult,
     AgentTools,
     CodeAgent,
     InvestigationRequest,
-    ModelSpend,
     ToolError,
 )
 from firstline.ports.code import RepoUnavailableError, SnapshotExporter, SnapshotInfo
 from firstline.safety.redact import Redactor
-from firstline.store import Job, JobQueue, RunStatus, RunStore, SettingsStore, audit
+from firstline.store import Job, JobQueue, RunStatus, RunStore, SettingsStore
 
-__all__ = ["LANE", "LEASE_SECONDS", "STAGE", "InvestigateJob", "RecordingTools", "StageHooks"]
+__all__ = [
+    "LANE",
+    "LEASE_SECONDS",
+    "SDK_BUDGET_SHARE",
+    "STAGE",
+    "InvestigateJob",
+    "RecordingTools",
+    "StageHooks",
+    "snapshot_meta",
+    "triage_summary",
+    "without_own_notes",
+]
 
 log = logging.getLogger(__name__)
 
@@ -107,10 +118,7 @@ LANE = "investigate"
 TRIAGE_STAGE = "triage"
 TRIAGE_LANE = "triage"
 LEASE_SECONDS = 900
-# The SDK's own budget stop sits below the reservation, so the ledger ceiling is rarely reached.
-SDK_BUDGET_SHARE = Decimal("0.8")
 PROMPT_TAG = "investigate@1"
-ACTOR = "engine"
 _LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 
 
@@ -192,7 +200,7 @@ class _Progress:
     spent: bool = False  # the agent was called: a failure from here on is never retried
 
 
-def _snapshot_meta(info: SnapshotInfo) -> dict[str, Any]:
+def snapshot_meta(info: SnapshotInfo) -> dict[str, Any]:
     """Counts and flags only: file lists and skipped paths stay out of the run output."""
     return {
         "repo": info.repo,
@@ -204,7 +212,7 @@ def _snapshot_meta(info: SnapshotInfo) -> dict[str, Any]:
     }
 
 
-def _without_own_notes(case: Case, redacted: Case, bots: frozenset[str]) -> Case:
+def without_own_notes(case: Case, redacted: Case, bots: frozenset[str]) -> Case:
     """The redacted case without Firstline's own notes, judged on the raw comments (redaction
     keeps their order)."""
     kept = [
@@ -215,26 +223,11 @@ def _without_own_notes(case: Case, redacted: Case, bots: frozenset[str]) -> Case
     return redacted.model_copy(update={"comments": kept})
 
 
-def _triage_summary(verdict: TriageVerdict) -> str:
+def triage_summary(verdict: TriageVerdict) -> str:
     # route and priority are closed literals; labels come from rules or are pattern-checked by
     # triage, and anything unusual is dropped here rather than shown to the agent.
     labels = [lb for lb in verdict.labels if _LABEL.fullmatch(lb)]
     return f"route={verdict.route} priority={verdict.priority} labels={','.join(labels) or 'none'}"
-
-
-def _usage(spend: list[ModelSpend]) -> Usage:
-    return Usage(
-        sum(max(s.input_tokens, 0) for s in spend),
-        sum(max(s.output_tokens, 0) for s in spend),
-        sum(max(s.cache_read_tokens, 0) for s in spend),
-        sum(max(s.cache_write_tokens, 0) for s in spend),
-    )
-
-
-def _cost_or_none(value: Decimal | None) -> Decimal | None:
-    if value is None or not value.is_finite() or value < 0:
-        return None
-    return value
 
 
 class InvestigateJob:
@@ -394,8 +387,8 @@ class InvestigateJob:
                 req = InvestigationRequest(
                     run_id=run_id,
                     case_key=job.key,
-                    case_text=render_case(_without_own_notes(case, redacted, self._bots)),
-                    triage_summary=_triage_summary(verdict),
+                    case_text=render_case(without_own_notes(case, redacted, self._bots)),
+                    triage_summary=triage_summary(verdict),
                     snapshot_root=root,
                     repos=[i.repo for i in infos],
                     log_queries=list(self._log_queries),
@@ -413,7 +406,7 @@ class InvestigateJob:
             except BaseException:
                 self._release_quietly(rid)  # the agent never ran: nothing was spent
                 raise
-            out["snapshots"] = [_snapshot_meta(i) for i in infos]
+            out["snapshots"] = [snapshot_meta(i) for i in infos]
             snapshots = {i.repo: i.repo_dir for i in infos}
             progress.spent = True
             try:
@@ -556,78 +549,21 @@ class InvestigateJob:
         result: AgentResult | None,
         out: dict[str, Any],
     ) -> None:
-        spend = result.spend if result is not None else []
-        sdk_cost = _cost_or_none(result.sdk_cost_usd) if result is not None else None
-        if spend:
-            try:
-                actual = sum(
-                    (
-                        self._pricing.cost(
-                            s.model,
-                            Usage(
-                                max(s.input_tokens, 0),
-                                max(s.output_tokens, 0),
-                                max(s.cache_read_tokens, 0),
-                                max(s.cache_write_tokens, 0),
-                            ),
-                        )
-                        for s in spend
-                    ),
-                    Decimal(0),
-                )
-                basis = "priced"
-            except UnknownModelError:
-                # A model without a price: never settle below what may have been spent.
-                actual, basis = max(reserved, sdk_cost or Decimal(0)), "unpriced"
-        elif sdk_cost is not None:
-            actual, basis = sdk_cost, "sdk_cost"
-        else:
-            # No usage report at all (whatever the terminal, or the agent raised): never
-            # settle below what may have been spent.
-            actual, basis = reserved, "full_reservation"
-        models = sorted({s.model for s in spend})
-        self._ledger.settle(
-            rid,
-            actual,
-            model="+".join(models) or self._cfg.model,
+        settle_agent_run(
+            ledger=self._ledger,
+            pricing=self._pricing,
+            conn=self._conn,
+            rid=rid,
+            run_id=run_id,
+            lane=LANE,
+            reserved=reserved,
+            result=result,
+            default_model=self._cfg.model,
             prompt_tag=PROMPT_TAG,
             prompt_sha=self._prompt_sha,
-            usage=_usage(spend),
+            out=out,
+            clock=self._clock,
         )
-        out.update(
-            settled_usd=str(actual),
-            settled_basis=basis,
-            sdk_cost_usd=None if sdk_cost is None else str(sdk_cost),
-            spend=[s.model_dump(mode="json") for s in spend],
-        )
-        if actual > reserved:
-            audit(
-                self._conn,
-                actor=ACTOR,
-                event="budget.overrun",
-                detail={
-                    "run_id": run_id,
-                    "lane": LANE,
-                    "reserved_usd": str(reserved),
-                    "settled_usd": str(actual),
-                },
-                clock=self._clock,
-            )
-            # The alert in the ledger's own shape, so budget alerting sees overruns too.
-            audit(
-                self._conn,
-                actor=ACTOR,
-                event="budget.alert",
-                detail={
-                    "scope": "run",
-                    "cap": str(reserved),
-                    "would_spend": str(actual),
-                    "run_id": run_id,
-                    "essential": False,
-                    "lane": LANE,
-                },
-                clock=self._clock,
-            )
 
     def _release_quietly(self, rid: int) -> None:
         """Best effort; never masks the original error (release_stale is the backstop)."""
