@@ -10,9 +10,13 @@ mirrors of the repos in the pack's `repos.yaml`) and, when `logs:` is configured
 source. The lane and the engine only see them as `firstline.ports` types.
 
 The fix lane (`lanes.fix.enabled`, which needs investigate) adds the `fix_spec`, `fix_build` and
-`fix_pr` stages over the same code reader and tools, with its own Claude agent (its own key,
-`fix_api_key_ref`), a container test runner and the GitHub code host behind Writeback. The code
-host is built on the first draft PR that leaves `shadow`, so its tokens are read only then.
+`fix_pr` stages over the same code reader and tools, a container test runner and the GitHub code
+host behind Writeback. The code host is built on the first draft PR that leaves `shadow`, so its
+tokens are read only then.
+
+Every agent lane runs on the backend `code_agent.backend` picks (`build_code_agent`): `local`,
+Firstline's own loop, with one instance for every lane; or `claude_sdk`, a Claude SDK agent on
+each lane's own Anthropic key (`sdk_key_ref`), shared by lanes whose keys are the same.
 """
 
 from __future__ import annotations
@@ -26,7 +30,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from firstline.actions.writeback import LazyCodeHost, Writeback
 from firstline.autonomy import ActionKind, Mode
@@ -37,6 +41,9 @@ from firstline.config import (
     GitHubSourceConfig,
     JiraSourceConfig,
     SecretRef,
+    code_agent_base_url,
+    code_agent_key_ref,
+    code_agent_provider,
 )
 from firstline.connectors.base import NoteWriter, Notifier, TicketReader
 from firstline.engine.fix_build_job import FixBuildJob
@@ -217,8 +224,17 @@ def _lanes(
 
 ANTHROPIC_KEY_ENV = "ANTHROPIC_API_KEY"
 
+AgentLane = Literal["investigate", "fix"]
 
-def _lane_key_ref(cfg: FirstlineConfig, own: SecretRef | None) -> SecretRef:
+
+def sdk_key_ref(cfg: FirstlineConfig, lane: AgentLane) -> SecretRef:
+    """The Anthropic key a lane's Claude SDK agent uses, even when `llm.provider` is another one.
+
+    The lane's own `api_key` (`lanes.investigate.api_key`, `lanes.fix.api_key`) when set; else
+    `llm.api_key` when the provider is anthropic (it defaults to env:ANTHROPIC_API_KEY); else
+    env:ANTHROPIC_API_KEY.
+    """
+    own = cfg.lanes.investigate.api_key if lane == "investigate" else cfg.lanes.fix.api_key
     if own is not None:
         return own
     if cfg.llm.provider == "anthropic" and cfg.llm.api_key is not None:
@@ -226,19 +242,70 @@ def _lane_key_ref(cfg: FirstlineConfig, own: SecretRef | None) -> SecretRef:
     return SecretRef(f"env:{ANTHROPIC_KEY_ENV}")
 
 
-def investigate_api_key_ref(cfg: FirstlineConfig) -> SecretRef:
-    """The Anthropic key the investigate lane uses, even when `llm.provider` is another one.
+def build_code_agent(cfg: FirstlineConfig, pricing: Pricing, *, lane: AgentLane) -> CodeAgent:
+    """The agent for one agent lane, as `code_agent.backend` picks it.
 
-    `lanes.investigate.api_key` when set; else `llm.api_key` when the provider is anthropic
-    (it defaults to env:ANTHROPIC_API_KEY); else env:ANTHROPIC_API_KEY.
+    `claude_sdk`: a Claude SDK agent on the lane's own Anthropic key (`sdk_key_ref`). `local`:
+    Firstline's own loop on the provider the `code_agent` settings resolve to (the same for
+    every lane). A key that does not resolve, or a missing extra, is a ConfigError.
     """
-    return _lane_key_ref(cfg, cfg.lanes.investigate.api_key)
+    if cfg.code_agent.backend == "claude_sdk":
+        key = sdk_key_ref(cfg, lane).resolve(f"lanes.{lane} (needs an Anthropic key)")
+        try:
+            from firstline.agents.claude_sdk import ClaudeSdkAgent
+        except ImportError:
+            raise ConfigError(
+                f"lanes.{lane}: claude-agent-sdk not installed (uv sync --extra claude-sdk)"
+            ) from None
+        return ClaudeSdkAgent(key)
+    from firstline.agents.local.agent import LocalAgent
+    from firstline.llm.registry import build_tool_provider
+
+    name = code_agent_provider(cfg)
+    key = code_agent_key_ref(cfg).resolve(f"code_agent provider {name}")
+    return LocalAgent(build_tool_provider(name, key, code_agent_base_url(cfg)), pricing)
 
 
-def fix_api_key_ref(cfg: FirstlineConfig) -> SecretRef:
-    """The Anthropic key the fix lane uses, by the same rule: `lanes.fix.api_key` when set;
-    else `llm.api_key` when the provider is anthropic; else env:ANTHROPIC_API_KEY."""
-    return _lane_key_ref(cfg, cfg.lanes.fix.api_key)
+def _agent_identity(cfg: FirstlineConfig, lane: AgentLane) -> tuple[str, str]:
+    """Lanes with the same backend and key reference share one agent instance: always with
+    `local` (one provider for every lane); with `claude_sdk`, when the lanes' keys are equal."""
+    backend = cfg.code_agent.backend
+    ref = code_agent_key_ref(cfg) if backend == "local" else sdk_key_ref(cfg, lane)
+    return backend, str(ref)
+
+
+def _lane_agents(
+    cfg: FirstlineConfig,
+    pricing: Pricing,
+    *,
+    injected: CodeAgent | None,
+    fix_injected: CodeAgent | None,
+) -> dict[AgentLane, CodeAgent]:
+    """The agent of each enabled agent lane, built before any database opens.
+
+    `injected` (replay and tests) takes the place of the agent the investigate lane would get,
+    so every lane that would share that agent gets it; with `claude_sdk` and a fix lane key of
+    its own, the fix lane still builds its own agent. `fix_injected` is the fix lane's agent.
+    """
+    shared: dict[tuple[str, str], CodeAgent] = {}
+    if injected is not None:
+        shared[_agent_identity(cfg, "investigate")] = injected
+    agents: dict[AgentLane, CodeAgent] = {}
+    enabled: dict[AgentLane, bool] = {
+        "investigate": cfg.lanes.investigate.enabled,
+        "fix": cfg.lanes.fix.enabled,
+    }
+    for lane, on in enabled.items():
+        if not on:
+            continue
+        if lane == "fix" and fix_injected is not None:
+            agents[lane] = fix_injected
+            continue
+        identity = _agent_identity(cfg, lane)
+        if identity not in shared:
+            shared[identity] = build_code_agent(cfg, pricing, lane=lane)
+        agents[lane] = shared[identity]
+    return agents
 
 
 def repo_entries(catalog: RepoCatalog) -> list[RepoEntry]:
@@ -273,15 +340,15 @@ def _investigate_parts(
     pricing: Pricing,
     secret: bytes,
     index: SimilarIndex | None,
-    code_agent: CodeAgent | None,
+    agent: CodeAgent,
     code_reader: GuardedCodeReader | None,
 ) -> _InvestigateParts:
     """Everything the investigate stage needs that can fail, built before any database opens.
 
-    `code_reader` replaces the reader over the local mirrors (replay and tests); without one,
-    `open_code_reader` builds it from the pack's `repos.yaml`, or there is none (no file: the
-    stage runs without repos). A mirror that was never synced is not an error here: a run that
-    selects that repo records it as skipped.
+    `agent` is the lane's agent (`_lane_agents`). `code_reader` replaces the reader over the
+    local mirrors (replay and tests); without one, `open_code_reader` builds it from the pack's
+    `repos.yaml`, or there is none (no file: the stage runs without repos). A mirror that was
+    never synced is not an error here: a run that selects that repo records it as skipped.
     """
     try:
         pricing.rates(cfg.lanes.investigate.model)
@@ -297,15 +364,6 @@ def _investigate_parts(
         from firstline.connectors.logs import NamedLogSource
 
         logs = NamedLogSource(cfg.logs)
-    if code_agent is None:
-        key = investigate_api_key_ref(cfg).resolve("lanes.investigate (needs an Anthropic key)")
-        try:
-            from firstline.agents.claude_sdk import ClaudeSdkAgent
-        except ImportError:
-            raise ConfigError(
-                "lanes.investigate: claude-agent-sdk not installed (uv sync --extra investigate)"
-            ) from None
-        code_agent = ClaudeSdkAgent(key)
     factory = tools_factory(
         kb=MarkdownKB(pack.kb_dir),
         index=index,
@@ -314,7 +372,7 @@ def _investigate_parts(
         logs_cfg=cfg.logs,
     )
     names = list(cfg.logs.queries) if cfg.logs is not None else []
-    return _InvestigateParts(code_agent, code_reader, repos, factory, names, code_reader)
+    return _InvestigateParts(agent, code_reader, repos, factory, names, code_reader)
 
 
 def fix_repo_specs(catalog: RepoCatalog) -> dict[str, FixRepoSpec]:
@@ -353,15 +411,15 @@ def _fix_parts(
     cfg: FirstlineConfig,
     pricing: Pricing,
     reader: GuardedCodeReader | None,
-    fix_agent: CodeAgent | None,
+    agent: CodeAgent,
     test_runner: TestRunner | None,
     code_host: CodeHostWriter | None,
 ) -> _FixParts:
     """Everything the fix stages need that can fail, built before any database opens.
 
-    `reader` is the investigate stage's code reader; the lane needs one (a `repos.yaml`). The
-    agent is a Claude agent on the lane's own key unless one is injected. The GitHub code host
-    (unless injected) is built on its first call (`LazyCodeHost`)."""
+    `reader` is the investigate stage's code reader; the lane needs one (a `repos.yaml`).
+    `agent` is the lane's agent (`_lane_agents`). The GitHub code host (unless injected) is
+    built on its first call (`LazyCodeHost`)."""
     fix = cfg.lanes.fix
     try:
         pricing.rates(fix.model)
@@ -376,15 +434,6 @@ def _fix_parts(
         raise ConfigError("lanes.fix needs lanes.fix.github")
     repos = {spec.name: spec for spec in reader.catalog.repos}
     fix_repos = fix_repo_specs(reader.catalog)
-    if fix_agent is None:
-        key = fix_api_key_ref(cfg).resolve("lanes.fix (needs an Anthropic key)")
-        try:
-            from firstline.agents.claude_sdk import ClaudeSdkAgent
-        except ImportError:
-            raise ConfigError(
-                "lanes.fix: claude-agent-sdk not installed (uv sync --extra investigate)"
-            ) from None
-        fix_agent = ClaudeSdkAgent(key)
     runner = test_runner if test_runner is not None else fix_test_runner(cfg, fix_repos)
     if code_host is None:
         from firstline.connectors.github.code import GitHubCodeHost
@@ -393,7 +442,7 @@ def _fix_parts(
         code_host = LazyCodeHost(
             lambda: GitHubCodeHost.from_config(github, real, fix_repos=fix_repos)
         )
-    return _FixParts(fix_agent, reader, repos, fix_repos, runner, code_host)
+    return _FixParts(agent, reader, repos, fix_repos, runner, code_host)
 
 
 def _initial_lookback(cfg: FirstlineConfig, source: str) -> timedelta:
@@ -427,13 +476,15 @@ def build_app(
     """Build the whole pipeline. `cfg` paths should already be resolved (`resolve_paths`).
 
     Intake's first poll looks back the source's `initial_lookback_hours`; `backfill=True`
-    (offline replay only) polls from the epoch instead. `code_agent` and `code_reader` replace
-    the investigate stage's Claude agent and mirror-backed code reader (replay and tests).
-    `rule_timeout_s` bounds each routing-rule regex search (None: the live default,
-    `lanes.rules.MATCH_TIMEOUT_S`; replay passes a looser one). `fix_agent`, `code_host` and
-    `test_runner` replace the fix lane's Claude agent, GitHub code host and container runner;
-    they are used only when `lanes.fix.enabled`. `stages` limits the worker to those job
-    stages (`firstline run --stages`; None: every stage).
+    (offline replay only) polls from the epoch instead. `code_agent` replaces the agent
+    `code_agent.backend` would build, for every agent lane that would share it (all of them,
+    except a fix lane with its own key on the `claude_sdk` backend), and `code_reader` the
+    mirror-backed code reader (replay and tests). `rule_timeout_s` bounds each routing-rule
+    regex search (None: the live default, `lanes.rules.MATCH_TIMEOUT_S`; replay passes a
+    looser one). `fix_agent`, `code_host` and `test_runner` replace the fix lane's agent,
+    GitHub code host and container runner; they are used only when `lanes.fix.enabled`.
+    `stages` limits the worker to those job stages (`firstline run --stages`; None: every
+    stage).
     """
     if not cfg.context_pack.is_dir():
         raise ConfigError(f"context pack not found: {cfg.context_pack}")
@@ -468,8 +519,9 @@ def build_app(
         else None
     )
     lanes = _lanes(cfg, pack, index, rule_timeout_s)
+    agents = _lane_agents(cfg, pricing, injected=code_agent, fix_injected=fix_agent)
     inv = (
-        _investigate_parts(cfg, pack, pricing, secret, index, code_agent, code_reader)
+        _investigate_parts(cfg, pack, pricing, secret, index, agents["investigate"], code_reader)
         if inv_cfg.enabled
         else None
     )
@@ -479,7 +531,7 @@ def build_app(
             cfg,
             pricing,
             inv.reader if inv is not None else None,
-            fix_agent,
+            agents["fix"],
             test_runner,
             code_host,
         )

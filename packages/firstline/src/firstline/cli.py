@@ -20,13 +20,12 @@ import typer
 from firstline import prompts
 from firstline.app import (
     build_app,
-    fix_api_key_ref,
     fix_repo_specs,
     fix_test_runner,
-    investigate_api_key_ref,
     load_redaction_secret,
     polls_intake,
     resolve_paths,
+    sdk_key_ref,
 )
 from firstline.autonomy import ActionKind, Mode, effective_mode
 from firstline.config import (
@@ -403,7 +402,7 @@ def _doctor_investigate(
                 " is refused and there is no Slack path: notify is empty or slack_when is"
                 " never)"
             )
-    _doctor_key_and_pricing("investigate", investigate_api_key_ref(cfg), inv.model, cfg, errors)
+    _doctor_key_and_pricing("investigate", sdk_key_ref(cfg, "investigate"), inv.model, cfg, errors)
     typer.echo(f"investigate: {_investigate_repos(cfg)}")
     queries = ", ".join(cfg.logs.queries) if cfg.logs is not None else ""
     typer.echo(
@@ -485,7 +484,7 @@ def _doctor_fix(
         f" max_usd_per_spec=${fix.max_usd_per_spec} max_usd_per_build=${fix.max_usd_per_build};"
         " code and the approved spec reach an Anthropic model)"
     )
-    key_ref = fix_api_key_ref(cfg)
+    key_ref = sdk_key_ref(cfg, "fix")
     _doctor_key_and_pricing("fix", key_ref, fix.model, cfg, errors)
     if cfg.lanes.investigate.api_key is not None and fix.api_key is None:
         warnings.append(

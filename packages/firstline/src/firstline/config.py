@@ -289,6 +289,24 @@ class LanesConfig(_Model):
     fix: FixConfig = FixConfig()
 
 
+AgentProvider = Literal["anthropic", "openai", "gemini"]
+
+
+class CodeAgentConfig(_Model):
+    """The agent behind every agent lane (investigate and fix): one backend for all of them.
+
+    `local` runs Firstline's own loop on `provider`; `claude_sdk` runs the Claude Agent SDK on
+    each lane's own Anthropic key (`lanes.*.api_key`). The other fields are the local backend's
+    and each defaults to the `llm` block when it names the same provider: see
+    `code_agent_provider`, `code_agent_key_ref` and `code_agent_base_url`.
+    """
+
+    backend: Literal["local", "claude_sdk"] = "local"
+    provider: AgentProvider | None = None  # None: llm.provider
+    api_key: SecretRef | None = None  # None: llm.api_key (same provider), else its env var
+    base_url: HttpUrl | None = None  # openai only; None: llm.base_url (same provider)
+
+
 class SafetyConfig(_Model):
     kill_switch: bool = False
     internal_only: Literal[True] = True
@@ -548,6 +566,7 @@ class FirstlineConfig(_Model):
     sources: list[SourceConfig]
     notify: list[SlackConfig] = []
     lanes: LanesConfig = LanesConfig()
+    code_agent: CodeAgentConfig = CodeAgentConfig()
     autonomy: dict[ActionKind, Mode] = _all_shadow()
     safety: SafetyConfig = SafetyConfig()
     code: CodeConfig = CodeConfig()
@@ -579,10 +598,66 @@ class FirstlineConfig(_Model):
                 raise ValueError(f"lanes.fix approver {name!r} is not a key of ui.users")
         return self
 
+    @model_validator(mode="after")
+    def _code_agent_rules(self) -> Self:
+        agent, lanes = self.code_agent, self.lanes
+        if agent.backend == "claude_sdk":
+            for name in ("provider", "api_key", "base_url"):
+                if getattr(agent, name) is not None:
+                    raise ValueError(
+                        f"code_agent.{name} only applies to code_agent.backend local"
+                        " (claude_sdk uses the lanes' own Anthropic keys)"
+                    )
+            return self
+        agent_lanes = (("investigate", lanes.investigate), ("fix", lanes.fix))
+        for name, lane in agent_lanes:
+            if lane.api_key is not None:
+                raise ValueError(
+                    f"lanes.{name}.api_key is the claude_sdk backend's key: move it to"
+                    " code_agent.api_key, or set code_agent.backend: claude_sdk"
+                )
+        provider = code_agent_provider(self)
+        if provider != "anthropic":
+            for name, lane in agent_lanes:
+                if lane.enabled and "model" not in lane.model_fields_set:
+                    raise ValueError(
+                        f"lanes.{name}.model must be set for code_agent provider {provider}"
+                        " (the default is a Claude model)"
+                    )
+        if agent.base_url is not None and provider != "openai":
+            raise ValueError("code_agent.base_url is only supported for provider 'openai'")
+        return self
+
     @field_validator("autonomy")
     @classmethod
     def _fill_missing_kinds(cls, value: dict[ActionKind, Mode]) -> dict[ActionKind, Mode]:
         return {**_all_shadow(), **value}
+
+
+def code_agent_provider(cfg: FirstlineConfig) -> str:
+    """The local backend's provider: `code_agent.provider`, else `llm.provider`."""
+    return cfg.code_agent.provider or cfg.llm.provider
+
+
+def code_agent_key_ref(cfg: FirstlineConfig) -> SecretRef:
+    """The local backend's key: `code_agent.api_key`; else `llm.api_key` when the llm block
+    names the same provider; else the provider's own env var (env:OPENAI_API_KEY, ...)."""
+    if cfg.code_agent.api_key is not None:
+        return cfg.code_agent.api_key
+    provider = code_agent_provider(cfg)
+    if provider == cfg.llm.provider and cfg.llm.api_key is not None:
+        return cfg.llm.api_key
+    return SecretRef(f"env:{_DEFAULT_KEY_ENV[provider]}")
+
+
+def code_agent_base_url(cfg: FirstlineConfig) -> str | None:
+    """The local backend's OpenAI-compatible server: `code_agent.base_url`; else `llm.base_url`
+    when the llm block names the same provider; else None (the vendor's own API)."""
+    if cfg.code_agent.base_url is not None:
+        return str(cfg.code_agent.base_url)
+    if code_agent_provider(cfg) == cfg.llm.provider and cfg.llm.base_url is not None:
+        return str(cfg.llm.base_url)
+    return None
 
 
 def _format_errors(exc: ValidationError) -> str:

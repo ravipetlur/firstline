@@ -205,10 +205,13 @@ def test_investigate_effort_rejects_a_typo(tmp_path: Path) -> None:
 
 def test_investigate_api_key_is_optional_and_an_env_reference(tmp_path: Path) -> None:
     assert load_config(write(tmp_path)).lanes.investigate.api_key is None
-    cfg = load_config(write(tmp_path, "lanes: {investigate: {api_key: env:INVESTIGATE_KEY}}\n"))
+    sdk = "code_agent: {backend: claude_sdk}\n"  # the lane keys are the SDK backend's
+    cfg = load_config(
+        write(tmp_path, sdk + "lanes: {investigate: {api_key: env:INVESTIGATE_KEY}}\n")
+    )
     assert cfg.lanes.investigate.api_key == "env:INVESTIGATE_KEY"
     with pytest.raises(ConfigError, match="api_key"):
-        load_config(write(tmp_path, "lanes: {investigate: {api_key: sk-literal}}\n"))
+        load_config(write(tmp_path, sdk + "lanes: {investigate: {api_key: sk-literal}}\n"))
 
 
 @pytest.mark.parametrize("value", ["0", "-1"])

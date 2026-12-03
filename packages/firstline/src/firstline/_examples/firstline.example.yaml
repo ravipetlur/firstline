@@ -64,10 +64,11 @@ store_path: firstline.db
 lanes:
   triage: { enabled: true }
   assist: { enabled: true }
-  # investigate:               # opt in; needs an Anthropic key and the [investigate] extra
+  # investigate:               # opt in; runs on the code_agent backend (below)
   #   enabled: false
-  #   # api_key: env:FIRSTLINE_INVESTIGATE_KEY   # default: llm.api_key (anthropic), else
-  #   #   env:ANTHROPIC_API_KEY. Its organization must not use server-managed Claude Code settings.
+  #   # api_key: env:FIRSTLINE_INVESTIGATE_KEY   # code_agent.backend claude_sdk only. Default:
+  #   #   llm.api_key (anthropic), else env:ANTHROPIC_API_KEY. Its organization must not use
+  #   #   server-managed Claude Code settings.
   #   on_routes: [bug]
   #   model: claude-opus-5-5
   #   effort: high
@@ -81,7 +82,7 @@ lanes:
   # fix:                       # opt in; drafts a fix spec, waits for a named approver, then
   #   enabled: false           #   builds the change and opens a draft PR. Needs investigate
   #   approvers: [maya]        #   enabled, a github block and every approver in ui.users
-  #   # api_key: env:FIRSTLINE_FIX_KEY   # same default as investigate
+  #   # api_key: env:FIRSTLINE_FIX_KEY   # claude_sdk only; same default as investigate
   #   skip_labels: [firstline-no-fix]
   #   closed_statuses: [closed, resolved, done]
   #   model: claude-opus-5-5
@@ -104,6 +105,18 @@ lanes:
   #   github:                  # per-repo `fix:` blocks live in repos.yaml
   #     fork_token: env:FIRSTLINE_FORK_TOKEN   # pushes branches to the bot's fork
   #     # pr_token: env:FIRSTLINE_PR_TOKEN     # opens the draft PR; default: fork_token
+
+# The agent behind investigate and fix: one backend for every agent lane.
+# code_agent:
+#   backend: local             # local (default) | claude_sdk
+#   # local: Firstline's own agent loop on the provider below; needs only that provider's extra.
+#   # claude_sdk: the Claude Agent SDK (the [claude-sdk] extra) on the lanes' own Anthropic
+#   #   keys (lanes.*.api_key); the three settings below do not apply to it.
+#   # provider: openai         # anthropic | openai | gemini; default: llm.provider. Other than
+#   #                          #   anthropic: set each enabled lane's model (defaults: Claude)
+#   # api_key: env:OPENAI_API_KEY   # default: llm.api_key (same provider), else the provider's
+#   #                               #   env var (ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY)
+#   # base_url: https://llm.example.com/v1   # openai only (OpenAI-compatible endpoints)
 
 autonomy:                      # off | shadow | suggest | auto
   internal_note: shadow

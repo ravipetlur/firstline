@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from firstline.app import build_app, fix_api_key_ref
+from firstline.app import build_app, sdk_key_ref
 from firstline.autonomy import Mode
 from firstline.config import ConfigError, FirstlineConfig
 from firstline.llm.fake import FakeProvider
@@ -18,6 +18,7 @@ from firstline.ports.codehost import Change, OpenedPr, PullRequestDraft
 ROOT = Path(__file__).resolve().parents[1]
 FORK_TOKEN = "FL_TEST_FORK_TOKEN"
 MAYA_TOKEN = "FL_TEST_UI_MAYA"
+CLAUDE_SDK = {"backend": "claude_sdk"}  # the lane keys are the SDK backend's
 REPOS_YAML = """repos:
   - name: acme-api
     url: {url}
@@ -39,6 +40,7 @@ def _cfg(
     draft_pr: str = "shadow",
     fix: dict[str, Any] | None = None,
     repos_yaml: bool = True,
+    code_agent: dict[str, Any] | None = None,
 ) -> FirstlineConfig:
     pack = tmp_path / "pack"
     shutil.copytree(ROOT / "context-packs" / "example-saas", pack)
@@ -64,6 +66,7 @@ def _cfg(
         },
         "ui": {"users": {"maya": f"env:{MAYA_TOKEN}"}},
         "autonomy": {"draft_pr": draft_pr},
+        **({"code_agent": code_agent} if code_agent is not None else {}),
     }
     return FirstlineConfig.model_validate(raw)
 
@@ -229,7 +232,7 @@ def test_build_app_default_fix_parts(tmp_path: Path, monkeypatch: pytest.MonkeyP
     monkeypatch.delenv(FORK_TOKEN, raising=False)
     monkeypatch.setenv("FL_TEST_FIX_KEY", "fix-key")
     calls = _no_github(monkeypatch)
-    cfg = _cfg(tmp_path, fix={"api_key": "env:FL_TEST_FIX_KEY"})
+    cfg = _cfg(tmp_path, fix={"api_key": "env:FL_TEST_FIX_KEY"}, code_agent=CLAUDE_SDK)
     app = build_app(
         cfg,
         provider=FakeProvider({}),
@@ -253,7 +256,7 @@ def test_build_app_fix_agent_needs_its_key(tmp_path: Path, monkeypatch: pytest.M
     from firstline.agents.fake import FakeCodeAgent
 
     monkeypatch.delenv("FL_TEST_FIX_KEY", raising=False)
-    cfg = _cfg(tmp_path, fix={"api_key": "env:FL_TEST_FIX_KEY"})
+    cfg = _cfg(tmp_path, fix={"api_key": "env:FL_TEST_FIX_KEY"}, code_agent=CLAUDE_SDK)
     with pytest.raises(ConfigError, match="FL_TEST_FIX_KEY"):
         build_app(
             cfg,
@@ -358,7 +361,7 @@ def test_build_app_passes_stages_to_the_worker(tmp_path: Path, enabled: bool) ->
         ("openai", None, "env:FIX_KEY", "env:FIX_KEY"),
     ],
 )
-def test_fix_api_key_ref_prefers_the_lane_key(
+def test_sdk_key_ref_prefers_the_fix_lane_key(
     provider: str, llm_key: str | None, fix_key: str | None, expected: str
 ) -> None:
     raw: dict[str, object] = {
@@ -369,5 +372,6 @@ def test_fix_api_key_ref_prefers_the_lane_key(
             "investigate": {"api_key": "env:INVESTIGATE_KEY"},
             "fix": {"api_key": fix_key} if fix_key else {},
         },
+        "code_agent": {"backend": "claude_sdk"},
     }
-    assert fix_api_key_ref(FirstlineConfig.model_validate(raw)) == expected
+    assert sdk_key_ref(FirstlineConfig.model_validate(raw), "fix") == expected

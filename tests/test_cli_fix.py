@@ -313,6 +313,7 @@ def test_doctor_fix_key_and_pricing(tmp_path: Path, monkeypatch: pytest.MonkeyPa
             "    approvers: [maya]\n",
             "    approvers: [maya]\n    api_key: env:FL_TEST_FIX_KEY\n    model: no-such-model\n",
         )
+        + "code_agent:\n  backend: claude_sdk\n"  # the lane key is the SDK backend's
     )
     code, out = _invoke("doctor", "--config", str(cfg), "--offline")
     assert code == 1, out
@@ -405,6 +406,7 @@ def test_doctor_fix_warns_when_only_investigate_has_its_own_key(
         "  investigate:\n    enabled: true\n",
         "  investigate:\n    enabled: true\n    api_key: env:FL_TEST_INVESTIGATE_KEY\n",
     )
+    text += "code_agent:\n  backend: claude_sdk\n"  # the lane keys are the SDK backend's
     cfg.write_text(text)
     env = {"FL_TEST_INVESTIGATE_KEY": "inv-key"}
     code, out = _invoke("doctor", "--config", str(cfg), "--offline", **env)

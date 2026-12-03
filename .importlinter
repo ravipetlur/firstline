@@ -51,13 +51,28 @@ ignore_imports =
     firstline.agents.claude_sdk -> claude_agent_sdk
 
 [importlinter:contract:agent-adapter-boundary]
-name = Lanes and tools never import the Claude SDK adapter
+name = Lanes and tools never import an agent backend (the SDK adapter or the local loop)
 type = forbidden
 source_modules =
     firstline.lanes
     firstline.tools
 forbidden_modules =
     firstline.agents.claude_sdk
+    firstline.agents.local
+
+[importlinter:contract:agent-loop]
+name = The local agent loop gets its provider and tools injected; it imports none of them
+type = forbidden
+source_modules =
+    firstline.agents.local
+    firstline.agents.common
+forbidden_modules =
+    firstline.llm.providers
+    firstline.agents.claude_sdk
+    firstline.connectors
+    firstline.actions.writeback
+    firstline.engine
+    firstline.store
 
 [importlinter:contract:ui-boundary]
 name = The admin UI reads the store; it never reaches connectors, the LLM, the engine or Writeback

@@ -260,6 +260,11 @@ def _enable_investigate(cfg_path: Path, extra: str = "") -> None:
     cfg_path.write_text(text)
 
 
+def _use_claude_sdk(cfg_path: Path) -> None:
+    """The Claude SDK backend: the investigate doctor checks below are its own."""
+    cfg_path.write_text(cfg_path.read_text() + "\ncode_agent:\n  backend: claude_sdk\n")
+
+
 def test_doctor_investigate_off(tmp_path: Path) -> None:
     cfg = init_dir(tmp_path)
     code, out = invoke("doctor", "--config", str(cfg), "--offline")
@@ -273,6 +278,7 @@ def test_doctor_investigate_missing_key_errors_with_openai_provider(tmp_path: Pa
     assert "provider: anthropic" in text
     cfg.write_text(text.replace("provider: anthropic", "provider: openai", 1))
     _enable_investigate(cfg)
+    _use_claude_sdk(cfg)
     code, out = invoke("doctor", "--config", str(cfg), "--offline")
     assert code == 1, out
     assert "error: investigate: needs an Anthropic key" in out
@@ -282,6 +288,7 @@ def test_doctor_investigate_missing_key_errors_with_openai_provider(tmp_path: Pa
 def test_doctor_investigate_key_hint_names_the_referenced_variable(tmp_path: Path) -> None:
     cfg = init_dir(tmp_path)
     _enable_investigate(cfg, "    api_key: env:FIRSTLINE_INVESTIGATE_KEY\n")
+    _use_claude_sdk(cfg)
     code, out = invoke("doctor", "--config", str(cfg), "--offline")
     assert code == 1, out
     assert "error: investigate: needs an Anthropic key (set FIRSTLINE_INVESTIGATE_KEY" in out
