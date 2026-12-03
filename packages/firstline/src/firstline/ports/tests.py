@@ -31,8 +31,10 @@ class TestRun:
 
 
 class TestRunner(Protocol):
-    __test__: ClassVar[bool] = False
-
     def run(self, tree: Path, repo: str, *, timeout_s: int, stop: threading.Event) -> TestRun:
         """Run `repo`'s tests on `tree`; stop early when `stop` is set or `timeout_s` passes."""
         ...
+
+
+# Set after the class: inside a Protocol body it would become a protocol member.
+TestRunner.__test__ = False  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]

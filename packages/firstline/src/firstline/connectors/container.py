@@ -6,6 +6,7 @@ mounted. Firstline never pulls an image. Output is not redacted here.
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import tempfile
@@ -35,12 +36,16 @@ RUNTIME_ENV_ALLOWLIST: tuple[str, ...] = (
 
 _POLL_INTERVAL_S = 0.5
 _KILL_WAIT_S = 10.0
+_KILL_ATTEMPTS = 3
+_KILL_GRACE_S = 10.0
+MAX_OUTPUT_BYTES = 64 * 1024 * 1024
 _CHECK_WAIT_S = 30.0
 
 
 class Proc(Protocol):
     def poll(self) -> int | None: ...
     def output(self) -> bytes: ...
+    def output_size(self) -> int: ...
     def kill(self) -> None: ...
 
 
@@ -61,6 +66,9 @@ class _SubprocessProc:
 
     def poll(self) -> int | None:
         return self._popen.poll()
+
+    def output_size(self) -> int:
+        return os.fstat(self._sink.fileno()).st_size
 
     def output(self) -> bytes:
         self._sink.flush()
@@ -116,6 +124,7 @@ class ContainerTestRunner:
         max_output_chars: int,
         launch: Launcher | None = None,
         poll_interval_s: float = _POLL_INTERVAL_S,
+        kill_grace_s: float = _KILL_GRACE_S,
     ) -> None:
         self._runtime = runtime
         self._repos = repos
@@ -129,6 +138,7 @@ class ContainerTestRunner:
             else SubprocessLauncher(tail_bytes=max_output_chars * 4 + 4)
         )
         self._poll = poll_interval_s
+        self._grace = kill_grace_s
 
     def argv(self, tree: Path, repo: str, name: str) -> list[str]:
         spec = self._repos[repo]
@@ -145,14 +155,19 @@ class ContainerTestRunner:
 
     def run(self, tree: Path, repo: str, *, timeout_s: int, stop: threading.Event) -> TestRun:
         began = time.monotonic()
+        if stop.is_set():
+            return TestRun(None, 0.0, "", stopped=True)
         if repo not in self._repos:
             return TestRun(None, 0.0, "", error="repo has no fix settings")
+        if (problem := self._proxy_problem()) is not None:
+            return TestRun(None, 0.0, "", error=problem)
         name = f"firstline-fix-{uuid.uuid4().hex[:12]}"
         try:
             proc = self._launch.start(self.argv(tree, repo, name))
         except OSError:
             return TestRun(None, 0.0, "", error=f"could not start {self._runtime}")
         timed_out = stopped = False
+        error: str | None = None
         code: int | None = None
         while True:
             code = proc.poll()
@@ -162,21 +177,60 @@ class ContainerTestRunner:
                 stopped = True
             elif time.monotonic() - began >= timeout_s:
                 timed_out = True
-            if stopped or timed_out:
-                self._kill(name, proc)
+            elif self._size(proc) > MAX_OUTPUT_BYTES:
+                error = "test output exceeded 64 MiB"
+            if stopped or timed_out or error:
+                if not self._stop_container(name, proc):
+                    error = f"could not confirm container {name} stopped"
                 code = None
                 break
             stop.wait(self._poll)
         duration = time.monotonic() - began
+        try:
+            tail = self._decode(proc.output())
+        except OSError:
+            return TestRun(
+                code, duration, "", timed_out=timed_out, stopped=stopped,
+                error=error or "could not read test output",
+            )  # fmt: skip
         return TestRun(
             exit_code=code,
             duration_s=duration,
-            output_tail=self._decode(proc.output()),
+            output_tail=tail,
             timed_out=timed_out,
             stopped=stopped,
+            error=error,
         )
 
+    @staticmethod
+    def _size(proc: Proc) -> int:
+        try:
+            return proc.output_size()
+        except OSError:
+            return 0
+
+    def _proxy_problem(self) -> str | None:
+        """Docker injects `proxies` from its client config into every `docker run`."""
+        if self._runtime != "docker":
+            return None
+        env = runtime_env()
+        config_dir = env.get("DOCKER_CONFIG") or os.path.join(
+            env.get("HOME") or os.path.expanduser("~"), ".docker"
+        )
+        try:
+            data = json.loads(Path(config_dir, "config.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if isinstance(data, dict) and data.get("proxies"):  # pyright: ignore[reportUnknownMemberType]
+            return (
+                "docker client config sets proxies, which would add environment variables "
+                "to the test container; remove the proxies key"
+            )
+        return None
+
     def runtime_problem(self) -> str | None:
+        if (problem := self._proxy_problem()) is not None:
+            return problem
         code = self._check([self._runtime, "version"])
         if code is None:
             return f"{self._runtime} did not respond"
@@ -201,20 +255,38 @@ class ContainerTestRunner:
         proc.output()
         return code
 
-    def _kill(self, name: str, proc: Proc) -> None:
+    def _stop_container(self, name: str, proc: Proc) -> bool:
+        """Kill the container; true once the attached client has exited (the confirmation)."""
+        commands = [[self._runtime, "kill", name]] * _KILL_ATTEMPTS
+        commands.append([self._runtime, "rm", "-f", name])
+        for argv in commands:
+            self._run_helper(argv)
+            if self._wait_exit(proc, self._grace):
+                return True
+        proc.kill()
+        self._wait_exit(proc, _KILL_WAIT_S)
+        return False
+
+    def _run_helper(self, argv: list[str]) -> None:
         try:
-            killer = self._launch.start([self._runtime, "kill", name])
-            deadline = time.monotonic() + _KILL_WAIT_S
-            while killer.poll() is None and time.monotonic() < deadline:
-                time.sleep(min(self._poll, 0.05))
-            killer.kill()
-            killer.output()
+            helper = self._launch.start(argv)
+        except OSError:
+            return
+        if not self._wait_exit(helper, self._grace):
+            helper.kill()
+            self._wait_exit(helper, self._grace)
+        try:
+            helper.output()
         except OSError:
             pass
-        proc.kill()
-        deadline = time.monotonic() + _KILL_WAIT_S
-        while proc.poll() is None and time.monotonic() < deadline:
+
+    def _wait_exit(self, proc: Proc, seconds: float) -> bool:
+        deadline = time.monotonic() + seconds
+        while proc.poll() is None:
+            if time.monotonic() >= deadline:
+                return False
             time.sleep(min(self._poll, 0.05))
+        return True
 
     def _decode(self, data: bytes) -> str:
         text = data.decode("utf-8", errors="replace").replace("\x00", "�")

@@ -12,7 +12,7 @@ from firstline.connectors.container import (
     SubprocessLauncher,
 )
 from firstline.connectors.container_fake import FakeTestRunner
-from firstline.ports.tests import TestRun
+from firstline.ports.tests import TestRun, TestRunner
 
 SPEC = FixRepoSpec(
     github="acme/app",
@@ -23,33 +23,76 @@ SPEC = FixRepoSpec(
 
 
 class FakeProc:
-    def __init__(self, polls: list[int | None], out: bytes = b"") -> None:
+    def __init__(
+        self,
+        polls: list[int | None],
+        out: bytes = b"",
+        *,
+        size: int | None = None,
+        output_error: bool = False,
+    ) -> None:
         self._polls = polls
         self._out = out
+        self._size = len(out) if size is None else size
+        self._output_error = output_error
         self.killed = False
+        self.dead = False
+        self.reaped = False
 
     def poll(self) -> int | None:
-        if self.killed:
+        if self.killed or self.dead:
             return -9
         return self._polls.pop(0) if len(self._polls) > 1 else self._polls[0]
 
     def output(self) -> bytes:
+        self.reaped = True
+        if self._output_error:
+            raise OSError("disk gone")
         return self._out
+
+    def output_size(self) -> int:
+        return self._size
 
     def kill(self) -> None:
         self.killed = True
 
 
 class FakeLauncher:
-    def __init__(self, main: FakeProc) -> None:
+    """First start is the main proc; later ones are helper commands (kill, rm, inspect)."""
+
+    def __init__(
+        self,
+        main: FakeProc,
+        *,
+        dies_on: str | None = None,
+        helper: FakeProc | None = None,
+        helper_code: int = 0,
+    ) -> None:
         self.main = main
+        self.dies_on = dies_on
+        self.helper = helper
+        self.helper_code = helper_code
+        self.helpers: list[FakeProc] = []
         self.started: list[list[str]] = []
 
     def start(self, argv: list[str]) -> FakeProc:
         self.started.append(argv)
         if len(self.started) == 1:
             return self.main
-        return FakeProc([0])
+        if len(argv) > 1 and argv[1] == self.dies_on:
+            self.main.dead = True
+        if argv[1:2] == ["rm"] and self.dies_on == "rm":
+            self.main.dead = True
+        proc = self.helper if self.helper is not None else FakeProc([self.helper_code])
+        self.helpers.append(proc)
+        return proc
+
+
+@pytest.fixture(autouse=True)
+def _clean_docker_config(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DOCKER_CONFIG", str(tmp_path_factory.mktemp("dockercfg")))
 
 
 def make(
@@ -64,6 +107,7 @@ def make(
         max_output_chars=max_chars,
         launch=launcher,
         poll_interval_s=0.01,
+        kill_grace_s=0.05,
     )
 
 
@@ -144,8 +188,7 @@ def test_timeout_kills_container(tmp_path: Path) -> None:
 
 def test_stop_event_kills_container(tmp_path: Path) -> None:
     launcher = FakeLauncher(FakeProc([None]))
-    stop = threading.Event()
-    stop.set()
+    stop = _set()
     result = make(launcher, runtime="podman").run(tmp_path, "app", timeout_s=60, stop=stop)
     assert result.stopped and not result.timed_out and not result.passed
     name = launcher.started[0][launcher.started[0].index("--name") + 1]
@@ -254,3 +297,123 @@ def test_fake_runner_blocks_until_stopped(tmp_path: Path) -> None:
     stop.set()
     t.join(5)
     assert results[0].stopped and not results[0].passed
+
+
+def _kills(launcher: FakeLauncher) -> list[list[str]]:
+    return [a for a in launcher.started if a[1:2] == ["kill"]]
+
+
+def test_stop_set_before_run_does_not_launch(tmp_path: Path) -> None:
+    launcher = FakeLauncher(FakeProc([0]))
+    stop = threading.Event()
+    stop.set()
+    result = make(launcher).run(tmp_path, "app", timeout_s=5, stop=stop)
+    assert result.stopped and not result.passed
+    assert launcher.started == []
+
+
+def test_kill_exit_failure_retries_then_rm_then_reports_error(tmp_path: Path) -> None:
+    launcher = FakeLauncher(FakeProc([None]), helper_code=1)
+    result = make(launcher).run(tmp_path, "app", timeout_s=0, stop=threading.Event())
+    name = launcher.started[0][launcher.started[0].index("--name") + 1]
+    assert result.timed_out
+    assert result.error == f"could not confirm container {name} stopped"
+    assert len(_kills(launcher)) == 3
+    assert ["docker", "rm", "-f", name] in launcher.started
+    assert launcher.main.killed
+
+
+def test_main_ignoring_kill_reports_error(tmp_path: Path) -> None:
+    launcher = FakeLauncher(FakeProc([None]), dies_on=None)
+    result = make(launcher).run(tmp_path, "app", timeout_s=60, stop=_set())
+    assert result.stopped and result.error and "could not confirm" in result.error
+
+
+def _set() -> threading.Event:
+    """An event that becomes set shortly after the run starts."""
+    e = threading.Event()
+    timer = threading.Timer(0.05, e.set)
+    timer.daemon = True
+    timer.start()
+    return e
+
+
+def test_hung_killer_is_killed_and_reaped_when_client_exits(tmp_path: Path) -> None:
+    hung = FakeProc([None])
+    launcher = FakeLauncher(FakeProc([None]), dies_on="kill", helper=hung)
+    result = make(launcher).run(tmp_path, "app", timeout_s=0, stop=threading.Event())
+    assert result.timed_out and result.error is None
+    assert hung.killed and hung.reaped
+
+
+def test_rm_force_confirms_stop(tmp_path: Path) -> None:
+    launcher = FakeLauncher(FakeProc([None]), dies_on="rm")
+    result = make(launcher).run(tmp_path, "app", timeout_s=0, stop=threading.Event())
+    assert result.timed_out and result.error is None
+    assert any(a[1:3] == ["rm", "-f"] for a in launcher.started)
+
+
+def test_output_cap_kills_and_keeps_tail(tmp_path: Path) -> None:
+    launcher = FakeLauncher(
+        FakeProc([None], b"tail-data", size=64 * 1024 * 1024 + 1), dies_on="kill"
+    )
+    result = make(launcher).run(tmp_path, "app", timeout_s=60, stop=threading.Event())
+    assert result.error == "test output exceeded 64 MiB"
+    assert result.output_tail == "tail-data"
+    assert not result.passed and not result.timed_out and not result.stopped
+    assert len(_kills(launcher)) == 1
+
+
+def test_output_read_failure_is_an_error(tmp_path: Path) -> None:
+    launcher = FakeLauncher(FakeProc([0], output_error=True))
+    result = make(launcher).run(tmp_path, "app", timeout_s=5, stop=threading.Event())
+    assert result.error and not result.passed and result.output_tail == ""
+
+
+def _write_proxy_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, body: str) -> None:
+    cfg = tmp_path / "cfg"
+    cfg.mkdir()
+    (cfg / "config.json").write_text(body)
+    monkeypatch.setenv("DOCKER_CONFIG", str(cfg))
+
+
+def test_docker_proxies_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _write_proxy_config(
+        monkeypatch, tmp_path, '{"proxies": {"default": {"httpProxy": "http://p.example.com"}}}'
+    )
+    launcher = FakeLauncher(FakeProc([0]))
+    runner = make(launcher)
+    problem = runner.runtime_problem()
+    assert problem and "proxies" in problem
+    result = runner.run(tmp_path, "app", timeout_s=5, stop=threading.Event())
+    assert result.error and "proxies" in result.error and not result.passed
+    assert launcher.started == [["docker", "version"]] or launcher.started == []
+    assert not any("run" in a[1:2] for a in launcher.started)
+
+
+def test_docker_empty_proxies_and_podman_are_fine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_proxy_config(monkeypatch, tmp_path, '{"proxies": {}}')
+    assert make(FakeLauncher(FakeProc([0]))).runtime_problem() is None
+    _write_proxy_config_podman = tmp_path / "cfg" / "config.json"
+    _write_proxy_config_podman.write_text('{"proxies": {"default": {"httpProxy": "x"}}}')
+    assert make(FakeLauncher(FakeProc([0])), runtime="podman").runtime_problem() is None
+
+
+def test_docker_proxies_read_from_home_when_no_docker_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("DOCKER_CONFIG")
+    (tmp_path / ".docker").mkdir()
+    (tmp_path / ".docker" / "config.json").write_text('{"proxies": {"default": {"a": "b"}}}')
+    monkeypatch.setenv("HOME", str(tmp_path))
+    problem = make(FakeLauncher(FakeProc([0]))).runtime_problem()
+    assert problem and "proxies" in problem
+
+
+def test_runners_satisfy_the_port(tmp_path: Path) -> None:
+    real: TestRunner = make(FakeLauncher(FakeProc([0])))
+    fake: TestRunner = FakeTestRunner({"app": [TestRun(0, 0.0, "")]})
+    assert real is not None and fake is not None
+    assert TestRunner.__test__ is False  # type: ignore[attr-defined]  # pyright: ignore
