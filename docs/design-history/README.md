@@ -18,6 +18,8 @@ That is why the plans are so explicit about file names, signatures and tests.
 | [Log summaries](specs/2026-12-02-phase1-log-summaries-design.md) | The `LogSource` port, named queries, and Loki, Datadog and Elasticsearch backends |
 | [GitHub Issues source](specs/2026-12-02-github-issues-source-design.md) | GitHub Issues as a read-only ticket source |
 | [Admin UI](specs/2026-12-02-phase1-admin-ui-design.md) | Review Inbox, ticket timeline, autonomy, metrics and spend |
+| [Fix lane](specs/2026-12-03-fix-lane-design.md) | An approved fix spec, built in redacted code with tests in a network-off container, ending in a draft PR from the bot's fork |
+| [Firstline's own agent loop](specs/2026-12-03-agent-loop-design.md) | The default `local` code agent on Claude, OpenAI or Gemini, inside the same guards as the Claude Agent SDK backend |
 
 ## Plans
 
@@ -29,3 +31,5 @@ That is why the plans are so explicit about file names, signatures and tests.
 | [Log summaries](plans/2026-12-02-phase1-log-summaries.md) | Phase 1 |
 | [GitHub Issues source](plans/2026-12-02-phase-1-github-issues-source.md) | Phase 1 |
 | [Admin UI](plans/2026-12-02-phase1-admin-ui.md) | Phase 1 |
+| [Fix lane](plans/2026-12-03-fix-lane.md) | v0.5 |
+| [Agent loop](plans/2026-12-03-agent-loop.md) | v0.5 |

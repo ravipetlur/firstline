@@ -340,6 +340,23 @@ Reviewed with a CEO/strategy pass and an engineering pass (independent Claude re
 | D8 | Which connectors first? (Q3) | **Vendor-neutral.** Build to the connector contracts and ship one reference connector per category, picked because they are widely used: ticket source Jira (plus GitHub Issues), code host GitHub, notifier Slack, log source Loki (an OpenTelemetry-style source later). They are references, not a target stack. Adding a connector must be easy: a scaffold, a contract test suite every connector passes, and a "write your own connector" guide (v0.5) | Firstline is a new open-source project with no users yet, so validation uses synthetic and replay fixtures, not live deployments |
 | D7 | Gateway in v1 (Q4) | **Ship the full Gateway in v1.0**: first cut (Postgres named queries) in v0.5, full Gateway (typed args, signed tenant, masking, shape-only audit, more sources) in v1.0 | Supersedes R2's "stays the v0.5 design". Still optional to install; logs keep going through vendor APIs as `LogSummary` |
 
+### Fix lane (3 Dec 2026)
+
+The owner decided these for the fix lane. Spec: [design-history/specs/2026-12-03-fix-lane-design.md](design-history/specs/2026-12-03-fix-lane-design.md).
+
+| # | Decision |
+| --- | --- |
+| F1 | Real draft PRs on GitHub. `draft_pr` may go above `shadow`; it still starts there |
+| F2 | Firstline picks the candidates. No label or button starts a fix |
+| F3 | Tests run in a container (Docker or Podman) with the network off, from an image the operator builds per repo |
+| F4 | Named approvers: each person has their own UI login token, and only people on the fix approver list can approve a spec |
+| F5 | Branches live in the bot's fork, so CI on the draft PR runs without the repo's secrets |
+| F6 | Firstline applies every edit, through its own tools, not the model's built-in ones |
+| F7 | The first real PRs open by a click: in `suggest`, an approver clicks "Open draft PR"; `auto` still needs the agreement bar |
+| F8 | DESIGN.md gains a short "Fix lane" section |
+| F9 | Ticket edits after approval do not cancel it. For `draft_pr`, the spec check replaces the ticket-revision check: an **exception to R9** |
+| F10 | Tests run on the redacted copy, even though some suites will fail or not start |
+
 ### Decided by constraint or review
 
 | # | Topic | Decision |

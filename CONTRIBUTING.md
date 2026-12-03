@@ -34,9 +34,9 @@ trust reasonable, and changes that weaken them won't be merged:
 
 1. **Shadow first.** Every new action defaults to `shadow` and gets an entry in the autonomy
    table. Nothing goes to `auto` without the review-agreement gate.
-2. **One writer.** Every external write goes through `actions.writeback`, and writes are
-   internal notes only. The import contracts in `.importlinter` enforce the boundaries; if a
-   contract blocks your change, change the design, not the contract.
+2. **One writer.** Every external write goes through `actions.writeback`. Writes are
+   internal notes, Slack messages and draft PRs from the bot's fork; the bot never merges.
+   The import contracts in `.importlinter` enforce the boundaries; if a contract blocks your change, change the design, not the contract.
 3. **Read-only data.** Logs and data are reached only through operator-defined named queries.
    Code is read from redacted snapshots of local mirrors.
 4. **Redact, then scrub.** Text is redacted before every model call and scrubbed after it, for
@@ -58,7 +58,8 @@ Connectors are the best first contribution. Look at an existing one of the same 
 
 - ticket sources: `connectors/jira/` and `connectors/github/`;
 - log backends: `connectors/logs/` (one module per backend, behind the `LogSource` port);
-- notifiers: `connectors/slack.py`.
+- notifiers: `connectors/slack.py`;
+- code host (forks and draft PRs for the fix lane): `connectors/github/code.py`.
 
 A new connector needs typed config in `config.py`, fixtures built from synthetic data, tests
 that mock the vendor's HTTP API (`respx`), and a `firstline doctor` check. Vendor SDKs, if you

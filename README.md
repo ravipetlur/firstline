@@ -8,14 +8,15 @@
 **Firstline is a self-hosted, open-source support engineer agent.** It sits behind your
 support queue and does the first hour of engineering work on every ticket: it routes and
 prioritizes the ticket, writes an internal note for the support agent, and for bugs reads
-your code and logs (read-only) to write up the likely cause. Everything it does starts in
-**shadow mode**: computed, shown to you for review, and written nowhere.
+your code and logs (read-only) to write up the likely cause. For bugs it is confident about,
+it can also draft a fix, and open a draft PR once a named person approves. Everything it does
+starts in **shadow mode**: computed, shown to you for review, and written nowhere.
 
 ![Review Inbox: an investigation note with code evidence, in shadow mode](docs/images/review-inbox.png)
 
-> **Status: alpha.** Phase 0 (foundations) and Phase 1 (investigate) are built and tested
-> end to end against synthetic tickets, with 2,500+ tests. Firstline has not yet been run
-> against a live Jira or Slack workspace, and it is not on PyPI yet. Try it on the bundled
+> **Status: alpha.** Phase 0 (foundations), Phase 1 (investigate) and the v0.5 fix lane are
+> built and tested end to end against synthetic tickets, with 3,100+ tests. Firstline has not
+> yet been run against a live Jira, Slack or GitHub workspace, and it is not on PyPI yet. Try it on the bundled
 > fixtures first, and expect rough edges on real queues.
 
 ## What it does
@@ -26,7 +27,7 @@ your code and logs (read-only) to write up the likely cause. Everything it does 
 | **Assist** | An internal note for the support agent: findings and next steps | Built |
 | **Investigate** | A read-only agent reads redacted code snapshots and runs your named log queries, then writes up the likely cause with cited evidence | Built (opt-in) |
 | **Notify** | A Slack message to the right channel | Built |
-| **Fix** | A reviewed spec, then a **draft** PR for well-scoped tickets | Planned (v0.5) |
+| **Fix** | A fix spec a named person approves, then a **draft** PR from the bot's fork, with tests run in a container with no network | Built (opt-in) |
 
 ## Safe by default
 
@@ -38,7 +39,8 @@ Firstline is built around a safety model that is not watered down for convenienc
   itself.
 - **One writer.** A single Writeback module does every write, and the writes are internal
   notes only. Customer-facing replies are out of scope.
-- **Draft PRs only.** The bot never merges.
+- **Draft PRs only.** The bot never merges. A draft PR opens from the bot's own fork, and only
+  for a fix spec that a named approver approved.
 - **Read-only data.** Logs and data are reached only through named queries you define.
 - **Redaction.** Ticket text, code and logs are redacted before every model call and
   scrubbed after it.
@@ -92,7 +94,8 @@ lets an action move up the autonomy ladder.
 
 `firstline ui` serves on `127.0.0.1:8765` and reads your config's `store_path` by default.
 To bind any other host, set `ui.auth_token: env:NAME`; without it the command refuses to
-start. Token mode should sit behind TLS, because the session cookie is marked Secure only
+start. To give each person their own login (needed to approve fix specs), see `ui.users` under
+[Fix lane](#fix-lane). Token mode should sit behind TLS, because the session cookie is marked Secure only
 when the request arrives over HTTPS.
 
 ## How it works
@@ -104,10 +107,13 @@ flowchart LR
     Q --> T[Triage]
     T --> A[Assist]
     T -->|bugs, opt-in| V["Investigate<br/>code + logs, read-only"]
+    V -->|opt-in| F["Fix<br/>spec, approval, build, draft PR"]
     A --> W{"Writeback<br/>autonomy · kill switch"}
     V --> W
+    F --> W
     W -->|internal note| S
     W -->|message| N[Slack]
+    W -->|draft PR| G[GitHub]
     W -.->|shadow| U["Admin UI<br/>review"]
 ```
 
@@ -126,7 +132,7 @@ and settles it after.
 | Notifications | Slack |
 | Models | Anthropic Claude (default), OpenAI and OpenAI-compatible servers (`base_url`), Google Gemini |
 | Logs | Grafana Loki, Datadog, Elasticsearch, through named queries |
-| Code | Local read-only git mirrors (`firstline code sync`) |
+| Code | Local read-only git mirrors (`firstline code sync`); GitHub forks and draft PRs for the fix lane |
 
 Connectors are plain modules behind small interfaces, so new ones are good first
 contributions; see [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -201,6 +207,102 @@ Requirements and limits:
 - GitHub issues get no investigation note (their comments are public), so they are
   investigated only when Slack is configured and `slack_when` is not `never`.
 
+## Fix lane
+
+Optional and off by default. When an investigation is confident a bug can be fixed in a few
+files, Firstline picks it up. No label or button is needed. It goes in three steps:
+
+1. **Spec.** A read-only agent writes a short fix spec: what to change, in which files, and
+   which tests to add. It shows up in the Review Inbox.
+2. **Approval.** A named approver approves the spec in the admin UI (`A`), or rejects it
+   (`X`). Nobody else can. Editing the ticket afterwards does not cancel an approved spec.
+3. **Build and PR.** An agent makes the change in a copy of the redacted code and runs the
+   tests in a container with the network off. If the tests pass, the change is pushed to a
+   branch in the bot's fork and a **draft** PR opens against your repo. Firstline never
+   merges, and CI on the PR runs without your repo's secrets.
+
+`lanes.fix` is built on investigate, so enable that first. Then:
+
+1. **Make a bot account and fork each repo into it.** Create two fine-grained tokens, and
+   set them as `lanes.fix.github.fork_token` and `lanes.fix.github.pr_token`. The fork
+   token pushes branches to the fork. The PR token opens the draft PR on your repo. If you
+   leave `pr_token` out, the fork token does both.
+2. **Add a `fix:` block to each repo in `repos.yaml`:**
+
+   ```yaml
+   repos:
+     - name: shop
+       url: https://github.com/acme.example/shop.git
+       fix:
+         github: acme.example/shop         # where the draft PR opens
+         fork: firstline-bot/shop          # where branches are pushed
+         image: acme.example/shop-test:1   # you build this image
+         test_command: [pytest, -q]
+         paths: ["src/**", "tests/**"]     # optional: where edits are allowed
+         daily_pr_cap: 3                   # optional
+   ```
+
+   The image holds the repo's dependencies, because the container has no network. Firstline
+   does not build it. A change to a dependency manifest is refused unless you set
+   `allow_manifests: true`.
+3. **Name your approvers.** Give each person a login token under `ui.users`, then list the
+   same names in `lanes.fix.approvers`. Each person signs in at `/login` with their own
+   token, and their approvals are audited under their name. The shared `ui.auth_token` can
+   review but can never approve. This works on `127.0.0.1` too: with `ui.users` set, a
+   "Sign in" link appears even without an `auth_token`.
+4. **Pick a container runtime.** `lanes.fix.container.runtime` is `docker` (the default) or
+   `podman`. Access to the Docker daemon is root-equivalent on the host, so giving Firstline
+   that access trusts it with the machine. Rootless Podman avoids that, and is the better
+   choice where you can use it.
+5. **Set the fix key.** `lanes.fix.api_key`, else `llm.api_key` when the provider is
+   `anthropic`, else `ANTHROPIC_API_KEY`. It does not fall back to
+   `lanes.investigate.api_key`; `firstline doctor` warns if that is the only key it finds.
+6. Set `lanes.fix.enabled: true` and run `firstline doctor --config firstline.yaml`.
+
+`draft_pr` starts in `shadow`: the spec and the built change are stored and shown, and no PR
+opens. In `suggest`, an approver clicks "Open draft PR" on each built change. `auto` still
+needs reviewers to agree with it often enough (the bar is `promotion.bars.draft_pr`).
+
+**Two processes.** Builds take minutes, so run the fix lane in its own process, next to the
+main loop:
+
+```sh
+firstline run --config firstline.yaml --stages triage,investigate
+firstline run --config firstline.yaml --stages fix_spec,fix_build,fix_pr
+```
+
+A process without `--stages` works every stage, which is the default. If you turn the lane
+off, `fix_build` and `fix_pr` jobs wait in the queue and run when you turn it back on.
+Jobs for tickets that have since closed are skipped.
+
+Cost and size caps, all under `lanes.fix`: `max_usd_per_spec` ($1) and `max_usd_per_build`
+($5), `max_specs_per_day` (10) and `max_builds_per_day` (5), `max_files` (10) and
+`max_changed_lines` (300), a per-repo `daily_pr_cap` (3), and limits on test runs, turns,
+tool calls and wall time. Specs expire after `spec_ttl_days` (7). Tickets carrying a label
+in `skip_labels` (default `firstline-no-fix`) are never picked.
+
+Known limits:
+
+- Tests run on the redacted copy of the code, so some suites will fail or not start.
+- Every line holding an email or IP address (example ones included) is redacted, so the agent
+  cannot change those lines, and new text cannot contain one. Many auth and networking fixes
+  are out of reach for now.
+- Tests the agent writes can read the real binary files copied into the test tree and print
+  them into test output, which goes back to the model. Redaction cannot catch a hex or base64
+  dump of a binary. Keep binary files out of repos you enable, or out of `paths`.
+- Docker: a `proxies` entry in the Docker client config is refused, because it would put
+  environment variables into the container. Podman's `containers.conf` settings for `env`,
+  `volumes` and `devices`, and the Docker daemon's own logging, are outside Firstline's
+  control.
+- Tests that need secrets in CI fail or skip on fork PRs, and some organizations make a
+  maintainer approve a fork's workflow run before CI starts. Forking a private org repo needs
+  the org to allow private forks.
+- One fix per ticket. A spec that is `built` or `rejected` keeps blocking new specs for that
+  ticket.
+- Anything that has to wait (the kill switch, a spend cap, a missing GitHub token, a source or
+  mirror outage) is retried later. It never gives up on its own.
+- The server-managed Claude Code settings limit from the investigate lane applies here too.
+
 ## Development
 
 ```sh
@@ -220,9 +322,12 @@ CI runs the same checks plus a [gitleaks](https://github.com/gitleaks/gitleaks) 
   Jira, Slack and three model providers.
 - **Phase 1, investigate (done):** the investigate lane, log summaries, the code reader,
   GitHub Issues and the admin UI.
-- **v0.5, fix lane:** spec, review and draft PR; a `CodeAgent` interface with Firstline's own
-  agent loop as the default and an external coding agent (sandboxed) as the option; Zendesk;
-  Postgres; a first cut of the data gateway; connector contracts published as JSON Schema.
+- **v0.5, fix lane (built):** spec, named approval, tested build in a container and a draft PR
+  from the bot's fork. Still to do for v0.5: Zendesk, Postgres, a first cut of the data
+  gateway, and connector contracts published as JSON Schema.
+- **Next, Firstline's own agent loop (planned, approved):** a `CodeAgent` interface with
+  Firstline's own agent loop as the default and an external coding agent (sandboxed) as the
+  option.
 - **v1.0:** a stable connector SDK and config, a TypeScript connector SDK, the full data
   gateway, and a security review.
 
