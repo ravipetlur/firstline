@@ -36,7 +36,8 @@ trust reasonable, and changes that weaken them won't be merged:
    table. Nothing goes to `auto` without the review-agreement gate.
 2. **One writer.** Every external write goes through `actions.writeback`. Writes are
    internal notes, Slack messages and draft PRs from the bot's fork; the bot never merges.
-   The import contracts in `.importlinter` enforce the boundaries; if a contract blocks your change, change the design, not the contract.
+   The import contracts in `.importlinter` enforce the boundaries; if a contract blocks your
+   change, change the design, not the contract.
 3. **Read-only data.** Logs and data are reached only through operator-defined named queries.
    Code is read from redacted snapshots of local mirrors.
 4. **Redact, then scrub.** Text is redacted before every model call and scrubbed after it, for

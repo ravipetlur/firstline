@@ -16,8 +16,8 @@ starts in **shadow mode**: computed, shown to you for review, and written nowher
 
 > **Status: alpha.** Phase 0 (foundations), Phase 1 (investigate) and the v0.5 fix lane are
 > built and tested end to end against synthetic tickets, with 3,100+ tests. Firstline has not
-> yet been run against a live Jira, Slack or GitHub workspace, and it is not on PyPI yet. Try it on the bundled
-> fixtures first, and expect rough edges on real queues.
+> yet been run against a live Jira, Slack or GitHub workspace, and it is not on PyPI yet. Try
+> it on the bundled fixtures first, and expect rough edges on real queues.
 
 ## What it does
 
@@ -37,8 +37,8 @@ Firstline is built around a safety model that is not watered down for convenienc
   the ladder `off → shadow → suggest → auto`. An action can reach `auto` only after reviewers
   agree with it often enough, and only when you flip the switch; Firstline never promotes
   itself.
-- **One writer.** A single Writeback module does every write, and the writes are internal
-  notes only. Customer-facing replies are out of scope.
+- **One writer.** A single Writeback module does every write. The writes are internal notes,
+  Slack messages and draft PRs from the bot's fork. Customer-facing replies are out of scope.
 - **Draft PRs only.** The bot never merges. A draft PR opens from the bot's own fork, and only
   for a fix spec that a named approver approved.
 - **Read-only data.** Logs and data are reached only through named queries you define.
@@ -94,9 +94,9 @@ lets an action move up the autonomy ladder.
 
 `firstline ui` serves on `127.0.0.1:8765` and reads your config's `store_path` by default.
 To bind any other host, set `ui.auth_token: env:NAME`; without it the command refuses to
-start. To give each person their own login (needed to approve fix specs), see `ui.users` under
-[Fix lane](#fix-lane). Token mode should sit behind TLS, because the session cookie is marked Secure only
-when the request arrives over HTTPS.
+start. To give each person their own login (needed to approve fix specs), see `ui.users`
+under [Fix lane](#fix-lane). Token mode should sit behind TLS, because the session cookie is
+marked Secure only when the request arrives over HTTPS.
 
 ## How it works
 
@@ -254,7 +254,7 @@ files, Firstline picks it up. No label or button is needed. It goes in three ste
    `podman`. Access to the Docker daemon is root-equivalent on the host, so giving Firstline
    that access trusts it with the machine. Rootless Podman avoids that, and is the better
    choice where you can use it.
-5. **Set the fix key.** `lanes.fix.api_key`, else `llm.api_key` when the provider is
+5. **Check the fix key.** `lanes.fix.api_key`, else `llm.api_key` when the provider is
    `anthropic`, else `ANTHROPIC_API_KEY`. It does not fall back to
    `lanes.investigate.api_key`; `firstline doctor` warns if that is the only key it finds.
 6. Set `lanes.fix.enabled: true` and run `firstline doctor --config firstline.yaml`.
