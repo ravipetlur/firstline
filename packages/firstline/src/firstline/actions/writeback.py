@@ -3,9 +3,13 @@
 Every submit re-checks, in order: scrub, autonomy mode (kill switch read now), the job's
 fencing token, and the ticket revision. A draft PR has no revision re-hash (a ticket edit after
 approval does not cancel it); it checks instead that its spec is built, that its targets match
-the configured repo, and the repo's daily cap. A note (internal or investigation) for a source with
-no internal-note path (public comments only, such as GitHub) is refused right after the intent
-row. Every outcome lands in the outbox and the audit log. Anything unexpected fails closed.
+the configured repo, and the repo's daily cap. An earlier attempt at the same draft PR that may
+have reached the host (`uncertain`, or a stale `posting` row) never blocks it for good: the
+host is asked (`find_pr`); found, the PR is already written; not found, a resubmission waits
+until UNSETTLED_GRACE after that attempt, then resolves it as `error` and tries once afresh.
+A note (internal or investigation) for a source with no internal-note path (public comments
+only, such as GitHub) is refused right after the intent row. Every outcome lands in the outbox
+and the audit log. Anything unexpected fails closed.
 """
 
 from __future__ import annotations
@@ -97,6 +101,19 @@ def _short(exc: BaseException) -> str:
 # How long a draft PR waits when its code host cannot be built (a token that does not
 # resolve): setting the token needs a restart, so there is no point trying sooner.
 CODE_HOST_RETRY = timedelta(minutes=30)
+# An earlier attempt at the same draft PR that may have reached the host (`uncertain`, or a
+# `posting` row left by a crash) and that the host does not show: younger than this it may
+# still land, so a resubmission waits; older, it is resolved as `error` and one fresh attempt
+# goes out.
+UNSETTLED_GRACE = timedelta(minutes=10)
+_ISO = "%Y-%m-%dT%H:%M:%S.%fZ"
+
+
+def _parse_iso(text: object) -> datetime | None:
+    try:
+        return datetime.strptime(str(text), _ISO).replace(tzinfo=UTC)
+    except ValueError:
+        return None
 
 
 class LazyCodeHost:
@@ -501,13 +518,30 @@ class Writeback:
         ):
             return self._done(row_id, proposal, WriteOutcome.REFUSED_NOT_APPROVED)
 
-        prior = self._claim_posting(row_id, proposal, cap=(draft.repo, repo.daily_pr_cap))
+        cap = (draft.repo, repo.daily_pr_cap)
+        prior = self._claim_posting(row_id, proposal, cap=cap)
+        looked = False
+        if prior is not None and prior[0] == WriteOutcome.UNCERTAIN:
+            # An earlier attempt may have opened it: ask the host before anything else.
+            existing = self._code_host.find_pr(draft)
+            if existing is not None:
+                return self._opened(
+                    row_id, proposal, spec.id, WriteOutcome.ALREADY_WRITTEN, existing.url
+                )
+            self._resolve_unsettled(row_id, proposal)  # raises while one may still land
+            looked = True
+            prior = self._claim_posting(row_id, proposal, cap=cap)
+            if prior is not None and prior[0] == WriteOutcome.UNCERTAIN:
+                raise RetryableError(
+                    "draft PR uncertain: another attempt is in flight",
+                    retry_at=self._clock() + UNSETTLED_GRACE,
+                )
         if prior is not None:
             if prior[0] == WriteOutcome.ALREADY_WRITTEN:
                 return self._opened(row_id, proposal, spec.id, prior[0], prior[1] or "")
             return self._done(row_id, proposal, prior[0], prior[1])
 
-        existing = self._code_host.find_pr(draft)
+        existing = None if looked else self._code_host.find_pr(draft)
         if existing is not None:
             return self._opened(
                 row_id, proposal, spec.id, WriteOutcome.ALREADY_WRITTEN, existing.url
@@ -529,6 +563,50 @@ class Writeback:
             self._finish(row_id, proposal, WriteOutcome.UNCERTAIN.value, error=_short(exc))
             raise
         return self._opened(row_id, proposal, spec.id, WriteOutcome.WRITTEN, opened.url)
+
+    def _resolve_unsettled(self, row_id: int, proposal: ActionProposal) -> None:
+        """The earlier attempts at this draft PR that may have reached the host, which the
+        host does not show. While the newest is younger than UNSETTLED_GRACE it may still
+        land: RetryableError with `retry_at` then. Older ones are resolved as `error` ("not
+        found on GitHub", audited) so one fresh attempt can go out."""
+        rows = self._conn.execute(
+            "SELECT id, run_id, updated_at FROM outbox WHERE id != ? AND kind=? AND source=?"
+            " AND key=? AND outcome IN ('posting', 'uncertain')"
+            " AND json_extract(payload_json, '$.revision')=? ORDER BY id",
+            (row_id, proposal.kind.value, proposal.source, proposal.key, proposal.revision),
+        ).fetchall()
+        now = self._clock()
+        times = [_parse_iso(r["updated_at"]) or now for r in rows]
+        if times and now < max(times) + UNSETTLED_GRACE:
+            wait = max(times) + UNSETTLED_GRACE
+            raise RetryableError(
+                "draft PR uncertain: an earlier attempt may still land;"
+                f" not found on the host, retry after {wait.strftime('%H:%M:%SZ')}",
+                retry_at=wait,
+            )
+        for r in rows:
+            with transaction(self._conn):
+                cur = self._conn.execute(
+                    "UPDATE outbox SET outcome='error', updated_at=? WHERE id=?"
+                    " AND outcome IN ('posting', 'uncertain')",
+                    (iso(now), r["id"]),
+                )
+                if cur.rowcount == 1:
+                    audit(
+                        self._conn,
+                        actor=ACTOR,
+                        event="writeback.outcome",
+                        detail={
+                            "outbox_id": r["id"],
+                            "outcome": "error",
+                            "error": "not found on GitHub",
+                            "kind": proposal.kind.value,
+                            "run_id": r["run_id"],
+                            "source": proposal.source,
+                            "key": proposal.key,
+                        },
+                        clock=self._clock,
+                    )
 
     def _opened(
         self,

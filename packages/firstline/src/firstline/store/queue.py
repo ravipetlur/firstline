@@ -7,6 +7,11 @@ another worker now holds.
 A queued job with `not_before` in the future is not claimed until then (`defer`, or `enqueue`
 with `not_before`): a refusal that cannot succeed sooner waits instead of spinning through its
 attempts, and a drain returns when only such jobs are left.
+
+Whoever dead-letters a job (`fail`, or `claim` for a lease that expired at its last attempt)
+may pass `on_dead`: it runs inside the same transaction, once per job that died, so what the
+caller records about a dead job (the fix lane fails its spec) commits with the dead-letter or
+not at all.
 """
 
 from __future__ import annotations
@@ -35,6 +40,22 @@ class Job:
     stage: str
     attempts: int
     fence: int
+
+
+OnDead = Callable[[Job], None]
+"""Called inside the dead-letter's transaction for each job that died."""
+
+
+def _job(row: sqlite3.Row) -> Job:
+    return Job(
+        id=row["id"],
+        source=row["source"],
+        key=row["key"],
+        revision=row["revision"],
+        stage=row["stage"],
+        attempts=row["attempts"],
+        fence=row["fence"],
+    )
 
 
 class JobQueue:
@@ -82,12 +103,14 @@ class JobQueue:
         *,
         stage_limits: Mapping[str, int] | None = None,
         stages: Collection[str] | None = None,
+        on_dead: OnDead | None = None,
     ) -> Job | None:
         """Lease the oldest queued (or lease-expired) job, or return None.
 
         `stage_limits` caps concurrency per stage: a stage already holding that many live
         (unexpired) leases is skipped, so later jobs of other stages can still be claimed.
         `stages`, when given, limits the claim to jobs of those stages (none: nothing).
+        `on_dead` runs, in this claim's transaction, for each expired lease it dead-letters.
         """
         with transaction(self._conn):
             now = self._clock()
@@ -95,12 +118,16 @@ class JobQueue:
             expires = iso(now + timedelta(seconds=lease_seconds))
             # A job whose lease expired after exhausting its attempts is dead-lettered
             # rather than reclaimed forever (e.g. a poison job that crashes its worker).
-            self._conn.execute(
+            dead = self._conn.execute(
                 "UPDATE jobs SET state='dead', lease_owner=NULL,"
                 " last_error='lease expired after max attempts'"
-                " WHERE state='leased' AND lease_expires_at < ? AND attempts >= ?",
+                " WHERE state='leased' AND lease_expires_at < ? AND attempts >= ?"
+                " RETURNING id, source, key, revision, stage, attempts, fence",
                 (now_s, self._max_attempts),
-            )
+            ).fetchall()
+            if on_dead is not None:
+                for r in dead:
+                    on_dead(_job(r))
             capped = ""
             capped_args: list[object] = []
             for stage, limit in (stage_limits or {}).items():
@@ -122,17 +149,7 @@ class JobQueue:
                 " RETURNING id, source, key, revision, stage, attempts, fence",
                 (worker_id, expires, now_s, now_s, *capped_args),
             ).fetchone()
-        if row is None:
-            return None
-        return Job(
-            id=row["id"],
-            source=row["source"],
-            key=row["key"],
-            revision=row["revision"],
-            stage=row["stage"],
-            attempts=row["attempts"],
-            fence=row["fence"],
-        )
+        return None if row is None else _job(row)
 
     def ack(self, job: Job) -> bool:
         """Mark done. No-op (False) unless the job's fence is still current in the row."""
@@ -143,15 +160,20 @@ class JobQueue:
         )
         return cur.rowcount == 1
 
-    def fail(self, job: Job, error: str, *, retryable: bool) -> bool:
-        """Release a failed job. No-op (False) unless the fence is still current."""
-        cur = self._conn.execute(
-            "UPDATE jobs SET state = CASE WHEN ? AND attempts < ? THEN 'queued' ELSE 'dead' END,"
-            " last_error=?, lease_owner=NULL, lease_expires_at=NULL"
-            " WHERE id=? AND fence=? AND state='leased'",
-            (1 if retryable else 0, self._max_attempts, error, job.id, job.fence),
-        )
-        return cur.rowcount == 1
+    def fail(self, job: Job, error: str, *, retryable: bool, on_dead: OnDead | None = None) -> bool:
+        """Release a failed job: queued again while retryable and attempts remain, else dead.
+        No-op (False) unless the fence is still current. `on_dead` runs in the same
+        transaction when the job died."""
+        with transaction(self._conn):
+            row = self._conn.execute(
+                "UPDATE jobs SET state = CASE WHEN ? AND attempts < ? THEN 'queued'"
+                " ELSE 'dead' END, last_error=?, lease_owner=NULL, lease_expires_at=NULL"
+                " WHERE id=? AND fence=? AND state='leased' RETURNING state",
+                (1 if retryable else 0, self._max_attempts, error, job.id, job.fence),
+            ).fetchone()
+            if row is not None and row["state"] == "dead" and on_dead is not None:
+                on_dead(job)
+        return row is not None
 
     def defer(self, job: Job, until: datetime, reason: str) -> bool:
         """Queue the job again, not claimable before `until`, giving back the attempt its claim

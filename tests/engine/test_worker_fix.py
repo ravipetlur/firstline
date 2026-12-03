@@ -607,3 +607,128 @@ def test_no_fix_store_no_expiry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     env = InvEnv(tmp_path)
     assert env.drain() >= 1
     assert calls == []
+
+
+# -- a dead build job never strands its approved spec -------------------------------------------
+
+
+def test_build_job_dead_lettered_before_building_fails_the_spec(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from firstline.connectors.base import PermanentError
+
+    env = FixWorkerEnv(tmp_path)
+    env.drain()
+    spec = env.spec()
+    env.fixes.approve(spec.id, APPROVER, env.queue)
+
+    def gone(key: str) -> Any:
+        raise PermanentError("no such issue")
+
+    monkeypatch.setattr(env.source, "get_case", gone)
+    assert env.worker.run_once() is True
+    [job] = env.jobs("fix_build")
+    assert job["state"] == "dead"
+    failed = env.spec()
+    assert (failed.status, failed.reasons) == (FixStatus.FAILED, ["job_dead"])
+    assert env.fixes.blocking("fake", KEY) is None
+    assert env.audit("fix.failed") == [
+        {"spec_id": spec.id, "reason": "job_dead", "job_id": job["id"]}
+    ]
+    # requeue-dead still works for the job: it runs and finds nothing to build.
+    assert env.queue.requeue_dead() == 1
+    monkeypatch.undo()
+    env.drain()
+    assert [r["state"] for r in env.jobs("fix_build")] == ["done"]
+    assert env.spec().status is FixStatus.FAILED
+    assert env.fix_agent.build_requests == []
+
+
+def test_dead_letter_and_spec_failure_are_atomic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from firstline.connectors.base import PermanentError
+
+    env = FixWorkerEnv(tmp_path)
+    env.drain()
+    env.fixes.approve(env.spec().id, APPROVER, env.queue)
+
+    def gone(key: str) -> Any:
+        raise PermanentError("no such issue")
+
+    def crash(*args: Any, **kwargs: Any) -> bool:
+        raise Crash()
+
+    monkeypatch.setattr(env.source, "get_case", gone)
+    monkeypatch.setattr(env.fixes, "transition", crash)
+    with pytest.raises(Crash):
+        env.worker.run_once()
+    assert [r["state"] for r in env.jobs("fix_build")] == ["leased"]
+    assert env.spec().status is FixStatus.APPROVED
+    assert env.audit("fix.failed") == []
+
+
+def test_build_job_dead_lettered_by_lease_expiry_fails_the_spec(tmp_path: Path) -> None:
+    env = FixWorkerEnv(tmp_path)
+    env.drain()
+    env.fixes.approve(env.spec().id, APPROVER, env.queue)
+    # Its worker died on every attempt (a poison job): the lease lapsed at the last attempt.
+    env.conn.execute(
+        "UPDATE jobs SET state='leased', attempts=5, lease_expires_at=? WHERE stage='fix_build'",
+        (iso(env.clock() - timedelta(seconds=1)),),
+    )
+    env.worker.run_once()
+    assert [r["state"] for r in env.jobs("fix_build")] == ["dead"]
+    assert (env.spec().status, env.spec().reasons) == (FixStatus.FAILED, ["job_dead"])
+    assert len(env.audit("fix.failed")) == 1
+
+
+def test_build_job_dead_while_building_fails_the_spec(tmp_path: Path) -> None:
+    """Nothing builds once the job is dead: a spec left `building` is failed too."""
+    env = FixWorkerEnv(tmp_path)
+    env.drain()
+    spec = env.spec()
+    env.fixes.approve(spec.id, APPROVER, env.queue)
+    env.fixes.transition(spec.id, FixStatus.BUILDING, expect={FixStatus.APPROVED})
+    env.conn.execute(
+        "UPDATE jobs SET state='leased', attempts=5, lease_expires_at=? WHERE stage='fix_build'",
+        (iso(env.clock() - timedelta(seconds=1)),),
+    )
+    env.worker.run_once()
+    assert (env.spec().status, env.spec().reasons) == (FixStatus.FAILED, ["job_dead"])
+
+
+def test_pr_job_dead_keeps_the_built_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from firstline.connectors.base import PermanentError
+
+    env = FixWorkerEnv(tmp_path, draft_pr_mode=Mode.SUGGEST)
+    env.drain()
+    env.fixes.approve(env.spec().id, APPROVER, env.queue)
+    env.drain()
+    outbox_id = env.spec().outbox_id
+    assert outbox_id is not None
+    env.fixes.approve_pr(outbox_id, APPROVER, env.queue)
+
+    def gone(key: str) -> Any:
+        raise PermanentError("no such issue")
+
+    monkeypatch.setattr(env.source, "get_case", gone)
+    env.worker.run_once()
+    assert [r["state"] for r in env.jobs("fix_pr")] == ["dead"]
+    assert env.spec().status is FixStatus.BUILT
+    assert env.audit("fix.failed") == []
+
+
+def test_each_pass_expires_a_shadowed_build_nobody_can_open(tmp_path: Path) -> None:
+    env = FixWorkerEnv(tmp_path)  # draft_pr shadow: nothing will ever open the change
+    env.drain()
+    env.fixes.approve(env.spec().id, APPROVER, env.queue)
+    env.drain()
+    assert env.spec().status is FixStatus.BUILT
+    env.clock.advance(int(timedelta(days=7, minutes=1).total_seconds()))
+    env.worker.run_once()
+    assert env.spec().status is FixStatus.EXPIRED
+    assert env.fixes.blocking("fake", KEY) is None
+    assert env.audit("fix.expired") == [{"from": "built", "spec_id": env.spec().id}]

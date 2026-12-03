@@ -1,4 +1,10 @@
-"""Fix specs: status tracking, approvals and the one-open-fix-per-ticket rule."""
+"""Fix specs: status tracking, approvals and the one-open-fix-per-ticket rule.
+
+No spec stays in a blocking status with no way forward: a pending spec nobody decides, and a
+built change nobody can or does open, expire after the TTL (`expire_pending`, `expire_built`);
+an approver can withdraw any blocking spec but an opened one (`withdraw`); and the worker
+fails an approved spec whose build job is dead-lettered (`engine.worker`).
+"""
 
 from __future__ import annotations
 
@@ -27,6 +33,7 @@ class FixStatus(StrEnum):
     BUILT = "built"
     FAILED = "failed"
     OPENED = "opened"
+    WITHDRAWN = "withdrawn"
 
 
 # A spec in one of these statuses blocks drafting another for the same ticket.
@@ -42,8 +49,22 @@ BLOCKING: frozenset[FixStatus] = frozenset(
 )
 
 
+# What an approver may withdraw: every blocking status but opened (a pull request exists).
+WITHDRAWABLE: frozenset[FixStatus] = BLOCKING - {FixStatus.OPENED}
+# The `draft_pr` outcomes of a built change that nothing will ever open by itself: never sent
+# (shadow, off) or waiting for a click (suggest).
+UNOPENED_OUTCOMES: tuple[str, ...] = ("shadowed", "off", "suggested")
+
+
 class FixStateError(Exception):
     """The spec is not in a state that allows the requested change."""
+
+
+@dataclass(frozen=True)
+class Withdrawal:
+    approver: str
+    from_status: FixStatus
+    at: str
 
 
 @dataclass(frozen=True)
@@ -244,6 +265,99 @@ class FixStore:
                     clock=self._clock,
                 )
         return len(rows)
+
+    def expire_built(self, ttl: timedelta) -> int:
+        """Expire built changes nobody opened within `ttl`: the spec's `draft_pr` row was
+        never sent (shadow, off) or waits for a click (suggest), and no `fix_pr` job is
+        queued or running. The clock starts at the later of the spec's last change and the
+        last "Open draft PR" click (a click whose job ended unopened restarts it)."""
+        now = iso(self._clock())
+        cutoff = iso(self._clock() - ttl)
+        marks = ",".join("?" for _ in UNOPENED_OUTCOMES)
+        with transaction(self._conn):
+            rows = self._conn.execute(
+                "UPDATE fix_specs SET status='expired', updated_at=? WHERE id IN ("
+                " SELECT f.id FROM fix_specs f JOIN outbox o ON o.id = f.outbox_id"
+                f" WHERE f.status='built' AND o.outcome IN ({marks})"
+                " AND MAX(f.updated_at, COALESCE((SELECT a.created_at FROM fix_approvals a"
+                "   WHERE a.outbox_id = f.outbox_id), '')) < ?"
+                " AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.source = f.source"
+                "   AND j.key = f.key AND j.revision = f.revision AND j.stage = 'fix_pr'"
+                "   AND j.state IN ('queued', 'leased'))"
+                ") AND status='built' RETURNING id",
+                (now, *UNOPENED_OUTCOMES, cutoff),
+            ).fetchall()
+            for r in rows:
+                audit(
+                    self._conn,
+                    actor="system",
+                    event="fix.expired",
+                    detail={"spec_id": r["id"], "from": FixStatus.BUILT.value},
+                    clock=self._clock,
+                )
+        return len(rows)
+
+    def _live_job(self, row: sqlite3.Row, stage: str) -> bool:
+        """A job of `stage` for the spec's revision holds an unexpired lease right now."""
+        found = self._conn.execute(
+            "SELECT 1 FROM jobs WHERE source=? AND key=? AND revision=? AND stage=?"
+            " AND state='leased' AND lease_expires_at > ?",
+            (row["source"], row["key"], row["revision"], stage, iso(self._clock())),
+        ).fetchone()
+        return found is not None
+
+    def withdraw(self, spec_id: int, approver: str, *, actor: str | None = None) -> FixStatus:
+        """An approver withdraws a spec that cannot or should not go on: any blocking status
+        but `opened` becomes `withdrawn` (not blocking), recorded in `fix_withdrawals` and
+        audited as `fix.withdrawn`. Refused while the build runs (its `fix_build` job holds a
+        live lease) or while a pull request may be opening (a live `fix_pr` lease). Returns
+        the status the spec left."""
+        with transaction(self._conn):
+            row = self._conn.execute(
+                "SELECT id, source, key, revision, status FROM fix_specs WHERE id=?", (spec_id,)
+            ).fetchone()
+            if row is None:
+                raise FixStateError("no such spec")
+            status = FixStatus(row["status"])
+            if status not in WITHDRAWABLE:
+                raise FixStateError(f"a spec that is {status.value} cannot be withdrawn")
+            if status is FixStatus.BUILDING and self._live_job(row, "fix_build"):
+                raise FixStateError("the build is running; withdraw it once it ends")
+            if status is FixStatus.BUILT and self._live_job(row, "fix_pr"):
+                raise FixStateError("the pull request is being opened")
+            now = iso(self._clock())
+            cur = self._conn.execute(
+                "UPDATE fix_specs SET status='withdrawn', updated_at=? WHERE id=? AND status=?",
+                (now, spec_id, status.value),
+            )
+            if cur.rowcount != 1:
+                raise FixStateError("that spec changed meanwhile")
+            self._conn.execute(
+                "INSERT INTO fix_withdrawals (spec_id, from_status, approver, created_at)"
+                " VALUES (?, ?, ?, ?)",
+                (spec_id, status.value, approver, now),
+            )
+            audit(
+                self._conn,
+                actor=actor or f"ui:{approver}",
+                event="fix.withdrawn",
+                detail={"spec_id": spec_id, "approver": approver, "from": status.value},
+                clock=self._clock,
+            )
+        return status
+
+    def withdrawal(self, spec_id: int) -> Withdrawal | None:
+        r = self._conn.execute(
+            "SELECT approver, from_status, created_at FROM fix_withdrawals WHERE spec_id=?",
+            (spec_id,),
+        ).fetchone()
+        if r is None:
+            return None
+        return Withdrawal(
+            approver=str(r["approver"]),
+            from_status=FixStatus(r["from_status"]),
+            at=str(r["created_at"]),
+        )
 
     def approve_pr(self, outbox_id: int, approver: str, queue: JobQueue) -> None:
         """Record the "Open draft PR" click on a built spec's suggested row and queue `fix_pr`.

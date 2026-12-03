@@ -1,5 +1,6 @@
+import json
 import sqlite3
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -20,6 +21,7 @@ from firstline.ports.codehost import (
     PullRequestDraft,
 )
 from firstline.store import Job, JobQueue, SettingsStore, open_db
+from firstline.store.db import iso
 from firstline.store.fixes import FixStatus, FixStore
 
 BOTS = frozenset({FAKE_BOT_ID})
@@ -458,12 +460,88 @@ def test_draft_pr_error_after_send_uncertain_not_retried() -> None:
     assert env.outbox()[0]["outcome"] == "uncertain"
     assert env.spec().status is FixStatus.BUILT
     assert env.spec().outbox_id == env.outbox()[0]["id"]
-    # a later attempt, even from another stage, never calls the host again
+    # A later attempt, even from another stage, never calls the host again while the earlier
+    # one may still land: it waits until 10 minutes after it.
     env.host.fail = None
-    out = env.wb.submit(env.proposal(stage="again"), job=env.job("again"))
-    assert out == WriteOutcome.UNCERTAIN
+    with pytest.raises(RetryableError, match="uncertain") as found:
+        env.wb.submit(env.proposal(stage="again"), job=env.job("again"))
+    assert found.value.retry_at == NOW + timedelta(minutes=10)
     assert env.host.opened == []
     assert env.spec().status is FixStatus.BUILT
+    assert [r["outcome"] for r in env.outbox()] == ["uncertain", "error"]
+
+
+def _unsettled(env: Env, outcome: str, at: datetime) -> int:
+    """An earlier attempt at this revision's PR that may have reached the host."""
+    cur = env.conn.execute(
+        "INSERT INTO outbox (run_id, kind, source, key, stage, outcome, payload_json,"
+        " created_at, updated_at) VALUES ('r0', 'draft_pr', 'fake', ?, 'fix_build', ?, ?, ?, ?)",
+        (KEY, outcome, env.proposal(stage="fix_build").model_dump_json(), iso(at), iso(at)),
+    )
+    assert cur.lastrowid is not None
+    return cur.lastrowid
+
+
+@pytest.mark.parametrize("outcome", ["uncertain", "posting"])
+def test_draft_pr_unsettled_attempt_found_on_the_host_is_already_written(outcome: str) -> None:
+    env = Env()
+    _unsettled(env, outcome, NOW - timedelta(minutes=1))
+    env.host.found = OpenedPr(number=3, url="https://github.example.com/acme/web/pull/3", head="h")
+    assert env.wb.submit(env.proposal(), job=env.job()) == WriteOutcome.ALREADY_WRITTEN
+    assert env.host.opened == []
+    spec = env.spec()
+    assert spec.status is FixStatus.OPENED
+    assert env.outbox()[-1]["external_id"].endswith("/pull/3")
+
+
+@pytest.mark.parametrize("outcome", ["uncertain", "posting"])
+def test_draft_pr_old_unsettled_attempt_not_on_the_host_gets_one_fresh_attempt(
+    outcome: str,
+) -> None:
+    env = Env()
+    old = _unsettled(env, outcome, NOW - timedelta(minutes=11))
+    assert env.wb.submit(env.proposal(), job=env.job()) == WriteOutcome.WRITTEN
+    assert len(env.host.opened) == 1
+    assert env.spec().status is FixStatus.OPENED
+    row = env.conn.execute("SELECT outcome FROM outbox WHERE id=?", (old,)).fetchone()
+    assert row["outcome"] == "error"
+    resolved = [
+        json.loads(r["detail_json"])
+        for r in env.conn.execute(
+            "SELECT detail_json FROM audit WHERE event='writeback.outcome'"
+        ).fetchall()
+    ]
+    assert {"outbox_id": old, "outcome": "error", "error": "not found on GitHub"}.items() <= (
+        resolved[0].items()
+    )
+
+
+@pytest.mark.parametrize("outcome", ["uncertain", "posting"])
+def test_draft_pr_recent_unsettled_attempt_not_on_the_host_waits(outcome: str) -> None:
+    env = Env()
+    at = NOW - timedelta(minutes=4)
+    old = _unsettled(env, outcome, at)
+    with pytest.raises(RetryableError) as found:
+        env.wb.submit(env.proposal(), job=env.job())
+    assert found.value.retry_at == at + timedelta(minutes=10)
+    assert env.host.opened == []
+    assert env.spec().status is FixStatus.BUILT
+    row = env.conn.execute("SELECT outcome FROM outbox WHERE id=?", (old,)).fetchone()
+    assert row["outcome"] == outcome  # untouched: it may still land
+    # The waiting attempt is no uncertain write of its own: it never counts toward the cap.
+    assert env.outbox()[-1]["outcome"] == "error"
+
+
+def test_draft_pr_fresh_attempt_after_an_old_unsettled_one_still_obeys_the_cap() -> None:
+    env = Env(cap=1)
+    _unsettled(env, "uncertain", NOW - timedelta(minutes=30))
+    env.conn.execute(
+        "INSERT INTO outbox (kind, source, key, outcome, payload_json, created_at, updated_at)"
+        " VALUES ('draft_pr', 'fake', 'OLD-1', 'written', '{\"pr\": {\"repo\": \"web\"}}', ?, ?)",
+        (iso(NOW), iso(NOW)),
+    )
+    assert env.wb.submit(env.proposal(), job=env.job()) == WriteOutcome.REFUSED_CAP
+    assert env.host.opened == []
 
 
 def test_draft_pr_not_sent_error_is_error_and_permanent() -> None:

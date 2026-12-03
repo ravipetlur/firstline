@@ -75,6 +75,7 @@ def test_blocking_statuses(status: FixStatus) -> None:
         FixStatus.SUPERSEDED,
         FixStatus.EXPIRED,
         FixStatus.FAILED,
+        FixStatus.WITHDRAWN,
     }
 
 
@@ -318,3 +319,183 @@ def test_approve_pr_again_refused_once_the_pr_opened() -> None:
     with pytest.raises(FixStateError, match="not built"):
         store.approve_pr(oid, "omar", queue)
     assert store.pr_approver(oid) == "maya"
+
+
+# -- withdraw: an approver frees a ticket whose fix cannot go on ------------------------------
+
+
+def _built_with_row(
+    conn: sqlite3.Connection, store: FixStore, outcome: str, rev: str = "r1"
+) -> tuple[int, int]:
+    sid = _add(store, rev=rev)
+    cur = conn.execute(
+        "INSERT INTO outbox (kind, outcome, created_at, updated_at) VALUES ('draft_pr', ?, ?, ?)",
+        (outcome, iso(NOW), iso(NOW)),
+    )
+    assert cur.lastrowid is not None
+    store.set_outbox(sid, cur.lastrowid)
+    store.transition(sid, FixStatus.BUILT, expect={FixStatus.PENDING})
+    return sid, cur.lastrowid
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        FixStatus.PENDING,
+        FixStatus.APPROVED,
+        FixStatus.BUILDING,
+        FixStatus.BUILT,
+        FixStatus.REJECTED,
+    ],
+)
+def test_withdraw_frees_every_blocking_status_but_opened(status: FixStatus) -> None:
+    conn, store, _ = _store()
+    sid = _add(store, status)
+    store.withdraw(sid, "maya")
+    row = store.get(sid)
+    assert row is not None
+    assert row.status is FixStatus.WITHDRAWN
+    assert FixStatus.WITHDRAWN not in BLOCKING
+    assert store.blocking("jira", "ACME-1") is None
+    [audit_row] = _audits(conn, "fix.withdrawn")
+    assert audit_row["actor"] == "ui:maya"
+    assert json.loads(audit_row["detail_json"]) == {
+        "approver": "maya",
+        "from": status.value,
+        "spec_id": sid,
+    }
+    withdrawal = store.withdrawal(sid)
+    assert withdrawal is not None
+    assert (withdrawal.approver, withdrawal.from_status, withdrawal.at) == (
+        "maya",
+        status,
+        iso(NOW),
+    )
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        FixStatus.OPENED,
+        FixStatus.WITHDRAWN,
+        FixStatus.FAILED,
+        FixStatus.EXPIRED,
+        FixStatus.INVALID,
+        FixStatus.SUPERSEDED,
+    ],
+)
+def test_withdraw_refused_outside_the_withdrawable_statuses(status: FixStatus) -> None:
+    conn, store, _ = _store()
+    sid = _add(store, status)
+    with pytest.raises(FixStateError, match="cannot be withdrawn"):
+        store.withdraw(sid, "maya")
+    row = store.get(sid)
+    assert row is not None and row.status is status
+    assert _audits(conn, "fix.withdrawn") == []
+
+
+def test_withdraw_unknown_spec_refused() -> None:
+    _, store, _ = _store()
+    with pytest.raises(FixStateError, match="no such spec"):
+        store.withdraw(999, "maya")
+
+
+def test_withdraw_refused_while_the_build_holds_a_live_lease() -> None:
+    conn, store, queue = _store()
+    sid = _add(store, FixStatus.BUILDING)
+    queue.enqueue("jira", "ACME-1", "r1", stage="fix_build")
+    assert queue.claim("w1", lease_seconds=900) is not None
+    with pytest.raises(FixStateError, match="build is running"):
+        store.withdraw(sid, "maya")
+    # Once the lease lapsed (the worker died) the spec can be withdrawn.
+    later = FixStore(conn, clock=lambda: NOW + timedelta(seconds=901))
+    later.withdraw(sid, "maya")
+    row = store.get(sid)
+    assert row is not None and row.status is FixStatus.WITHDRAWN
+
+
+def test_withdraw_refused_while_a_pr_job_holds_a_live_lease() -> None:
+    conn, store, queue = _store()
+    sid, oid = _built_with_row(conn, store, "suggested")
+    store.approve_pr(oid, "maya", queue)
+    assert queue.claim("w1") is not None  # the PR may be opening right now
+    with pytest.raises(FixStateError, match="pull request is being opened"):
+        store.withdraw(sid, "maya")
+    row = store.get(sid)
+    assert row is not None and row.status is FixStatus.BUILT
+
+
+def test_withdraw_is_conditional_on_the_status_read() -> None:
+    """Two approvers withdrawing at once: exactly one wins."""
+    conn, store, _ = _store()
+    sid = _add(store, FixStatus.BUILT)
+    store.withdraw(sid, "maya")
+    with pytest.raises(FixStateError):
+        store.withdraw(sid, "omar")
+    assert len(_audits(conn, "fix.withdrawn")) == 1
+
+
+# -- built specs that nobody opens expire -------------------------------------------------------
+
+
+@pytest.mark.parametrize("outcome", ["shadowed", "off", "suggested"])
+def test_expire_built_unopened_after_ttl(outcome: str) -> None:
+    conn, store, _ = _store()
+    sid, _ = _built_with_row(conn, store, outcome)
+    ttl = timedelta(days=7)
+    early = FixStore(conn, clock=lambda: NOW + timedelta(days=6, hours=23))
+    assert early.expire_built(ttl) == 0
+    late = FixStore(conn, clock=lambda: NOW + timedelta(days=7, minutes=1))
+    assert late.expire_built(ttl) == 1
+    row = store.get(sid)
+    assert row is not None and row.status is FixStatus.EXPIRED
+    assert store.blocking("jira", "ACME-1") is None
+    [audit_row] = _audits(conn, "fix.expired")
+    assert audit_row["actor"] == "system"
+    assert json.loads(audit_row["detail_json"]) == {"from": "built", "spec_id": sid}
+
+
+@pytest.mark.parametrize("outcome", ["written", "posting", "uncertain", "error", "refused_cap"])
+def test_expire_built_keeps_a_change_that_may_be_opening(outcome: str) -> None:
+    conn, store, _ = _store()
+    sid, _ = _built_with_row(conn, store, outcome)
+    late = FixStore(conn, clock=lambda: NOW + timedelta(days=30))
+    assert late.expire_built(timedelta(days=7)) == 0
+    row = store.get(sid)
+    assert row is not None and row.status is FixStatus.BUILT
+
+
+@pytest.mark.parametrize("state", ["queued", "leased"])
+def test_expire_built_keeps_a_change_whose_pr_job_waits(state: str) -> None:
+    conn, store, queue = _store()
+    sid, oid = _built_with_row(conn, store, "suggested")
+    store.approve_pr(oid, "maya", queue)
+    if state == "leased":
+        assert queue.claim("w1", lease_seconds=60) is not None
+    late = FixStore(conn, clock=lambda: NOW + timedelta(days=30))
+    assert late.expire_built(timedelta(days=7)) == 0
+    row = store.get(sid)
+    assert row is not None and row.status is FixStatus.BUILT
+
+
+def test_expire_built_counts_from_the_last_click() -> None:
+    """A click whose job ended without opening restarts the clock."""
+    conn, store, queue = _store()
+    sid, oid = _built_with_row(conn, store, "suggested")
+    clicked = FixStore(conn, clock=lambda: NOW + timedelta(days=6))
+    clicked.approve_pr(oid, "maya", JobQueue(conn, clock=lambda: NOW + timedelta(days=6)))
+    conn.execute("UPDATE jobs SET state='done' WHERE stage='fix_pr'")
+    at_ttl = FixStore(conn, clock=lambda: NOW + timedelta(days=7, minutes=1))
+    assert at_ttl.expire_built(timedelta(days=7)) == 0
+    later = FixStore(conn, clock=lambda: NOW + timedelta(days=13, minutes=1))
+    assert later.expire_built(timedelta(days=7)) == 1
+    row = store.get(sid)
+    assert row is not None and row.status is FixStatus.EXPIRED
+
+
+def test_withdrawn_is_in_the_status_check() -> None:
+    conn, store, _ = _store()
+    sid = _add(store)
+    conn.execute("UPDATE fix_specs SET status='withdrawn' WHERE id=?", (sid,))
+    row = store.get(sid)
+    assert row is not None and row.status is FixStatus.WITHDRAWN

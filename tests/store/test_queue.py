@@ -299,3 +299,54 @@ def test_rearm_and_requeue_dead_clear_not_before() -> None:
     assert q.requeue_dead() == 1
     assert [_row(q, i)["not_before"] for i in (1, 2)] == [None, None]
     assert q.claim("w1") is not None and q.claim("w1") is not None
+
+
+# -- the dead-letter hook: whoever dead-letters a job runs it in the same transaction --------
+
+
+def test_fail_runs_on_dead_only_when_the_job_dies() -> None:
+    q, _ = make(max_attempts=2)
+    seen: list[tuple[int, str, bool]] = []
+    conn = q._conn  # pyright: ignore[reportPrivateUsage]
+
+    def on_dead(job: Any) -> None:
+        seen.append((job.id, job.stage, conn.in_transaction))
+
+    q.enqueue("jira", "ACME-1", "r1", stage="fix_build")
+    job = q.claim("w")
+    assert job is not None
+    assert q.fail(job, "e1", retryable=True, on_dead=on_dead) is True
+    assert seen == []  # queued again, not dead
+    job = q.claim("w")
+    assert job is not None
+    assert q.fail(job, "e2", retryable=True, on_dead=on_dead) is True
+    assert seen == [(job.id, "fix_build", True)]
+    assert q.fail(job, "e3", retryable=False, on_dead=on_dead) is False  # fenced: no second call
+    assert len(seen) == 1
+
+
+def test_fail_rolls_back_the_dead_letter_when_the_hook_fails() -> None:
+    q, _ = make()
+    q.enqueue("jira", "ACME-1", "r1", stage="fix_build")
+    job = q.claim("w")
+    assert job is not None
+
+    def broken(job: Any) -> None:
+        raise RuntimeError("disk full")
+
+    with pytest.raises(RuntimeError):
+        q.fail(job, "bad", retryable=False, on_dead=broken)
+    row = q._conn.execute("SELECT state FROM jobs").fetchone()  # pyright: ignore[reportPrivateUsage]
+    assert row["state"] == "leased"
+
+
+def test_claim_runs_on_dead_for_each_lease_it_dead_letters() -> None:
+    q, clock = make(max_attempts=1)
+    seen: list[tuple[str, str]] = []
+    q.enqueue("jira", "ACME-1", "r1", stage="fix_build")
+    q.enqueue("jira", "ACME-2", "r1", stage="fix_pr")
+    for _ in range(2):
+        assert q.claim("w", lease_seconds=10) is not None
+    clock.advance(11)
+    assert q.claim("w", on_dead=lambda job: seen.append((job.key, job.stage))) is None
+    assert sorted(seen) == [("ACME-1", "fix_build"), ("ACME-2", "fix_pr")]

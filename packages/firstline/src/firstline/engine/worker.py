@@ -35,13 +35,19 @@ An approved build is never dropped:
 - a source outage while re-fetching the case (a retryable error naming no time) defers the
   job SOURCE_RETRY on, without using an attempt;
 - with the lane off (or not wired) `fix_build` and `fix_pr` jobs are not claimed: they wait for
-  the lane; one claimed all the same is deferred LANE_OFF_RETRY on, never acked away.
+  the lane; one claimed all the same is deferred LANE_OFF_RETRY on, never acked away;
+- a `fix_build` or `fix_pr` job that is dead-lettered (a permanent error, its attempts used
+  up, or a lease that lapsed at its last attempt) fails the spec if it is still `approved` or
+  `building` (`job_dead`, audited), in the dead-letter's own transaction; a `built` spec stays
+  built (the timeline shows the dead job, and a new click re-arms it). `requeue-dead` still
+  requeues the job, which then finds nothing to build.
 A `fix_spec` job whose lane is off (or not wired) is acked as SKIPPED.
 
 Every claim passes the stages' concurrency caps (`investigate`, `fix_spec` and `fix_build` from
 their lanes' `max_concurrent`, `fix_pr` one at a time) and, when the worker was given
 `stages`, takes only jobs of those stages (`firstline run --stages`). With a `FixStore`, every
-pass first expires pending fix specs older than `lanes.fix.spec_ttl_days`.
+pass first expires pending fix specs older than `lanes.fix.spec_ttl_days`, and built changes
+nobody opened in that time (`FixStore.expire_built`).
 """
 
 from __future__ import annotations
@@ -97,6 +103,7 @@ SOURCE_RETRY = timedelta(minutes=5)  # the ticket source did not answer
 LANE_OFF_RETRY = timedelta(hours=1)  # the fix lane is off
 SNAPSHOT_TITLE_CHARS = 200
 SNAPSHOT_EXCERPT_CHARS = 600
+JOB_DEAD = "job_dead"  # why a spec failed when its build job was dead-lettered
 
 
 def _string_leaves(value: Any) -> list[str]:
@@ -122,14 +129,22 @@ def _short(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {str(exc)[:200]}"
 
 
-def retry_later(queue: JobQueue, job: Job, exc: BaseException, error: str) -> None:
+def retry_later(
+    queue: JobQueue,
+    job: Job,
+    exc: BaseException,
+    error: str,
+    *,
+    on_dead: Callable[[Job], None] | None = None,
+) -> None:
     """Hand a retryable failure back to the queue: deferred until the error's `retry_at`
-    without using an attempt when it names one, else queued again (an attempt used)."""
+    without using an attempt when it names one, else queued again (an attempt used; dead
+    once none is left, when `on_dead` runs in the same transaction)."""
     retry_at = exc.retry_at if isinstance(exc, RetryableError) else None
     if retry_at is not None:
         queue.defer(job, retry_at, error)
     else:
-        queue.fail(job, error, retryable=True)
+        queue.fail(job, error, retryable=True, on_dead=on_dead)
 
 
 class Worker:
@@ -238,9 +253,14 @@ class Worker:
             raise RuntimeError("Worker.writeback is not set")
         self.start()
         if self._fixes is not None:
-            self._fixes.expire_pending(timedelta(days=self._fix_cfg.spec_ttl_days))
+            ttl = timedelta(days=self._fix_cfg.spec_ttl_days)
+            self._fixes.expire_pending(ttl)
+            self._fixes.expire_built(ttl)
         job = self._queue.claim(
-            self._worker_id, stage_limits=self._stage_limits, stages=self._stages
+            self._worker_id,
+            stage_limits=self._stage_limits,
+            stages=self._stages,
+            on_dead=self._on_dead,
         )
         if job is None:
             return False
@@ -259,18 +279,18 @@ class Worker:
         except (RetryableError, LLMRetryable) as exc:
             error = self._safe_error(exc)
             self._finish_open(open_runs, RunStatus.FAILED, {"error": error})
-            retry_later(self._queue, job, exc, error)
+            retry_later(self._queue, job, exc, error, on_dead=self._on_dead)
         except (PermanentError, ValidationError) as exc:
             error = self._safe_error(exc)
             self._finish_open(open_runs, RunStatus.FAILED, {"error": error})
-            self._queue.fail(job, error, retryable=False)
+            self._queue.fail(job, error, retryable=False, on_dead=self._on_dead)
         except Exception as exc:
             # Unknown failure (possibly mid-write): never retry blindly. No traceback in the
             # log: frames and messages can carry ticket or model text.
             error = self._safe_error(exc)
             log.error("job %s failed unexpectedly: %s", job.id, error)
             self._finish_open(open_runs, RunStatus.FAILED, {"error": error})
-            self._queue.fail(job, error, retryable=False)
+            self._queue.fail(job, error, retryable=False, on_dead=self._on_dead)
         finally:
             self._active.clear()  # one job at a time: nothing else is in flight
         return True
@@ -456,18 +476,30 @@ class Worker:
                 build.run_pr(job, case, redactor)
         self._queue.ack(job)
 
-    def _fail_approved_spec(self, job: Job, reason: str) -> None:
-        """Fail the job's spec if it is still approved, and audit it: its build can never
-        run, and an approved spec blocks a new one for the ticket. Runs inside the caller's
-        transaction on `conn` (the FixStore's connection)."""
+    def _fail_approved_spec(
+        self,
+        job: Job,
+        reason: str,
+        expect: frozenset[FixStatus] = frozenset({FixStatus.APPROVED}),
+    ) -> None:
+        """Fail the job's spec if it is still in `expect` (approved), and audit it: its build
+        can never run, and an approved spec blocks a new one for the ticket. Runs inside the
+        caller's transaction on `conn` (the FixStore's connection)."""
         fixes = self._fixes
         row = fixes.for_revision(job.source, job.key, job.revision) if fixes else None
         if fixes is None or row is None:
             return
-        if fixes.transition(
-            row.id, FixStatus.FAILED, expect={FixStatus.APPROVED}, reasons=[reason]
-        ):
+        if fixes.transition(row.id, FixStatus.FAILED, expect=expect, reasons=[reason]):
             self._audit("fix.failed", {"spec_id": row.id, "reason": reason, "job_id": job.id})
+
+    def _on_dead(self, job: Job) -> None:
+        """A dead-lettered `fix_build` or `fix_pr` job: nothing will build its spec any more,
+        so an `approved` (or `building`: its builder is gone) spec fails. A `built` spec
+        stays built. Runs in the dead-letter's transaction."""
+        if job.stage in (FIX_BUILD, FIX_PR):
+            self._fail_approved_spec(
+                job, JOB_DEAD, frozenset({FixStatus.APPROVED, FixStatus.BUILDING})
+            )
 
     def _prepare(
         self,
