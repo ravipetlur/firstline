@@ -1019,6 +1019,21 @@ def test_stored_output_tail_withholds_dumps() -> None:
     assert not [dump[i : i + 16] for i in range(len(dump) - 15) if dump[i : i + 16] in stored]
 
 
+def test_stored_output_tail_holds_back_hidden_labelled_and_dashed_dumps() -> None:
+    data = random.Random(7).randbytes(64)
+    hidden = "\u200b".join(f"{b:02x}" for b in data)
+    labelled = "\n".join(
+        f"chunk {n}: {data[i : i + 16].hex()}" for n, i in enumerate(range(0, 64, 16))
+    )
+    tail = f"{hidden}\nok\n{labelled}\nok\n{data.hex('-')}\n1 failed"
+    loud = FakeTestRunner({REPO: [TestRun(exit_code=1, duration_s=2.0, output_tail=tail)]})
+    env = BuildEnv(runner=loud)
+    env.run_build()
+    _, _, out = env.build_run()
+    stored = out["test_runs"]["output"][0]["output_tail"]
+    assert stored == f"{WITHHELD}\nok\n{WITHHELD}\nok\n{WITHHELD}\n1 failed"
+
+
 def test_auto_moved_to_suggest_before_a_deferred_pr_opens_by_a_click() -> None:
     # Built in auto over the daily cap, so a fix_pr job waits for the next day. The mode
     # moves to suggest first: that job leaves a fresh suggested row, which becomes the spec's

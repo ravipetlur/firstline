@@ -157,6 +157,27 @@ def test_run_tests_answer_withholds_dumps(tmp_path: Path) -> None:
     assert env.tools.runs == [run]  # the recorded run is the runner's own
 
 
+def test_run_tests_answer_holds_back_dumps_hidden_by_format_characters(tmp_path: Path) -> None:
+    # The adapter's redaction drops format characters: held back on the redactor's normal
+    # form, a dump split by zero-width spaces cannot come back together after it.
+    hidden = "\u200b".join(f"{b:02x}" for b in DUMPED)
+    run = TestRun(exit_code=1, duration_s=0.5, output_tail=f"1 failed\n{hidden}")
+    env = Env(tmp_path, FakeTestRunner({REPO: [run]}))
+    assert env.tools.run_tests() == (
+        f"exit=1 duration=0.5s\n1 failed\n{WITHHELD}\n{withheld_note(1)}"
+    )
+
+
+def test_run_tests_answer_holds_back_labelled_and_dashed_dumps(tmp_path: Path) -> None:
+    labelled = "\n".join(f"row {i}: {DUMPED[i : i + 16].hex()}" for i in range(0, 64, 16))
+    tail = f"{labelled}\nok\nActual: {DUMPED.hex('-').upper()}\n1 failed"
+    run = TestRun(exit_code=1, duration_s=0.5, output_tail=tail)
+    env = Env(tmp_path, FakeTestRunner({REPO: [run]}))
+    assert env.tools.run_tests() == (
+        f"exit=1 duration=0.5s\n{WITHHELD}\nok\nActual: {WITHHELD}\n1 failed\n{withheld_note(2)}"
+    )
+
+
 def test_dump_held_back_before_cut(tmp_path: Path) -> None:
     # Cut first, the last 40 characters of the dump (20 bytes) would pass as a fragment.
     dump = DUMPED.hex()

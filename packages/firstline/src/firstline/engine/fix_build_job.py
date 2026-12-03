@@ -578,7 +578,7 @@ class FixBuildJob:
     def _stored_run(self, run: TestRun, redactor: Redactor) -> dict[str, Any]:
         """A test run for the run output, its tail redacted here (after the agent ended, on
         the job's own thread: the Redactor is not thread-safe). Byte dumps are held back on
-        the whole tail first, then it is cut, then redacted."""
+        the whole tail first (in the redactor's normal form), then it is cut, then redacted."""
         try:
             output, _ = withhold_dumps(run.output_tail)
             tail: str | None = redactor.redact(output[-self._cfg.max_test_output_chars :])

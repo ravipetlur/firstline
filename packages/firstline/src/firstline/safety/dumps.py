@@ -4,8 +4,10 @@ A test tree holds the real repository's binary files, which the build agent neve
 through Read, Grep or Glob. A test it writes can still print one, and redaction cannot catch a
 hex or base64 dump. `withhold_dumps` replaces each dump-shaped run with `WITHHELD`:
 
-- hex: more than 32 bytes' worth of hex digits, bare or as groups separated by spaces, colons
-  or commas, including `xxd`, `hexdump -C` and `od` lines;
+- hex: more than 32 bytes' worth of hex digits, bare (`0x` or `\\x` first, as PostgreSQL
+  prints `bytea`, included) or as groups separated by spaces, colons or commas, or as byte
+  pairs separated by dashes (`bytes.hex("-")`, .NET's `BitConverter`), including `xxd`,
+  `hexdump -C` and `od` lines. A UUID never counts: it names something;
 - base64, standard or URL-safe, encoding more than 32 bytes. The run must look random (both
   cases, short word pieces, few separators), so identifiers, paths and long test names pass,
   and a run of hex digits alone is judged as hex (a lone SHA-256 passes);
@@ -15,12 +17,19 @@ hex or base64 dump. `withhold_dumps` replaces each dump-shaped run with `WITHHEL
 - raw bytes: a line with 8 or more replacement or control characters. Tab, a line's final
   carriage return and ANSI colour codes do not count.
 
+The text is scanned in the redactor's normal form (`normalize`: NFKC, format characters
+dropped) and comes back in it, so zero-width characters or full-width digits cannot hide a
+dump that redaction would then put back together; both callers redact right after, which
+gives the same form, so normal output is unchanged.
+
 A line made of nothing but dump material (give or take an `xxd` or `hexdump` offset and text
 column, quotes, brackets, commas, a `b` prefix or pytest's `E`) joins the lines next to it, so
-a dump split across lines is held back as one run, even when each line alone is small. On any
-other line, a run that is large enough on its own is replaced in place and the rest of the
-line is kept. A byte list is replaced in place only when it is bracketed, so a coverage
-report's "Missing" column passes.
+a dump split across lines is held back as one run, even when each line alone is small. So do
+lines that print one piece of 8 bytes or more after the same short label (`row 3: <hex>`, a
+log record's prefix), numbers in the label aside; a hash listing (`sha256sum`, `git ls-tree`)
+has text after its hash and stays. On any other line, a run that is large enough on its own
+is replaced in place and the rest of the line is kept. A byte list is replaced in place only
+when it is bracketed, so a coverage report's "Missing" column passes.
 
 Pure and thread-safe: the build tools call it on a worker thread, and it never touches the
 redactor. Linear in the input: no pattern nests unbounded repeats or puts two unbounded runs
@@ -35,6 +44,8 @@ from dataclasses import dataclass
 from fractions import Fraction
 
 import regex
+
+from firstline.safety.redact import normalize
 
 __all__ = [
     "BYTE_LIST_MIN",
@@ -54,6 +65,7 @@ RAW_MIN = 8
 
 # The least that makes a line dump material, so that it joins the lines next to it.
 _LINE_HEX_BYTES = 4
+_LINE_DECIMAL_BYTES = 8  # digits alone (a date, a time of day) need more
 _LINE_B64_CHARS = 16
 _LINE_ESCAPES = 2
 # Escapes at most this far apart are one run; a quote this close ends their bytes literal.
@@ -63,14 +75,27 @@ _SEP_MAX = 8  # the longest gap between two items of a byte list
 _DECORATION_ALNUM = 2
 _FORMAT_LINE_MAX = 256  # xxd, hexdump and od lines are short
 _COLUMN_MAX = 64  # and so is their text column
+# A labelled dump line: the label's length, the least its piece holds (8 bytes), and the
+# longest text column after it.
+_LABEL_MAX = 48  # pytest's log prefix, `DEBUG    app.reader:reader.py:42 `, fits
+_LABEL_DUMP = Fraction(8, DUMP_MIN_BYTES)
+_LABEL_COLUMN_MAX = 40
 
 _NONE = Fraction(0)
 _WHOLE = Fraction(1)
 
-# A hex group, with an optional `0x`; never glued to a letter, digit or underscore.
-_HEX = regex.compile(r"(?<![0-9A-Za-z_])(?:0[xX])?+([0-9A-Fa-f]++)(?![0-9A-Za-z_])")
+# A hex group (group `hex`), with an optional `0x` or `\x`, or a whole UUID (no group `hex`);
+# never glued to a letter, digit or underscore.
+_HEX = regex.compile(
+    r"(?<![0-9A-Za-z_])"
+    r"(?:[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
+    r"|(?:0[xX]|\\x)?+(?P<hex>[0-9A-Fa-f]++))"
+    r"(?![0-9A-Za-z_])"
+)
 _HEX_SEP = regex.compile(r"[ \t]{1,2}|[ \t]?[,:][ \t]?")
 _HEX_ONLY = regex.compile(r"[0-9A-Fa-f-]++")
+_HEX_LETTER = regex.compile(r"[A-Fa-f]")
+_HEX_WORD = regex.compile(r"[ \t]*+[0-9A-Fa-f]{7,8}+[ \t]*+")
 # An `xxd` (`00000000: 8950`), `hexdump -C` (`00000000  89 50`) or `od` offset.
 _OFFSET = regex.compile(
     r"[ \t]*+(?:0[xX])?+[0-9A-Fa-f]{4,16}+(?::[ \t]?|[ \t]{1,2})(?=[0-9A-Fa-f])"
@@ -82,6 +107,10 @@ _WORD = regex.compile(r"[A-Z]?[a-z]{2,}")
 _ESC = regex.compile(r"\\x(?!1[bB])[0-9A-Fa-f]{2}")
 _INT = regex.compile(r"(?<![\w.+-])(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(?![\w.])")
 _LIST_SEP = regex.compile(r"[ \t]*+,[ \t]*+|[ \t]++")
+# A label's numbers (`row 3`, `reader.py:42`, `0x00a0`), which change from line to line.
+_NUMBER = regex.compile(r"(?<![0-9A-Za-z_])(?:0[xX][0-9A-Fa-f]++|[0-9]++)(?![0-9A-Za-z_])")
+# A text column after a labelled piece: two spaces or a bar first, as `xxd` and `hexdump -C`.
+_COLUMN = regex.compile(r"[ \t]{2,}+\S.{0,31}|[ \t]*+\|.{0,33}")
 # A control or replacement character (group 1), unless it opens an ANSI colour code.
 _BAD = regex.compile(r"\x1b\[[0-?]*+[ -/]*+[@-~]|([\x00-\x08\x0b-\x1f\x7f-\x9f\ufffd])")
 
@@ -99,24 +128,31 @@ class _Span:
 
 @dataclass(frozen=True, slots=True)
 class _Line:
-    full: bool  # nothing but dump material: joins the lines next to it
-    score: Fraction
+    full: bool  # nothing but dump material: joins the full lines next to it
+    label: str | None  # a labelled dump piece: joins the lines next to it with the same label
+    score: Fraction  # what the line adds to a run of lines
     spans: tuple[_Span, ...]  # non-overlapping, in order
 
 
 def withhold_dumps(text: str) -> tuple[str, int]:
-    """`text` with each dump-shaped run replaced by `WITHHELD`, and how many were replaced."""
+    """`text` in the redactor's normal form with each dump-shaped run replaced by `WITHHELD`,
+    and how many were replaced."""
+    if not text.isascii():
+        text = normalize(text)
     lines = text.split("\n")
     scans = [_scan(line) for line in lines]
     out: list[str] = []
     count = 0
     i = 0
     while i < len(lines):
+        first = scans[i]
         j, total = i, _NONE
-        while j < len(lines) and scans[j].full:
-            total += scans[j].score
-            j += 1
-        if j > i and total >= _WHOLE:
+        if first.full or first.label is not None:
+            while j < len(lines) and (scans[j].full, scans[j].label) == (first.full, first.label):
+                total += scans[j].score
+                j += 1
+        # One labelled line is left to the in-place pass, which keeps its label.
+        if total >= _WHOLE and (first.full or j - i > 1):
             out.append(WITHHELD)
             count += 1
             i = j
@@ -141,15 +177,42 @@ def _scan(line: str) -> _Line:
     body = line[:-1] if line.endswith("\r") else line
     bad = sum(1 for m in _BAD.finditer(body) if m.group(1) is not None)
     if bad >= RAW_MIN:
-        return _Line(True, Fraction(bad, RAW_MIN), ())
+        return _Line(True, None, Fraction(bad, RAW_MIN), ())
     if body.strip() == "*":  # hexdump's mark for repeated lines
-        return _Line(True, _NONE, ())
+        return _Line(True, None, _NONE, ())
+    if _HEX_WORD.fullmatch(body):  # 4 bytes, or the offset that ends an xxd or hexdump dump
+        return _Line(True, None, Fraction(len(body.strip()) // 2, DUMP_MIN_BYTES), ())
     offset = _offset_line(body)
     if offset is not None:
-        return _Line(True, offset, ())
+        return _Line(True, None, offset, ())
     spans = _merge([*_hex(body), *_base64(body), *_escapes(body), *_lists(body)])
-    full = any(s.piece for s in spans) and _alnum_outside(body, spans) <= _DECORATION_ALNUM
-    return _Line(full, sum((s.score for s in spans), _NONE), spans)
+    score = sum((s.score for s in spans), _NONE)
+    if any(s.piece for s in spans) and _alnum_outside(body, spans) <= _DECORATION_ALNUM:
+        return _Line(True, None, score, spans)
+    label = _label(body, spans)
+    if label is not None:
+        return _Line(False, label, spans[-1].inline, spans)
+    return _Line(False, None, score, spans)
+
+
+def _label(line: str, spans: tuple[_Span, ...]) -> str | None:
+    """What labels a line that prints one dump piece of 8 bytes or more after a short label,
+    with nothing after the piece but closing punctuation or a text column: the label's
+    letters, its numbers left out (`row 3: ` and `row 4: ` match). None for any other line,
+    a hash listing (hash first, then a path) among them."""
+    if not spans or spans[-1].inline < _LABEL_DUMP:
+        return None
+    piece = spans[-1]
+    label = line[: piece.start].strip()
+    if not label or len(label) > _LABEL_MAX:
+        return None
+    rest = line[piece.end :]
+    closing = rest.strip()
+    if (len(closing) > 3 or any(map(str.isalnum, closing))) and (
+        len(rest) > _LABEL_COLUMN_MAX or not _COLUMN.fullmatch(rest)
+    ):
+        return None
+    return "".join(filter(str.isalpha, _NUMBER.sub("", label)))
 
 
 def _offset_line(line: str) -> Fraction | None:
@@ -175,27 +238,42 @@ def _offset_line(line: str) -> Fraction | None:
 
 def _hex_runs(line: str) -> Iterator[tuple[int, int, int]]:
     """(start, end, hex digits) of each run of hex groups. Groups join a run only when both
-    have an even number of digits and a space, colon or comma separates them."""
-    start = end = digits = 0
-    joinable = False
+    have an even number of digits and a space, colon or comma separates them, or a dash
+    separates two byte pairs (`38-b4`, never a date's `2026-12`). A UUID ends a run."""
+    start = end = digits = last = 0  # last: the run's last group's digits (0: no run)
     for m in _HEX.finditer(line):
-        n = len(m.group(1))
-        gap = line[end : m.start()]
-        if joinable and n % 2 == 0 and len(gap) <= 3 and _HEX_SEP.fullmatch(gap):
+        group = m.group("hex")
+        if group is None:  # a UUID
+            if last:
+                yield start, end, digits
+            last = 0
+            continue
+        n = len(group)
+        if last and _joins(line[end : m.start()], last, n):
             end, digits = m.end(), digits + n
         else:
-            if digits:
+            if last:
                 yield start, end, digits
             start, end, digits = m.start(), m.end(), n
-        joinable = n % 2 == 0
-    if digits:
+        last = n
+    if last:
         yield start, end, digits
+
+
+def _joins(gap: str, before: int, after: int) -> bool:
+    if before % 2 or after % 2 or len(gap) > 3:
+        return False
+    if gap == "-":
+        return before == after == 2
+    return _HEX_SEP.fullmatch(gap) is not None
 
 
 def _hex(line: str) -> Iterator[_Span]:
     for start, end, digits in _hex_runs(line):
-        score = Fraction(digits // 2, DUMP_MIN_BYTES)
-        yield _Span(start, end, score, score, digits // 2 >= _LINE_HEX_BYTES)
+        size = digits // 2
+        score = Fraction(size, DUMP_MIN_BYTES)
+        least = _LINE_HEX_BYTES if _HEX_LETTER.search(line, start, end) else _LINE_DECIMAL_BYTES
+        yield _Span(start, end, score, score, size >= least)
 
 
 def _base64(line: str) -> Iterator[_Span]:

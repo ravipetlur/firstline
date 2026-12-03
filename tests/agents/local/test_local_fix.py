@@ -7,6 +7,7 @@ from __future__ import annotations
 import base64
 import json
 import random
+import re
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
@@ -688,3 +689,33 @@ def test_run_tests_dump_never_reaches_provider(tmp_path: Path) -> None:
         seen = repr(request)
         assert not [piece for piece in pieces if piece in seen]
     assert not [piece for piece in pieces if piece in result.model_dump_json()]
+
+
+def test_run_tests_hidden_labelled_and_dashed_dumps_never_reach_provider(tmp_path: Path) -> None:
+    # The forms redaction alone would pass or even put back together: hex pairs split by
+    # zero-width spaces (the redactor drops them), one labelled piece per line, and dashes.
+    data = random.Random(7).randbytes(64)
+    hidden = "\u200b".join(f"{b:02x}" for b in data)
+    labelled = "\n".join(f"row {i}: {data[i : i + 16].hex()}" for i in range(0, 64, 16))
+    tail = f"{hidden}\nok\n{labelled}\nok\nActual: {data.hex('-').upper()}\n1 failed"
+    redactor = ticket_redactor()
+    real = Real(tmp_path, redactor, TestRun(1, 0.5, tail))
+    p = provider(
+        "fix_build",
+        FakeTurn(calls=(RUN_TESTS,)),
+        FakeTurn(calls=(answer(REPORT),)),
+    )
+    req = build_request(real.workspace.scratch_root, real.tools, redactor=redactor)
+    result = agent(p).build_fix(req)
+
+    assert result.terminal == "completed"
+    [ran] = results(p.converse_requests[1]).results
+    assert ran.content == (
+        f"exit=1 duration=0.5s\n{WITHHELD}\nok\n{WITHHELD}\nok\nActual: {WITHHELD}\n"
+        f"1 failed\n{withheld_note(3)}"
+    )
+    plain = data.hex()
+    pieces = {plain[i : i + 16] for i in range(len(plain) - 15)}
+    for request in p.converse_requests:
+        digits = re.sub(r"[^0-9a-f]", "", repr(request).lower())
+        assert not [piece for piece in pieces if piece in digits]

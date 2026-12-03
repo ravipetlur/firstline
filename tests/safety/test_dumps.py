@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import pprint
 import random
+import re
 import time
+import uuid
 from array import array
 from collections.abc import Callable
 
@@ -22,6 +25,7 @@ from firstline.safety.dumps import (
     withheld_note,
     withhold_dumps,
 )
+from firstline.safety.redact import normalize
 
 DATA = random.Random(7).randbytes(64)
 PNG = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + random.Random(11).randbytes(48)
@@ -317,6 +321,197 @@ def test_empty_text() -> None:
     assert withhold_dumps("") == ("", 0)
 
 
+# -- dashes, prefixes, labels, UUIDs and normal form ---------------------------------------------
+
+BIG = random.Random(7).randbytes(256)
+KB = random.Random(7).randbytes(1024)
+
+
+def rebuilt(data: bytes, held: str) -> int:
+    """8-byte windows of `data` a reader could rebuild from the hex digits left in `held`,
+    once the redactor has put it in its normal form."""
+    h, flat = data.hex(), re.sub(r"[^0-9a-f]", "", normalize(held).lower())
+    return sum(1 for i in range(0, len(h) - 15, 16) if h[i : i + 16] in flat)
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        lambda d: d.hex("-"),
+        lambda d: "Actual: " + d.hex("-").upper(),
+        lambda d: " \\x" + d.hex(),
+        lambda d: 'Expected "\\\\x' + d.hex() + '" to equal ""',
+    ],
+    ids=["bytes.hex('-')", ".NET BitConverter", "PostgreSQL bytea", "bytea in an assertion"],
+)
+def test_dashed_and_prefixed_hex_withheld(form: Callable[[bytes], str]) -> None:
+    held, count = withhold_dumps(wrap(form(BIG)))
+    assert count >= 1
+    assert rebuilt(BIG, held) == 0
+    assert held.startswith(PRE + "\n") and held.endswith("\n" + POST)
+
+
+def test_a_label_before_a_dump_on_its_line_is_kept() -> None:
+    line = "Actual: " + BIG.hex("-").upper()
+    assert withhold_dumps(line) == (f"Actual: {WITHHELD}", 1)
+
+
+def test_dates_times_and_dashed_words_pass() -> None:
+    r = random.Random(4)
+    dates = [f"2026-{r.randint(1, 12):02d}-{r.randint(1, 28):02d}" for _ in range(20)]
+    times = [f"{d} {r.randint(0, 23):02d}:{r.randint(0, 59):02d}:00" for d in dates]
+    for text in (
+        str(dates),
+        "\n".join(dates),
+        "\n".join(times),
+        "\n".join(f"{d}T10:00:00Z" for d in dates),
+        "\n".join(["dead-beef-cafe-babe-face-feed"] * 4),
+    ):
+        assert withhold_dumps(text) == (text, 0)
+
+
+LABELLED: dict[str, Callable[[int, int, bytes], str]] = {
+    "row": lambda i, n, chunk: f"row {i}: {chunk.hex()}",
+    "chunk": lambda i, n, chunk: f"chunk {n}: {chunk.hex()}",
+    "log record": lambda i, n, chunk: f"DEBUG    app.reader:reader.py:42 chunk {chunk.hex()}",
+    "repr": lambda i, n, chunk: f"offset {i}: {chunk!r}",
+}
+
+
+@pytest.mark.parametrize("per_line", [16, 32])
+@pytest.mark.parametrize("form", sorted(LABELLED))
+def test_labelled_lines_withheld_as_one_run(form: str, per_line: int) -> None:
+    # One piece per line after the same label, numbers aside: one run, as a bare dump is.
+    rows = range(0, len(KB), per_line)
+    dump = "\n".join(LABELLED[form](i, n, KB[i : i + per_line]) for n, i in enumerate(rows))
+    held, count = withhold_dumps(wrap(dump))
+    assert (held, count) == (wrap(WITHHELD), 1)
+    assert rebuilt(KB, held) == 0
+
+
+def test_hash_listings_pass() -> None:
+    # A hash first and a path after it, or different labels: these name files and commits.
+    sha256 = [hashlib.sha256(f"file {i}".encode()).hexdigest() for i in range(4)]
+    sha1 = [hashlib.sha1(f"file {i}".encode()).hexdigest() for i in range(4)]
+    for text in (
+        "\n".join(f"{h}  dist/acme_billing-{i}.tar.gz" for i, h in enumerate(sha256)),
+        "\n".join(f"{h} *dist/acme_billing-{i}.whl" for i, h in enumerate(sha256)),
+        "\n".join(f"100644 blob {h}\tsrc/acme/retry_{i}.py" for i, h in enumerate(sha1)),
+        f"expected sha256: {sha256[0]}\nactual sha256:   {sha256[1]}",
+        f"Expected: {sha1[0]}\nActual:   {sha1[1]}",
+    ):
+        assert withhold_dumps(text) == (text, 0)
+
+
+# From a real `pytest -vv` run (header made synthetic): a list of UUIDs compared and printed.
+PYTEST_UUIDS = """\
+============================= test session starts ==============================
+platform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0 -- /usr/local/bin/python3
+rootdir: /app
+collecting ... collected 2 items
+
+test_ids.py::test_ids FAILED                                             [ 50%]
+test_ids.py::test_json FAILED                                            [100%]
+
+=================================== FAILURES ===================================
+___________________________________ test_ids ___________________________________
+
+    def test_ids():
+        got = IDS[:3] + [str(uuid.UUID(int=r.getrandbits(128), version=4))]
+>       assert got == IDS
+E       AssertionError: assert ['21636369-8b52-4b4a-97b7-50923ceb3ffd', \
+'795b929e-9a9a-40fd-aa7b-5bf55eb561a4', '9b08923d-10c6-4fd9-94b2-b8fda02f34a6', \
+'31162427-3bfd-4d33-8d00-38ec42650644'] == ['21636369-8b52-4b4a-97b7-50923ceb3ffd', \
+'795b929e-9a9a-40fd-aa7b-5bf55eb561a4', '9b08923d-10c6-4fd9-94b2-b8fda02f34a6', \
+'781f9c58-d664-4fa9-a8a8-529f035efa25']
+E         
+E         At index 3 diff: '31162427-3bfd-4d33-8d00-38ec42650644' != \
+'781f9c58-d664-4fa9-a8a8-529f035efa25'
+E         
+E         Full diff: (-: missing in left side, +: extra in left side)
+E           [
+E               '21636369-8b52-4b4a-97b7-50923ceb3ffd',
+E               '795b929e-9a9a-40fd-aa7b-5bf55eb561a4',
+E               '9b08923d-10c6-4fd9-94b2-b8fda02f34a6',
+E         -     '781f9c58-d664-4fa9-a8a8-529f035efa25',
+E         +     '31162427-3bfd-4d33-8d00-38ec42650644',
+E           ]
+
+test_ids.py:6: AssertionError
+__________________________________ test_json ___________________________________
+
+    def test_json():
+        print(json.dumps(IDS, indent=2))
+        print(json.dumps([{"id": i} for i in IDS], indent=2))
+>       assert False
+E       assert False
+
+test_ids.py:10: AssertionError
+----------------------------- Captured stdout call -----------------------------
+[
+  "21636369-8b52-4b4a-97b7-50923ceb3ffd",
+  "795b929e-9a9a-40fd-aa7b-5bf55eb561a4",
+  "9b08923d-10c6-4fd9-94b2-b8fda02f34a6",
+  "781f9c58-d664-4fa9-a8a8-529f035efa25"
+]
+[
+  {
+    "id": "21636369-8b52-4b4a-97b7-50923ceb3ffd"
+  },
+  {
+    "id": "795b929e-9a9a-40fd-aa7b-5bf55eb561a4"
+  },
+  {
+    "id": "9b08923d-10c6-4fd9-94b2-b8fda02f34a6"
+  },
+  {
+    "id": "781f9c58-d664-4fa9-a8a8-529f035efa25"
+  }
+]
+21636369-8b52-4b4a-97b7-50923ceb3ffd
+795b929e-9a9a-40fd-aa7b-5bf55eb561a4
+9b08923d-10c6-4fd9-94b2-b8fda02f34a6
+=========================== short test summary info ============================
+FAILED test_ids.py::test_ids - AssertionError: assert ['21636369-8b52-4b4a-97b7-50923ceb3ffd'\
+, '795b929e-9a9a-40fd-aa7b-5bf55eb561a4', '9b08923d-10c6-4fd9-94b2-b8fda02f34a6', \
+'31162427-3bfd-4d33-8d00-38ec42650644'] == ['21636369-8b52-4b4a-97b7-50923ceb3ffd', \
+'795b929e-9a9a-40fd-aa7b-5bf55eb561a4', '9b08923d-10c6-4fd9-94b2-b8fda02f34a6', \
+'781f9c58-d664-4fa9-a8a8-529f035efa25']
+FAILED test_ids.py::test_json - assert False
+============================== 2 failed in 0.24s ===============================
+"""
+
+
+def test_uuids_pass() -> None:
+    assert withhold_dumps(PYTEST_UUIDS) == (PYTEST_UUIDS, 0)
+    ids = [str(uuid.UUID(int=random.Random(i).getrandbits(128), version=4)) for i in range(8)]
+    for text in ("\n".join(ids), str(ids), "\n".join(f"job {i} done" for i in ids)):
+        assert withhold_dumps(text) == (text, 0)
+
+
+@pytest.mark.parametrize("joiner", ["​", "⁠", "﻿", "­"], ids=["ZWSP", "WJ", "BOM", "SHY"])
+def test_format_characters_do_not_hide_a_dump(joiner: str) -> None:
+    # The redactor drops format characters, which would put the dump back together.
+    held, count = withhold_dumps(wrap(joiner.join(f"{b:02x}" for b in BIG)))
+    assert count >= 1
+    assert rebuilt(BIG, held) == 0
+
+
+def test_fullwidth_hex_and_split_base64_withheld() -> None:
+    fullwidth = BIG.hex().translate({ord(c): ord(c) + 0xFEE0 for c in "0123456789abcdef"})
+    held, count = withhold_dumps(wrap(fullwidth))
+    assert count >= 1 and rebuilt(BIG, held) == 0
+    b64 = base64.b64encode(BIG).decode()
+    split = "​".join(b64[i : i + 8] for i in range(0, len(b64), 8))
+    held, count = withhold_dumps(wrap(split))
+    assert count >= 1 and not leftovers(b64, normalize(held), 16)
+
+
+def test_text_comes_back_in_the_redactors_normal_form() -> None:
+    text = "ﬁle ＡＢＣ café​ retried in 5 s"
+    assert withhold_dumps(text) == (normalize(text), 0)
+
+
 # -- the property -------------------------------------------------------------------------------
 
 SHAPES: dict[str, Callable[[bytes], str]] = {
@@ -388,6 +583,18 @@ ADVERSARIAL = [
     "_-" * 10_000,
     ("x" * 199 + "\n") * 100,
     "\n" * 20_000,
+    "ab-" * 6_666,
+    "0-" * 10_000,
+    "\\x" * 10_000,
+    "\\xab" * 5_000,
+    ("21636369-8b52-4b4a-97b7-50923ceb3ffd-" * 541)[:20_000],
+    ("row 1: " + "ab" * 16 + "\n") * 500,
+    ("x" * 47 + ": " + "ab" * 8 + "\n") * 300,
+    ("row 1: " + "ab" * 8 + "  " + "." * 40 + "\n") * 270,
+    ("row 1: " + "ab" * 8 + " " * 60 + "\n") * 230,
+    "\u200b".join(["ab"] * 6_667),
+    "\uff41" * 20_000,
+    "12345678\n" * 2_222,
 ]
 
 
