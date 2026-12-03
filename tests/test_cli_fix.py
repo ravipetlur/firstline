@@ -421,3 +421,46 @@ def test_doctor_fix_warns_when_only_investigate_has_its_own_key(
     code, out = _invoke("doctor", "--config", str(cfg), "--offline", FL_FIX="fix-key", **env)
     assert code == 0, out
     assert "lanes.fix.api_key is not" not in out
+
+
+@pytest.mark.parametrize(
+    ("url", "ok"),
+    [
+        ("https://github.com/acme/acme-api.git", True),
+        ("https://github.com/Acme/ACME-api", True),
+        ("git@github.com:acme/acme-api.git", True),
+        ("ssh://git@github.com/acme/acme-api.git", True),
+        ("https://github.com/acme/acme-web.git", False),
+        ("git@github.com:other/acme-api.git", False),
+    ],
+)
+def test_doctor_fix_mirror_url_must_match_fix_github(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, url: str, ok: bool
+) -> None:
+    """The mirror is what the agent reads and what the PR's parent commit comes from: it
+    must be the repo the PR opens on."""
+    _patch_sdk(monkeypatch)
+    _patch_runner(monkeypatch, StubRunner())
+    cfg = _config(tmp_path)
+    repos = tmp_path / "pack" / "repos.yaml"
+    repos.write_text(REPOS_YAML.format(url=url, image=IMAGE))
+    code, out = _invoke("doctor", "--config", str(cfg), "--offline")
+    line = f"fix: repo acme-api: mirror url {url} does not match fix.github acme/acme-api"
+    if ok:
+        assert f"error: {line}" not in out
+        assert "fix: repo acme-api: mirror url matches fix.github acme/acme-api" in out
+    else:
+        assert code == 1, out
+        assert f"error: {line}" in out
+
+
+def test_doctor_fix_mirror_on_a_local_path_is_not_compared(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _patch_sdk(monkeypatch)
+    _patch_runner(monkeypatch, StubRunner())
+    code, out = _invoke("doctor", "--config", str(_config(tmp_path)), "--offline")
+    assert code == 0, out
+    assert (
+        "fix: repo acme-api: mirror url is a local path; check it is a copy of acme/acme-api"
+    ) in out

@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import base64
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -36,6 +37,7 @@ TREE = "b" * 40
 NEW_COMMIT = "c" * 40
 BRANCH = "firstline/sup-5-01234567"
 MARKER = "<!-- firstline:fix:abc123 -->"
+NOW = datetime(2026, 12, 3, 10, 0, tzinfo=UTC)
 
 
 def H(start: int, old: list[str], new: list[str]) -> Hunk:
@@ -147,9 +149,12 @@ def _spec(**kw: object) -> FixRepoSpec:
     )
 
 
-def _host(reader=None, **kw: object) -> GitHubCodeHost:
+def _host(
+    reader=None, *, clock: Callable[[], datetime] | None = None, **kw: object
+) -> GitHubCodeHost:
     repos = {REPO: _spec(**kw)}
-    return GitHubCodeHost.from_config(_cfg(), reader or _reader(), fix_repos=repos)
+    extra = {} if clock is None else {"clock": clock}
+    return GitHubCodeHost.from_config(_cfg(), reader or _reader(), fix_repos=repos, **extra)
 
 
 def _stub(router: respx.MockRouter, *, ref_status: int = 201) -> None:
@@ -177,8 +182,8 @@ def test_open_draft_pr_call_sequence() -> None:
         )
         assert _calls(router) == [
             ("POST", f"/repos/{FORK}/merge-upstream"),
-            ("POST", f"/repos/{FORK}/git/blobs"),
             ("GET", f"/repos/{FORK}/git/commits/{SHA}"),
+            ("POST", f"/repos/{FORK}/git/blobs"),
             ("POST", f"/repos/{FORK}/git/trees"),
             ("POST", f"/repos/{FORK}/git/commits"),
             ("POST", f"/repos/{FORK}/git/refs"),
@@ -268,15 +273,25 @@ def test_base_commit_missing_in_mirror_permanent() -> None:
 
 
 @pytest.mark.parametrize(
-    ("status", "retryable"), [(401, False), (403, False), (404, False), (500, True), (429, True)]
+    ("status", "retryable", "waits"),
+    [
+        (401, True, True),  # operator-fixable (a token, a permission): wait an hour
+        (403, True, True),
+        (404, True, True),
+        (500, True, False),
+        (429, True, False),
+        (400, False, False),
+        (422, False, False),
+    ],
 )
-def test_failure_before_pr_is_not_sent(status: int, retryable: bool) -> None:
+def test_failure_before_pr_is_not_sent(status: int, retryable: bool, waits: bool) -> None:
     with respx.mock(assert_all_called=False) as router:
         _stub(router)
         router.post(f"{API}/repos/{FORK}/git/trees").respond(status, json={"message": "secret"})
         with pytest.raises(NotSentError) as err:
-            _host().open_draft_pr(_draft())
+            _host(clock=lambda: NOW).open_draft_pr(_draft())
         assert err.value.retryable is retryable
+        assert err.value.retry_at == (NOW + timedelta(hours=1) if waits else None)
         assert "secret" not in str(err.value)
         assert not any(c.request.url.path.endswith("/pulls") for c in router.calls)
 
@@ -291,6 +306,7 @@ def test_network_error_before_pr_is_retryable_not_sent() -> None:
 
 
 def test_failure_after_pr_request_propagates_unchanged() -> None:
+    """Maybe sent (a 5xx, a timeout after the request went out): never a NotSentError."""
     with respx.mock(assert_all_called=False) as router:
         _stub(router)
         router.post(f"{API}/repos/{UP}/pulls").respond(502, json={})
@@ -300,13 +316,110 @@ def test_failure_after_pr_request_propagates_unchanged() -> None:
     with respx.mock(assert_all_called=False) as router:
         _stub(router)
         router.post(f"{API}/repos/{UP}/pulls").mock(side_effect=httpx.ReadTimeout("x"))
-        with pytest.raises(RetryableError):
+        with pytest.raises(RetryableError) as err:
             _host().open_draft_pr(_draft())
+        assert not isinstance(err.value, NotSentError)
+
+
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (401, {"message": "Bad credentials"}),
+        (403, {"message": "Resource not accessible by personal access token"}),
+        (404, {"message": "Not Found"}),
+        (
+            422,
+            {
+                "message": "Validation Failed",
+                "errors": [
+                    {"message": "Draft pull requests are not supported in this repository."}
+                ],
+            },
+        ),
+        (400, {"message": "Problems parsing JSON"}),
+    ],
+)
+def test_definite_refusal_at_pr_creation_is_not_sent_and_waits(
+    status: int, body: dict[str, object]
+) -> None:
+    """A definite 4xx at the create-PR request: nothing was created and an operator can fix
+    it (a token, a permission, drafts turned off), so the built change waits an hour."""
     with respx.mock(assert_all_called=False) as router:
         _stub(router)
-        router.post(f"{API}/repos/{UP}/pulls").respond(422, json={})
-        with pytest.raises(PermanentError):
+        router.post(f"{API}/repos/{UP}/pulls").respond(status, json=body)
+        with pytest.raises(NotSentError) as err:
+            _host(clock=lambda: NOW).open_draft_pr(_draft())
+        assert err.value.retryable is True
+        assert err.value.retry_at == NOW + timedelta(hours=1)
+        assert str(status) in str(err.value)
+        assert "Bad credentials" not in str(err.value)
+
+
+def test_rate_limited_pr_creation_is_not_sent() -> None:
+    with respx.mock(assert_all_called=False) as router:
+        _stub(router)
+        router.post(f"{API}/repos/{UP}/pulls").respond(429, headers={"retry-after": "60"})
+        with pytest.raises(NotSentError) as err:
+            _host(clock=lambda: NOW).open_draft_pr(_draft())
+        assert err.value.retryable is True
+        assert err.value.retry_at is not None
+
+
+def test_connect_error_at_pr_creation_is_not_sent() -> None:
+    with respx.mock(assert_all_called=False) as router:
+        _stub(router)
+        router.post(f"{API}/repos/{UP}/pulls").mock(side_effect=httpx.ConnectError("x"))
+        with pytest.raises(NotSentError) as err:
             _host().open_draft_pr(_draft())
+        assert err.value.retryable is True
+
+
+def test_pr_already_exists_at_creation_is_found() -> None:
+    from firstline.ports.codehost import PullRequestExistsError
+
+    with respx.mock(assert_all_called=False) as router:
+        _stub(router)
+        router.post(f"{API}/repos/{UP}/pulls").respond(
+            422,
+            json={
+                "message": "Validation Failed",
+                "errors": [
+                    {"message": f"A pull request already exists for firstline-bot:{BRANCH}."}
+                ],
+            },
+        )
+        router.get(f"{API}/repos/{UP}/pulls").respond(
+            200, json=[{"number": 9, "html_url": f"https://github.com/{UP}/pull/9"}]
+        )
+        with pytest.raises(PullRequestExistsError) as err:
+            _host().open_draft_pr(_draft())
+        assert err.value.pr.number == 9
+
+
+def test_pr_already_exists_but_not_found_waits() -> None:
+    with respx.mock(assert_all_called=False) as router:
+        _stub(router)
+        router.post(f"{API}/repos/{UP}/pulls").respond(
+            422, json={"errors": [{"message": "A pull request already exists for x:y."}]}
+        )
+        router.get(f"{API}/repos/{UP}/pulls").respond(200, json=[])
+        with pytest.raises(NotSentError) as err:
+            _host(clock=lambda: NOW).open_draft_pr(_draft())
+        assert err.value.retryable is True
+        assert err.value.retry_at == NOW + timedelta(hours=1)
+
+
+def test_base_commit_missing_in_the_fork_uploads_nothing() -> None:
+    with respx.mock(assert_all_called=False) as router:
+        _stub(router)
+        router.get(f"{API}/repos/{FORK}/git/commits/{SHA}").respond(404, json={})
+        with pytest.raises(NotSentError, match="base commit not in the fork") as err:
+            _host().open_draft_pr(_draft())
+        assert err.value.retryable is False
+        assert _calls(router) == [
+            ("POST", f"/repos/{FORK}/merge-upstream"),
+            ("GET", f"/repos/{FORK}/git/commits/{SHA}"),
+        ]
 
 
 def test_repo_mismatch_not_sent() -> None:
@@ -541,14 +654,17 @@ def test_real_values_on_untouched_lines_in_pr(tmp_path: Path) -> None:
 # -- fix round 1 --------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("status", [500, 429, 401, 404])
+@pytest.mark.parametrize("status", [500, 429, 401, 403, 404, 400])
 def test_find_pr_failures_are_not_notsent(status: int) -> None:
     with respx.mock(assert_all_called=False) as router:
         router.get(f"{API}/repos/{UP}/pulls").respond(status, json={})
-        retryable = status in (500, 429)
+        retryable = status != 400
         with pytest.raises(RetryableError if retryable else PermanentError) as err:
-            _host().find_pr(_draft())
+            _host(clock=lambda: NOW).find_pr(_draft())
         assert not isinstance(err.value, NotSentError)
+        if status in (401, 403, 404):  # operator-fixable: wait an hour
+            assert isinstance(err.value, RetryableError)
+            assert err.value.retry_at == NOW + timedelta(hours=1)
 
 
 def test_find_pr_network_error_is_retryable() -> None:

@@ -37,7 +37,13 @@ from firstline.connectors.base import (
     VisibilityNotConfirmedError,
 )
 from firstline.connectors.code.catalog import FixRepoSpec
-from firstline.ports.codehost import CodeHostWriter, NotSentError, OpenedPr, PullRequestDraft
+from firstline.ports.codehost import (
+    CodeHostWriter,
+    NotSentError,
+    OpenedPr,
+    PullRequestDraft,
+    PullRequestExistsError,
+)
 from firstline.safety.scrub import scrub
 from firstline.store import Job, JobQueue, SettingsStore, audit
 from firstline.store.db import iso, transaction
@@ -552,11 +558,15 @@ class Writeback:
 
         try:
             opened = self._code_host.open_draft_pr(draft)
+        except PullRequestExistsError as exc:
+            # The host refused a second one: an earlier attempt opened it.
+            return self._opened(row_id, proposal, spec.id, WriteOutcome.ALREADY_WRITTEN, exc.pr.url)
         except NotSentError as exc:
-            # The create request never went out: an error, not an uncertain write.
+            # Nothing was created (never sent, or definitely refused): an error, not an
+            # uncertain write, and it never counts toward the daily cap.
             self._finish(row_id, proposal, "error", error=_short(exc))
             if exc.retryable:
-                raise RetryableError(str(exc)) from exc
+                raise RetryableError(str(exc), retry_at=exc.retry_at) from exc
             raise PermanentError(str(exc)) from exc
         except BaseException as exc:
             # The host may have created the PR: never retry it blindly.

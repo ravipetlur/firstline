@@ -9,21 +9,28 @@ from __future__ import annotations
 
 import difflib
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 from typing import Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class NotSentError(Exception):
-    """Raised by `open_draft_pr` for any failure before the create-PR request is sent.
+    """Raised by `open_draft_pr` when nothing was created on the host: any failure before the
+    create-PR request is sent, and a definite refusal of that request.
 
-    Nothing was created on the host, so the failure is safe to record as an error rather
-    than an uncertain outcome. `retryable` says whether trying again later may succeed.
+    The failure is safe to record as an error rather than an uncertain outcome. `retryable`
+    says whether trying again later may succeed; `retry_at` (timezone-aware), when set, is the
+    earliest time worth trying (an operator-fixable refusal, such as a token without access,
+    waits an hour).
     """
 
-    def __init__(self, message: str, *, retryable: bool = False) -> None:
+    def __init__(
+        self, message: str, *, retryable: bool = False, retry_at: datetime | None = None
+    ) -> None:
         super().__init__(message)
         self.retryable = retryable
+        self.retry_at = retry_at
 
 
 class _Model(BaseModel):
@@ -127,6 +134,15 @@ class OpenedPr(_Model):
     number: int
     url: str
     head: str
+
+
+class PullRequestExistsError(Exception):
+    """Raised by `open_draft_pr` when the host refused the pull request because it already
+    exists (an earlier attempt opened it): `pr` is that pull request."""
+
+    def __init__(self, pr: OpenedPr) -> None:
+        super().__init__(f"pull request already exists: {pr.url}")
+        self.pr = pr
 
 
 class CodeHostWriter(Protocol):

@@ -741,6 +741,41 @@ def test_build_auto_retryable_not_sent_waits_for_fix_pr() -> None:
     assert len(env.build_agent.build_requests) == 1
 
 
+@pytest.mark.parametrize("status", [401, 403, 422])
+def test_build_auto_refused_at_pr_creation_keeps_the_paid_build(status: int) -> None:
+    """A definite refusal at creation (a token, a permission, drafts turned off) is not sent
+    and waits an hour: the paid-for build stays built, never failed or uncertain."""
+    env = BuildEnv(draft_pr_mode=Mode.AUTO)
+    later = T0 + timedelta(hours=1)
+    env.host.fail = NotSentError(
+        f"github create pull request: status {status}", retryable=True, retry_at=later
+    )
+    assert env.work("fix_build") is None
+    _, run_status, out = env.build_run()
+    assert (run_status, out["outcomes"]) == ("done", ["error"])
+    assert env.spec().status is FixStatus.BUILT
+    assert [r["outcome"] for r in env.outbox_rows() if r["key"] == KEY] == ["error"]
+    assert env.job_row("fix_pr")["not_before"] == iso(later)
+    env.host.fail = None
+    env.clock.now = later
+    env.run_pr()
+    assert env.spec().status is FixStatus.OPENED
+
+
+def test_fix_pr_refused_at_creation_waits_and_keeps_the_spec_built() -> None:
+    env = _suggested()
+    env.approve_pr()
+    later = T0 + timedelta(hours=1)
+    env.host.fail = NotSentError(
+        "github create pull request: status 403", retryable=True, retry_at=later
+    )
+    exc = env.work("fix_pr")
+    assert isinstance(exc, RetryableError) and exc.retry_at == later
+    assert env.spec().status is FixStatus.BUILT
+    row = env.job_row("fix_pr")
+    assert (row["state"], row["attempts"], row["not_before"]) == ("queued", 0, iso(later))
+
+
 def test_build_auto_stale_fence_waits_for_fix_pr() -> None:
     env_ref: list[BuildEnv] = []
 

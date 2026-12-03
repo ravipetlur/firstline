@@ -40,20 +40,24 @@ the agent was called is never retried. `fix_pr` jobs (an approver's "Open draft 
 10. The draft PR's title, body and branch pass the same output scrub while the spec is still
     `building` (Writeback refuses such text before it links the spec); else the spec fails.
 11. The spec moves `building -> built` (with this run as `build_run_id`), then `draft_pr` is
-    proposed (stage `fix_build`). A permanent not-sent error fails the spec. A retryable one,
-    the daily PR cap or a stale fence keeps the paid-for build: the revision's `fix_pr` job
-    is queued to open it later (the next UTC day for the cap, the error's `retry_at` when it
-    names one, a few minutes otherwise). A refusal that left the spec unlinked to a
-    `draft_pr` row fails it (`draft PR <outcome>`). Any other error leaves it `built` (the
-    request may have reached the host).
+    proposed (stage `fix_build`). A permanent not-sent error (a change that no longer splices,
+    the path policy, a base commit gone from the fork) fails the spec. A retryable one (an
+    outage, a token or permission an operator must fix, the host refusing the request), the
+    daily PR cap or a stale fence keeps the paid-for build: the revision's `fix_pr` job is
+    queued to open it later (the next UTC day for the cap, the error's `retry_at` when it
+    names one, an hour for an operator-fixable refusal, a few minutes otherwise). A refusal
+    that left the spec unlinked to a `draft_pr` row fails it (`draft PR <outcome>`). Any
+    other error leaves it `built` (the request may have reached the host; Writeback asks the
+    host on the next resubmission).
 
 `run_pr`: the spec must be `built` with an `outbox_id` (else SKIPPED, `not_built`). That
 outbox row's proposal is resubmitted as is, with this run's id, stage `fix_pr` and
 `payload["suggested_outbox_id"]`; Writeback checks the approval itself. A mirror that no
 longer holds the base commit is `PermanentError("base commit not in mirror")` and the spec stays
-`built`. The daily PR cap defers the job to the next UTC day and a retryable not-sent error a
-few minutes. A permanent error fails the spec; any other outcome leaves it `built` for a fresh
-click, which re-arms the finished job.
+`built`. The daily PR cap defers the job to the next UTC day and a retryable not-sent error to
+its `retry_at` (an hour for a refusal an operator must fix), else a few minutes. A permanent
+error fails the spec; any other outcome leaves it `built` for a fresh click, which re-arms the
+finished job.
 """
 
 from __future__ import annotations

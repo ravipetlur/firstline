@@ -13,6 +13,7 @@ from importlib import resources
 from importlib.resources.abc import Traversable
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Protocol, cast
+from urllib.parse import urlsplit
 
 import typer
 
@@ -507,14 +508,18 @@ def _doctor_fix(
         )
         return
     try:
-        fix_repos = fix_repo_specs(RepoCatalog.load(path))
+        catalog = RepoCatalog.load(path)
     except ConfigError:
         typer.echo("fix: repo catalog invalid (see the repos.yaml error)")
         return
+    fix_repos = fix_repo_specs(catalog)
     if not fix_repos:
         warnings.append("fix: no repo in repos.yaml has a fix: block; the lane drafts no fix specs")
         return
     typer.echo(f"fix: {len(fix_repos)} fix repo(s): {', '.join(fix_repos)}")
+    for repo in catalog.repos:
+        if repo.fix is not None:
+            _doctor_mirror_url(repo.name, repo.url, repo.fix.github, errors)
 
     runner = fix_test_runner(cfg, fix_repos)
     problem = runner.runtime_problem()
@@ -554,6 +559,31 @@ def _doctor_fix(
                 warnings.append(line)
             else:
                 typer.echo(line)
+
+
+def _repo_slug(url: str) -> str | None:
+    """`owner/name` of an https, ssh or scp-style remote (lowercase, no `.git`); None for a
+    local path (`file://`) or anything without two path parts."""
+    if url.startswith("file:"):
+        return None
+    if "://" in url:
+        path = urlsplit(url).path
+    else:  # scp-style: user@host:owner/name.git
+        path = url.split(":", 1)[1] if ":" in url else ""
+    parts = [p for p in path.strip("/").removesuffix(".git").split("/") if p]
+    return "/".join(parts[-2:]).casefold() if len(parts) >= 2 else None
+
+
+def _doctor_mirror_url(name: str, url: str, github: str, errors: list[str]) -> None:
+    """The mirror is what the agent reads and where the PR's parent commit comes from: it
+    must be the repo the PR opens on (`fix.github`)."""
+    slug = _repo_slug(url)
+    if slug is None:
+        typer.echo(f"fix: repo {name}: mirror url is a local path; check it is a copy of {github}")
+    elif slug == github.casefold():
+        typer.echo(f"fix: repo {name}: mirror url matches fix.github {github}")
+    else:
+        errors.append(f"fix: repo {name}: mirror url {url} does not match fix.github {github}")
 
 
 def _fix_code_host(cfg: FirstlineConfig, fix_repos: dict[str, FixRepoSpec]) -> GitHubCodeHost:

@@ -581,3 +581,41 @@ def test_draft_pr_proposal_requires_pr() -> None:
     )
     with pytest.raises(ValueError, match="DRAFT_PR"):
         env.wb.submit(p, job=env.job())
+
+
+# -- one error taxonomy for the code host --------------------------------------------------
+
+
+def test_draft_pr_not_sent_wait_carries_its_retry_time_and_spares_the_cap() -> None:
+    """A definite refusal an operator can fix (a 401 at creation, say): recorded as an error,
+    not uncertain; retried when the host says; the daily cap is not used up."""
+    env = Env(cap=1)
+    later = NOW + timedelta(hours=1)
+    env.host.fail = NotSentError(
+        "github create pull request: status 401", retryable=True, retry_at=later
+    )
+    job = env.job()
+    with pytest.raises(RetryableError) as found:
+        env.wb.submit(env.proposal(), job=job)
+    assert found.value.retry_at == later
+    assert env.outbox()[0]["outcome"] == "error"
+    assert env.spec().status is FixStatus.BUILT
+    env.host.fail = None
+    assert env.wb.submit(env.proposal(), job=job) == WriteOutcome.WRITTEN
+    assert env.spec().status is FixStatus.OPENED
+
+
+def test_draft_pr_already_existing_on_the_host_is_already_written() -> None:
+    from firstline.ports.codehost import PullRequestExistsError
+
+    env = Env()
+    env.host.fail = PullRequestExistsError(
+        OpenedPr(number=4, url="https://github.example.com/acme/web/pull/4", head="h")
+    )
+    assert env.wb.submit(env.proposal(), job=env.job()) == WriteOutcome.ALREADY_WRITTEN
+    row = env.outbox()[0]
+    assert (row["outcome"], row["external_id"]) == (
+        "already_written",
+        "https://github.example.com/acme/web/pull/4",
+    )
+    assert env.spec().status is FixStatus.OPENED

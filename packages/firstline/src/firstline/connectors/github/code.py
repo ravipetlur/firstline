@@ -9,8 +9,9 @@ REST endpoints used (GitHub REST API, version 2022-11-28):
 - `POST /repos/{fork}/merge-upstream` `{"branch"}`: sync the fork's base branch (200; 409 on
   a merge conflict and 422 for any other reason are tolerated: the fork only needs the
   snapshot commit, which shares the upstream object store).
+- `GET /repos/{fork}/git/commits/{sha}`: the base commit's tree, before any upload (404 or
+  422: the commit is not in the fork, which is permanent).
 - `POST /repos/{fork}/git/blobs` `{"content", "encoding": "base64"}`.
-- `GET /repos/{fork}/git/commits/{sha}`: the base commit's tree.
 - `POST /repos/{fork}/git/trees` `{"base_tree", "tree": [{path, mode, type, sha}]}`.
 - `POST /repos/{fork}/git/commits` `{"message", "tree", "parents"}`.
 - `POST /repos/{fork}/git/refs` `{"ref": "refs/heads/<branch>", "sha"}`; an existing ref
@@ -25,25 +26,44 @@ REST endpoints used (GitHub REST API, version 2022-11-28):
   (`send_secrets_and_variables` or `send_write_tokens_to_workflows` true is an error;
   a missing or non-boolean value is a warning).
 
-Errors: every failure in `open_draft_pr` before the create-PR request is sent is a
-`NotSentError` (`retryable` for 429, 5xx and network errors); anything after it propagates
-unchanged. `find_pr` raises `RetryableError` / `PermanentError` instead (Writeback calls it
-outside the `open_draft_pr` handler). Before any call, `open_draft_pr` re-applies the fix
-path policy (`engine.fix_rules.PathRules` with the repo's `FixRepoSpec`) to every file.
+Errors, one taxonomy for every request:
+- not sent, an operator can fix it, so wait OPERATOR_RETRY (an hour): 401, 403 and 404 on any
+  request, and any definite 4xx (or 3xx) answer to the create-PR request but "already exists"
+  (a 422 when drafts are turned off, say). `open_draft_pr` raises
+  `NotSentError(retryable=True, retry_at=...)`; `find_pr` `RetryableError(retry_at=...)`.
+- not sent, passing: 429 and throttling, 5xx and network errors before the create-PR request,
+  and a connection that never reached the host for it: `NotSentError(retryable=True)`
+  (carrying the rate limit's reset time when GitHub gave one).
+- "a pull request already exists" (422) at creation: `find_pr`, then
+  `PullRequestExistsError` with what it found.
+- maybe sent: a 5xx or a timeout or broken connection after the create-PR request went out
+  propagates as `RetryableError` (Writeback records it `uncertain` and asks `find_pr` later).
+- not sent, permanent: a hunk that does not splice, the path policy, a base commit missing
+  from the mirror or the fork, the wrong repo, any other 4xx before the create-PR request:
+  `NotSentError(retryable=False)`; `find_pr` `PermanentError`.
+Before any call, `open_draft_pr` re-applies the fix path policy (`engine.fix_rules.PathRules`
+with the repo's `FixRepoSpec`) to every file.
 """
 
 from __future__ import annotations
 
 import base64
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime, timedelta
 from typing import Any, Literal, cast
 
 import httpx
 
+from firstline.clock import utcnow
 from firstline.config import FixGitHubConfig
 from firstline.connectors.base import PermanentError, RetryableError
 from firstline.connectors.code.catalog import FixRepoSpec
-from firstline.connectors.github.issues import API_VERSION, BearerAuth, rate_limit_hook
+from firstline.connectors.github.issues import (
+    API_VERSION,
+    BearerAuth,
+    GitHubRateLimitedError,
+    rate_limit_hook,
+)
 from firstline.connectors.http import RateLimitedError, read_only_client, write_client
 from firstline.engine.fix_rules import PathRules
 from firstline.ports.code import (
@@ -52,10 +72,20 @@ from firstline.ports.code import (
     RealCodeReader,
     RepoUnavailableError,
 )
-from firstline.ports.codehost import FileChange, Hunk, NotSentError, OpenedPr, PullRequestDraft
+from firstline.ports.codehost import (
+    FileChange,
+    Hunk,
+    NotSentError,
+    OpenedPr,
+    PullRequestDraft,
+    PullRequestExistsError,
+)
 
 _BOM = b"\xef\xbb\xbf"
 _MAX_SEARCH_PAGES = 5
+# 401, 403, 404: a token, a permission or a repo an operator must fix; nothing was sent.
+OPERATOR_FIXABLE = frozenset({401, 403, 404})
+OPERATOR_RETRY = timedelta(hours=1)
 Status = Literal["ok", "warn", "error"]
 
 
@@ -179,6 +209,7 @@ class GitHubCodeHost:
         write_client: httpx.Client,
         pr_client: httpx.Client,
         fix_repos: Mapping[str, FixRepoSpec],
+        clock: Callable[[], datetime] = utcnow,
     ) -> None:
         self._cfg = cfg
         self._fix_repos = fix_repos
@@ -186,10 +217,16 @@ class GitHubCodeHost:
         self._read = read_client
         self._write = write_client
         self._pr = pr_client
+        self._clock = clock
 
     @classmethod
     def from_config(
-        cls, cfg: FixGitHubConfig, real: RealCodeReader, *, fix_repos: Mapping[str, FixRepoSpec]
+        cls,
+        cfg: FixGitHubConfig,
+        real: RealCodeReader,
+        *,
+        fix_repos: Mapping[str, FixRepoSpec],
+        clock: Callable[[], datetime] = utcnow,
     ) -> GitHubCodeHost:
         base = str(cfg.api_url).rstrip("/")
         fork_auth = BearerAuth(cfg.fork_token.resolve("fix.github fork token"))
@@ -205,10 +242,16 @@ class GitHubCodeHost:
             # GitHub's throttling is turned into an exception by the hook.
             client.event_hooks = {
                 "request": client.event_hooks.get("request", []),
-                "response": [rate_limit_hook()],
+                "response": [rate_limit_hook(clock)],
             }
         return cls(
-            cfg, real, read_client=read, write_client=write, pr_client=pr, fix_repos=fix_repos
+            cfg,
+            real,
+            read_client=read,
+            write_client=write,
+            pr_client=pr,
+            fix_repos=fix_repos,
+            clock=clock,
         )
 
     # -- requests ------------------------------------------------------------------
@@ -223,7 +266,8 @@ class GitHubCodeHost:
         params: dict[str, str] | None = None,
         tolerate: frozenset[int] = frozenset(),
     ) -> httpx.Response:
-        """One request; failures are `RetryableError` (429, 5xx, network) or `PermanentError`."""
+        """One request; failures are `RetryableError` (429, 5xx, network; 401, 403 and 404
+        with `retry_at` OPERATOR_RETRY on) or `PermanentError` (any other 4xx)."""
         label = f"{method} {path}"
         try:
             resp = client.request(method, path, json=json, params=params)
@@ -240,14 +284,28 @@ class GitHubCodeHost:
             raise RateLimitedError(f"github {label}: status 429", _retry_after(resp))
         if code >= 500:
             raise RetryableError(f"github {label}: status {code}")
+        if code in OPERATOR_FIXABLE:
+            raise RetryableError(
+                f"github {label}: status {code}", retry_at=self._clock() + OPERATOR_RETRY
+            )
         raise PermanentError(f"github {label}: status {code}")
+
+    def _limit_retry(self, exc: RetryableError) -> datetime | None:
+        """When a throttled or refused request is worth trying again, if it said."""
+        if exc.retry_at is not None:
+            return exc.retry_at
+        if isinstance(exc, GitHubRateLimitedError) and exc.reset_at is not None:
+            return exc.reset_at
+        if isinstance(exc, RateLimitedError) and exc.retry_after is not None:
+            return self._clock() + timedelta(seconds=exc.retry_after)
+        return None
 
     def _call(self, client: httpx.Client, method: str, path: str, **kw: Any) -> httpx.Response:
         """A request made before the PR is sent: any failure is a `NotSentError`."""
         try:
             return self._send(client, method, path, **kw)
         except RetryableError as exc:
-            raise NotSentError(str(exc), retryable=True) from None
+            raise NotSentError(str(exc), retryable=True, retry_at=self._limit_retry(exc)) from None
         except PermanentError as exc:
             raise NotSentError(str(exc), retryable=False) from None
 
@@ -372,6 +430,13 @@ class GitHubCodeHost:
             json={"branch": draft.base_branch},
             tolerate=frozenset({409, 422}),
         )
+        # The base commit, before any upload: a fork without it can never take the change.
+        found = self._call(
+            self._write, "GET", f"/repos/{fork}/git/commits/{base}", tolerate=frozenset({404, 422})
+        )
+        if found.status_code >= 300:
+            raise NotSentError("base commit not in the fork", retryable=False)
+        parent = _obj(found.json())
         entries: list[dict[str, str]] = []
         for path, data, mode in files:
             blob = self._call(
@@ -381,7 +446,6 @@ class GitHubCodeHost:
                 json={"content": base64.b64encode(data).decode("ascii"), "encoding": "base64"},
             ).json()
             entries.append({"path": path, "mode": mode, "type": "blob", "sha": _sha(blob)})
-        parent = _obj(self._call(self._write, "GET", f"/repos/{fork}/git/commits/{base}").json())
         tree = self._call(
             self._write,
             "POST",
@@ -402,23 +466,52 @@ class GitHubCodeHost:
 
     def _open_pr(self, draft: PullRequestDraft) -> OpenedPr:
         head = f"{draft.fork.split('/')[0]}:{draft.branch}"
-        # From here the request may reach GitHub: failures propagate unchanged.
-        resp = self._pr.request(
-            "POST",
-            f"/repos/{draft.upstream}/pulls",
-            json={
-                "title": draft.title,
-                "body": draft.body,
-                "head": head,
-                "base": draft.base_branch,
-                "draft": True,
-            },
-        )
+        label = "github create pull request"
+        try:
+            resp = self._pr.request(
+                "POST",
+                f"/repos/{draft.upstream}/pulls",
+                json={
+                    "title": draft.title,
+                    "body": draft.body,
+                    "head": head,
+                    "base": draft.base_branch,
+                    "draft": True,
+                },
+            )
+        except RateLimitedError as exc:  # GitHub answered: throttled, nothing created
+            raise NotSentError(
+                f"{label}: rate limited", retryable=True, retry_at=self._limit_retry(exc)
+            ) from None
+        except RetryableError as exc:
+            if isinstance(exc.__cause__, httpx.ConnectError | httpx.ConnectTimeout):
+                # The connection never reached the host: the request was not sent.
+                raise NotSentError(f"{label}: network error", retryable=True) from None
+            raise  # it may have gone out (a timeout or a broken connection): uncertain
         code = resp.status_code
-        if code == 429 or code >= 500:
-            raise RetryableError(f"github create pull request: status {code}")
+        if code >= 500:
+            raise RetryableError(f"{label}: status {code}")  # it may have been created
+        if code == 429:
+            raise NotSentError(
+                f"{label}: status 429",
+                retryable=True,
+                retry_at=self._limit_retry(RateLimitedError(label, _retry_after(resp))),
+            )
+        if code == 422 and "already exists" in resp.text.casefold():
+            try:
+                existing = self.find_pr(draft)
+            except (RetryableError, PermanentError):
+                existing = None  # refused all the same: nothing was created by this request
+            if existing is not None:
+                raise PullRequestExistsError(existing)
         if code >= 300:
-            raise PermanentError(f"github create pull request: status {code}")
+            # A definite refusal: nothing was created, and an operator can fix it (a token, a
+            # permission, drafts turned off): wait, never fail the built change.
+            raise NotSentError(
+                f"{label}: status {code}",
+                retryable=True,
+                retry_at=self._clock() + OPERATOR_RETRY,
+            )
         return _opened(_obj(resp.json()), head)
 
     def _ensure_ref(self, fork: str, branch: str, sha: str) -> None:
