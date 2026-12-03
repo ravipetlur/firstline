@@ -128,6 +128,7 @@ from firstline.ports.agent import (
 from firstline.ports.code import RealCodeReader, RepoUnavailableError, SnapshotExporter
 from firstline.ports.codehost import Change, PullRequestDraft
 from firstline.ports.tests import TestRun, TestRunner
+from firstline.safety.dumps import withhold_dumps
 from firstline.safety.redact import Redactor
 from firstline.store import Job, JobQueue, RunStatus, RunStore, SettingsStore
 from firstline.store.db import iso
@@ -576,9 +577,11 @@ class FixBuildJob:
 
     def _stored_run(self, run: TestRun, redactor: Redactor) -> dict[str, Any]:
         """A test run for the run output, its tail redacted here (after the agent ended, on
-        the job's own thread: the Redactor is not thread-safe)."""
+        the job's own thread: the Redactor is not thread-safe). Byte dumps are held back on
+        the whole tail first, then it is cut, then redacted."""
         try:
-            tail: str | None = redactor.redact(run.output_tail[-self._cfg.max_test_output_chars :])
+            output, _ = withhold_dumps(run.output_tail)
+            tail: str | None = redactor.redact(output[-self._cfg.max_test_output_chars :])
         except Exception:
             tail = None  # cannot be redacted safely: never stored raw
         return {

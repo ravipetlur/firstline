@@ -4,7 +4,9 @@ waited out at a stop; their raw output is redacted on the loop thread only."""
 
 from __future__ import annotations
 
+import base64
 import json
+import random
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
@@ -40,6 +42,7 @@ from firstline.ports.agent import (
     SpecResult,
 )
 from firstline.ports.tests import TestRun
+from firstline.safety.dumps import WITHHELD, withheld_note
 from firstline.safety.redact import Redactor
 
 MODEL = "test-model"
@@ -530,7 +533,7 @@ def test_no_redactor_use_on_loop_thread_while_build_tool_runs(scratch: Path) -> 
 class Real:
     """The fix lane's real Workspace and BuildTools over a fake code reader."""
 
-    def __init__(self, tmp_path: Path, redactor: Redactor) -> None:
+    def __init__(self, tmp_path: Path, redactor: Redactor, run: TestRun | None = None) -> None:
         spec = RepoSpec(
             name=REPO,
             url=f"file:///fake/{REPO}.git",
@@ -560,7 +563,7 @@ class Real:
             max_changed_lines=300,
             originals=redactor.originals,
         )
-        self.runner = FakeTestRunner({REPO: [TestRun(0, 1.5, "3 passed in 1.50s")]})
+        self.runner = FakeTestRunner({REPO: [run or TestRun(0, 1.5, "3 passed in 1.50s")]})
         self.stop = threading.Event()
         self.tools = BuildTools(
             self.workspace,
@@ -656,3 +659,32 @@ def test_build_integration_with_real_workspace(tmp_path: Path) -> None:
         ("view_diff", True, None),
     ]
     assert SECRET not in json.dumps(result.model_dump(mode="json"))
+
+
+def test_run_tests_dump_never_reaches_provider(tmp_path: Path) -> None:
+    # A test the agent wrote printed a binary file from the test tree, as hex and as base64.
+    data = random.Random(7).randbytes(64)
+    hex_dump, b64_dump = data.hex(), base64.b64encode(data).decode()
+    tail = f"tests/test_logo.py F\n{hex_dump}\n{b64_dump}\n1 failed in 0.12s"
+    redactor = ticket_redactor()
+    real = Real(tmp_path, redactor, TestRun(1, 0.5, tail))
+    p = provider(
+        "fix_build",
+        FakeTurn(calls=(RUN_TESTS,)),
+        FakeTurn(calls=(answer(REPORT),)),
+    )
+    req = build_request(real.workspace.scratch_root, real.tools, redactor=redactor)
+    result = agent(p).build_fix(req)
+
+    assert result.terminal == "completed"
+    [ran] = results(p.converse_requests[1]).results
+    assert not ran.is_error
+    assert ran.content == (
+        f"exit=1 duration=0.5s\ntests/test_logo.py F\n{WITHHELD}\n1 failed in 0.12s\n"
+        f"{withheld_note(1)}"
+    )
+    pieces = {s[i : i + 16] for s in (hex_dump, b64_dump) for i in range(len(s) - 15)}
+    for request in p.converse_requests:
+        seen = repr(request)
+        assert not [piece for piece in pieces if piece in seen]
+    assert not [piece for piece in pieces if piece in result.model_dump_json()]

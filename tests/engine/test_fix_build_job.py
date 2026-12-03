@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import random
 import re
 import sqlite3
 import tempfile
@@ -47,6 +49,7 @@ from firstline.lanes.fix import WORD_JOINER
 from firstline.ports.agent import BuildRequest, BuildResult, Evidence, ToolError
 from firstline.ports.codehost import NotSentError
 from firstline.ports.tests import TestRun
+from firstline.safety.dumps import WITHHELD
 from firstline.store.db import iso
 from firstline.store.fixes import FixStatus
 
@@ -999,6 +1002,21 @@ def test_build_test_runs_are_redacted_when_stored() -> None:
     pr = env.proposal(env.outbox_rows()[0]).pr
     assert pr is not None and "- Run 1: failed (2.0 s)" in pr.body
     assert EMAIL not in pr.body
+
+
+def test_stored_output_tail_withholds_dumps() -> None:
+    # Held back on the whole tail, then cut to max_test_output_chars, then redacted. Cut
+    # first, the dump's last 43 characters (30 bytes and padding) would pass as a fragment.
+    dump = base64.b64encode(random.Random(7).randbytes(64)).decode()
+    tail = f"{EMAIL}\n{dump}"
+    assert len(f"{EMAIL}\n{WITHHELD}") == 43
+    loud = FakeTestRunner({REPO: [TestRun(exit_code=1, duration_s=2.0, output_tail=tail)]})
+    env = BuildEnv(runner=loud, cfg=FixConfig(enabled=True, max_test_output_chars=43))
+    env.run_build()
+    _, _, out = env.build_run()
+    stored = out["test_runs"]["output"][0]["output_tail"]
+    assert stored.startswith("<EMAIL_") and stored.endswith(f"\n{WITHHELD}")
+    assert not [dump[i : i + 16] for i in range(len(dump) - 15) if dump[i : i + 16] in stored]
 
 
 def test_auto_moved_to_suggest_before_a_deferred_pr_opens_by_a_click() -> None:
