@@ -356,6 +356,10 @@ The owner decided these for the fix lane. Spec: [design-history/specs/2026-12-03
 | F8 | DESIGN.md gains a short "Fix lane" section |
 | F9 | Ticket edits after approval do not cancel it. For `draft_pr`, the spec check replaces the ticket-revision check: an **exception to R9** |
 | F10 | Tests run on the redacted copy, even though some suites will fail or not start |
+| F11 | A built change that is never sent expires after `spec_ttl_days` (7), and an approver can Withdraw a fix (optional reason, audited) so its ticket is never blocked for good |
+| F12 | A configured `draft_pr: auto` acts as `suggest` until reviews clear the agreement bar; `firstline doctor` says so |
+| F13 | Tests the agent writes can print real binary files from the test copy into output the model reads. This stays a documented limit (README, "Known limits") and is closed with Firstline's own agent loop |
+| F14 | **Open, checked at the end of v0.5:** whether the bot is also refused `Pipfile`, `bun.lockb`, `npm-shrinkwrap.json`, `requirements/*.txt`, `bitbucket-pipelines.yml`, `.drone.yml`, `appveyor.yml` and `.gitlab/**`. `Makefile`, `tox.ini`, `Dockerfile` and `conftest.py` stay editable |
 
 ### Decided by constraint or review
 
