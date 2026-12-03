@@ -38,11 +38,15 @@ from firstline.llm.pricing import Pricing
 from firstline.llm.types import LLMRequest, LLMResponse, Usage
 from firstline.ports.agent import (
     AgentResult,
+    BuildRequest,
+    BuildResult,
     CodeAgent,
     Evidence,
     Finding,
     InvestigationRequest,
     ModelSpend,
+    SpecRequest,
+    SpecResult,
     ToolError,
 )
 from firstline.ports.code import InvalidRequestError, RepoUnavailableError, SnapshotInfo
@@ -259,6 +263,9 @@ class FakeTools:
 class CallbackAgent:
     """A CodeAgent whose behaviour is a test function (it may call tools or the checkpoint)."""
 
+    backend = "fake"
+    provider: str | None = None
+
     def __init__(self, fn: Callable[[InvestigationRequest], AgentResult]) -> None:
         self.fn = fn
         self.requests: list[InvestigationRequest] = []
@@ -266,6 +273,12 @@ class CallbackAgent:
     def investigate(self, req: InvestigationRequest) -> AgentResult:
         self.requests.append(req)
         return self.fn(req)
+
+    def draft_spec(self, req: SpecRequest) -> SpecResult:
+        raise AssertionError("the investigate stage never drafts a spec")
+
+    def build_fix(self, req: BuildRequest) -> BuildResult:
+        raise AssertionError("the investigate stage never builds")
 
 
 def finding(**over: Any) -> Finding:

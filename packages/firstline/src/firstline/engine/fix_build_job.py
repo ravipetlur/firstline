@@ -121,7 +121,7 @@ from firstline.ports.agent import (
     BuildReport,
     BuildRequest,
     BuildResult,
-    FixAgent,
+    CodeAgent,
     FixSpec,
 )
 from firstline.ports.code import RealCodeReader, RepoUnavailableError, SnapshotExporter
@@ -193,7 +193,7 @@ class FixBuildJob:
         runs: RunStore,
         ledger: Ledger,
         pricing: Pricing,
-        agent: FixAgent,
+        agent: CodeAgent,
         exporter: SnapshotExporter,
         real: RealCodeReader,
         runner: TestRunner,
@@ -374,6 +374,7 @@ class FixBuildJob:
             )
         rid, reserved = admitted, cfg.max_usd_per_build
         out["reserved_usd"] = str(reserved)
+        out.update(backend=self._agent.backend, provider=self._agent.provider)
 
         try:
             # Files a container user left in a test tree may resist removal (Linux): never fail
@@ -478,6 +479,7 @@ class FixBuildJob:
             max_turns=cfg.max_turns,
             max_tool_calls=cfg.max_tool_calls,
             max_budget_usd=reserved * SDK_BUDGET_SHARE,
+            max_spend_usd=reserved,
             max_tool_result_chars=max(
                 default_cap, cfg.max_test_output_chars + TEST_ANSWER_HEADROOM
             ),
@@ -553,6 +555,14 @@ class FixBuildJob:
         out["sandbox_active"] = result.sandbox_active
         runs = list(tools.runs)
         out["test_runs"] = hooks.stored([self._stored_run(r, redactor) for r in runs], redactor)
+        if not result.started and result.retryable:
+            # The provider was unavailable: nothing was billed, so the spec goes back to
+            # approved and the job retries later.
+            out.update(reason="agent_provider_unavailable", terminal=result.terminal)
+            if self._fixes.transition(row.id, FixStatus.APPROVED, expect={FixStatus.BUILDING}):
+                out["spec_status"] = FixStatus.APPROVED.value
+            progress.spent = False
+            raise RetryableError("agent provider unavailable; retrying later")
         if not result.started:
             # The agent proved no model request was made: nothing was booked, so the spec goes
             # back to approved and the job is tried again a little later.

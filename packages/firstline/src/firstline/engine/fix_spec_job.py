@@ -77,7 +77,7 @@ from firstline.lanes.fix import fix_candidate, render_finding, spec_ready_messag
 from firstline.lanes.investigate import CheckedFinding
 from firstline.llm.ledger import Ledger
 from firstline.llm.pricing import Pricing
-from firstline.ports.agent import AgentLimits, AgentTools, FixAgent, SpecRequest, SpecResult
+from firstline.ports.agent import AgentLimits, AgentTools, CodeAgent, SpecRequest, SpecResult
 from firstline.ports.code import RealCodeReader, SnapshotExporter, SnapshotInfo
 from firstline.safety.redact import Redactor
 from firstline.store import Job, JobQueue, RunStatus, RunStore, SettingsStore
@@ -143,7 +143,7 @@ class FixSpecJob:
         runs: RunStore,
         ledger: Ledger,
         pricing: Pricing,
-        agent: FixAgent,
+        agent: CodeAgent,
         exporter: SnapshotExporter,
         real: RealCodeReader,
         tools_factory: Callable[[Case, Redactor], AgentTools],
@@ -296,6 +296,7 @@ class FixSpecJob:
             )
         rid, reserved = admitted, cfg.max_usd_per_spec
         out.update(reserved_usd=str(reserved), repo=repo)
+        out.update(backend=self._agent.backend, provider=self._agent.provider)
 
         try:
             redacted = redactor.redact_case(case)  # the worker already proved this succeeds
@@ -334,6 +335,7 @@ class FixSpecJob:
                         max_turns=cfg.max_turns,
                         max_tool_calls=cfg.max_tool_calls,
                         max_budget_usd=reserved * SDK_BUDGET_SHARE,
+                        max_spend_usd=reserved,
                     ),
                     checkpoint=lambda: self._stage.checkpoint(job),
                 )
@@ -351,6 +353,10 @@ class FixSpecJob:
             )
             out["sandbox_active"] = result.sandbox_active
             if not result.started:
+                if result.retryable:
+                    # The provider was unavailable: nothing was billed, so try again later.
+                    progress.spent = False
+                    raise RetryableError("agent provider unavailable; retrying later")
                 # The agent proved no model request was made: nothing was booked.
                 out.update(reason="agent_not_started", terminal=result.terminal)
                 out["agent"] = hooks.stored({"spec": None, "error": result.error}, redactor)

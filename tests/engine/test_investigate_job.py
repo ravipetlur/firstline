@@ -1016,3 +1016,35 @@ def test_recent_changes_answers_for_a_repo_of_this_run(tmp_path: Path) -> None:
     env = InvEnv(tmp_path, agent=CallbackAgent(run), tools=tools)
     _triage_then_investigate(env)
     assert tools.calls == [("changes", REPO)]
+
+
+# -- CodeAgent identity, spend cap and retryable not-started runs -------------------------
+
+
+def test_investigate_records_backend_and_provider(tmp_path: Path) -> None:
+    env = InvEnv(tmp_path, agent=FakeCodeAgent({KEY: completed()}))
+    _triage_then_investigate(env)
+    _, _, out = env.inv_run()
+    assert (out["backend"], out["provider"]) == ("fake", None)
+
+
+def test_investigate_passes_max_spend_usd(tmp_path: Path) -> None:
+    agent = FakeCodeAgent({KEY: completed()})
+    env = InvEnv(tmp_path, agent=agent)
+    _triage_then_investigate(env)
+    limits = agent.requests[0].limits
+    assert (limits.max_spend_usd, limits.max_budget_usd) == (D("2"), D("1.6"))
+
+
+def test_investigate_retryable_not_started_releases_and_retries(tmp_path: Path) -> None:
+    result = AgentResult(terminal="error", started=False, retryable=True, error="429")
+    env = InvEnv(tmp_path, agent=FakeCodeAgent({KEY: result}))
+    _triage_then_investigate(env)
+    run_id, status, out = env.inv_run()
+    # A retryable error (not the permanent one an agent that ran gets): the job is queued again.
+    assert status == "failed"
+    assert out["error"].endswith("agent provider unavailable; retrying later")
+    assert [r["status"] for r in env.ledger_rows(run_id)] == ["released"]
+    assert env.ledger.spent("run", run_id) == D(0)
+    assert "settled_usd" not in out
+    assert [r["state"] for r in env.jobs("investigate")] == ["queued"]

@@ -40,12 +40,14 @@ from firstline.lanes.investigate import CheckedFinding
 from firstline.llm.ledger import Ledger
 from firstline.llm.pricing import Pricing
 from firstline.ports.agent import (
+    AgentResult,
     BuildReport,
     BuildRequest,
     BuildResult,
+    CodeAgent,
     Evidence,
-    FixAgent,
     FixSpec,
+    InvestigationRequest,
     PlannedChange,
     SpecRequest,
     SpecResult,
@@ -151,11 +153,17 @@ def spec_result(**over: Any) -> SpecResult:
 
 
 class CallbackFixAgent:
-    """A FixAgent whose spec run is a test function (it may call tools or the checkpoint)."""
+    """A CodeAgent whose spec run is a test function (it may call tools or the checkpoint)."""
+
+    backend = "fake"
+    provider: str | None = None
 
     def __init__(self, fn: Callable[[SpecRequest], SpecResult]) -> None:
         self.fn = fn
         self.spec_requests: list[SpecRequest] = []
+
+    def investigate(self, req: InvestigationRequest) -> AgentResult:
+        raise AssertionError("the spec stage never investigates")
 
     def draft_spec(self, req: SpecRequest) -> SpecResult:
         self.spec_requests.append(req)
@@ -177,7 +185,7 @@ class FixEnv:
     def __init__(
         self,
         *,
-        agent: FixAgent | None = None,
+        agent: CodeAgent | None = None,
         cfg: FixConfig | None = None,
         budget: BudgetConfig | None = None,
         draft_pr_mode: Mode = Mode.SHADOW,
@@ -205,7 +213,7 @@ class FixEnv:
         )
         self.reader = FakeCodeReader([self.repo])
         self.fake_agent = FakeCodeAgent({}, specs={k: spec_result() for k in keys})
-        self.agent: FixAgent = agent if agent is not None else self.fake_agent
+        self.agent: CodeAgent = agent if agent is not None else self.fake_agent
         self.notifier = FakeNotifier()
         self.tools = FakeTools()
         self.tool_cases: list[Case] = []
@@ -492,11 +500,17 @@ class FakeCodeHost:
 
 
 class CallbackBuildAgent:
-    """A FixAgent whose build is a test function (it may call the tools or the checkpoint)."""
+    """A CodeAgent whose build is a test function (it may call the tools or the checkpoint)."""
+
+    backend = "fake"
+    provider: str | None = None
 
     def __init__(self, fn: Callable[[BuildRequest], BuildResult]) -> None:
         self.fn = fn
         self.build_requests: list[BuildRequest] = []
+
+    def investigate(self, req: InvestigationRequest) -> AgentResult:
+        raise AssertionError("the build stage never investigates")
 
     def draft_spec(self, req: SpecRequest) -> SpecResult:
         raise AssertionError("the build stage never drafts a spec")
@@ -510,7 +524,7 @@ class BuildEnv(FixEnv):
     def __init__(
         self,
         *,
-        agent: FixAgent | None = None,
+        agent: CodeAgent | None = None,
         builds: dict[str, ScriptedBuild] | None = None,
         runner: TestRunner | None = None,
         cfg: FixConfig | None = None,

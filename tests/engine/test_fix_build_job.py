@@ -1239,3 +1239,34 @@ def test_fix_pr_waits_while_draft_pr_is_shadow_or_off(mode: Mode) -> None:
     SettingsStore(env.conn).set_autonomy(ActionKind.DRAFT_PR, Mode.AUTO, actor="test")
     assert env.work("fix_pr") is None
     assert env.spec().status is FixStatus.OPENED
+
+
+# -- CodeAgent identity, spend cap and retryable not-started runs -------------------------
+
+
+def test_build_records_backend_and_provider() -> None:
+    env = BuildEnv()
+    env.run_build()
+    _, _, out = env.build_run()
+    assert (out["backend"], out["provider"]) == ("fake", None)
+
+
+def test_build_passes_max_spend_usd() -> None:
+    env = BuildEnv()
+    env.run_build()
+    [req] = env.build_agent.build_requests
+    assert (req.limits.max_spend_usd, req.limits.max_budget_usd) == (D("5"), D("4.0"))
+
+
+def test_build_retryable_not_started_releases_and_retries() -> None:
+    result = build_result(started=False, retryable=True, terminal="error", spend=[])
+    env = BuildEnv(builds={KEY: ScriptedBuild(edits=[], test_runs=0, result=result)})
+    exc = env.work("fix_build")
+    assert isinstance(exc, RetryableError) and not isinstance(exc, PermanentError)
+    assert str(exc) == "agent provider unavailable; retrying later"
+    run_id, status, out = env.build_run()
+    assert status == "failed" and out["error"].endswith("retrying later")
+    assert [r["status"] for r in env.ledger_rows(run_id)] == ["released"]
+    assert env.ledger.spent("run", run_id) == D(0)
+    assert env.spec().status is FixStatus.APPROVED
+    assert env.job_row("fix_build")["state"] == "queued"

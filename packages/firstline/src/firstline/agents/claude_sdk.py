@@ -1452,6 +1452,9 @@ class ClaudeSdkAgent:
     """CodeAgent and FixAgent backed by the Claude Agent SDK (the bundled Claude Code CLI by
     default). Each method is one run of its profile; see the module docstring."""
 
+    backend = "claude_sdk"
+    provider: str | None = None
+
     def __init__(
         self,
         api_key: str,
@@ -1852,7 +1855,7 @@ def canary_self_test(cli_path: Path | None = None) -> bool:
 
 
 if TYPE_CHECKING:
-    # Pyright checks these: the adapter implements both ports.
+    # Pyright checks these: the adapter implements the port (and the fix half of it).
     _code_agent: CodeAgent = ClaudeSdkAgent("key")
     _fix_agent: FixAgent = ClaudeSdkAgent("key")
 

@@ -383,6 +383,7 @@ class InvestigateJob:
             out.update(reason="budget", scope=exc.scope)
             return RunStatus.REFUSED
         out["reserved_usd"] = str(reserved)
+        out.update(backend=self._agent.backend, provider=self._agent.provider)
 
         try:
             selected = select_repos(self._repos, redacted, verdict, cfg.max_repos)
@@ -419,6 +420,7 @@ class InvestigateJob:
                         max_turns=cfg.max_turns,
                         max_tool_calls=cfg.max_tool_calls,
                         max_budget_usd=reserved * SDK_BUDGET_SHARE,
+                        max_spend_usd=reserved,
                     ),
                     checkpoint=lambda: self._checkpoint(job),
                 )
@@ -448,6 +450,10 @@ class InvestigateJob:
                 # The agent proved no model request was made (it was never launched, or never
                 # handed the prompt): nothing was spent, so nothing is booked.
                 self._ledger.release(rid)
+                if result.retryable:
+                    # The provider was unavailable: nothing was billed, so try again later.
+                    progress.spent = False
+                    raise RetryableError("agent provider unavailable; retrying later")
                 out.update(reason="agent_not_started", terminal=result.terminal)
                 out["agent"] = hooks.stored({"finding": None, "error": result.error}, redactor)
                 return RunStatus.SKIPPED

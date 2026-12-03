@@ -595,3 +595,35 @@ def test_stored_finding_reads_what_investigate_stored(tmp_path: Path) -> None:
     assert found.summary == finding().summary
     assert [e.ref for e in found.evidence] == [e.ref for e in finding().evidence]
     assert stored_finding(inv.runs, "fake", KEY, "other-revision") is None
+
+
+# -- CodeAgent identity, spend cap and retryable not-started runs -------------------------
+
+
+def test_spec_records_backend_and_provider() -> None:
+    env = FixEnv()
+    env.run()
+    _, _, out = env.spec_run()
+    assert (out["backend"], out["provider"]) == ("fake", None)
+
+
+def test_spec_passes_max_spend_usd() -> None:
+    env = FixEnv()
+    env.run()
+    [req] = env.fake_agent.spec_requests
+    assert (req.limits.max_spend_usd, req.limits.max_budget_usd) == (D("1"), D("0.8"))
+
+
+def test_spec_retryable_not_started_releases_and_retries() -> None:
+    result = SpecResult(terminal="error", started=False, retryable=True, error="429")
+    env = FixEnv(agent=FakeCodeAgent({}, specs={KEY: result}))
+    exc = env.work()
+    assert isinstance(exc, RetryableError) and not isinstance(exc, PermanentError)
+    assert str(exc) == "agent provider unavailable; retrying later"
+    run_id, status, out = env.spec_run()
+    assert status == "failed" and out["error"].endswith("retrying later")
+    assert [r["status"] for r in env.ledger_rows(run_id)] == ["released"]
+    assert env.ledger.spent("run", run_id) == D(0)
+    assert env.spec_rows() == []
+    row = env.conn.execute("SELECT state, attempts FROM jobs WHERE stage='fix_spec'").fetchone()
+    assert row["state"] == "queued"

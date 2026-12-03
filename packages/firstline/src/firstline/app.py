@@ -54,7 +54,7 @@ from firstline.llm.gateway import LLMGateway
 from firstline.llm.ledger import Ledger
 from firstline.llm.pricing import Pricing
 from firstline.llm.types import Provider, UnknownModelError
-from firstline.ports.agent import AgentTools, CodeAgent, FixAgent
+from firstline.ports.agent import AgentTools, CodeAgent
 from firstline.ports.code import SnapshotExporter
 from firstline.ports.codehost import CodeHostWriter
 from firstline.ports.logs import LogSource
@@ -341,7 +341,7 @@ def fix_test_runner(
 
 @dataclass
 class _FixParts:
-    agent: FixAgent
+    agent: CodeAgent
     reader: GuardedCodeReader
     repos: dict[str, RepoSpec]
     fix_repos: dict[str, FixRepoSpec]
@@ -353,7 +353,7 @@ def _fix_parts(
     cfg: FirstlineConfig,
     pricing: Pricing,
     reader: GuardedCodeReader | None,
-    fix_agent: FixAgent | None,
+    fix_agent: CodeAgent | None,
     test_runner: TestRunner | None,
     code_host: CodeHostWriter | None,
 ) -> _FixParts:
@@ -419,7 +419,7 @@ def build_app(
     code_agent: CodeAgent | None = None,
     code_reader: GuardedCodeReader | None = None,
     rule_timeout_s: float | None = None,
-    fix_agent: FixAgent | None = None,
+    fix_agent: CodeAgent | None = None,
     code_host: CodeHostWriter | None = None,
     test_runner: TestRunner | None = None,
     stages: frozenset[str] | None = None,
