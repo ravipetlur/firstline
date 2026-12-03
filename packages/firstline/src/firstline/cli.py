@@ -36,7 +36,7 @@ from firstline.config import (
     load_config,
 )
 from firstline.connectors.base import SOURCES_WITHOUT_INTERNAL_NOTES
-from firstline.engine.worker import STAGES
+from firstline.engine.worker import FIX_STAGES, STAGES
 from firstline.lanes.base import ContextPack
 from firstline.lanes.rules import RuleSet
 from firstline.llm.pricing import Pricing
@@ -470,7 +470,14 @@ def _doctor_fix(
         f" max_usd_per_spec=${fix.max_usd_per_spec} max_usd_per_build=${fix.max_usd_per_build};"
         " code and the approved spec reach an Anthropic model)"
     )
-    _doctor_key_and_pricing("fix", fix_api_key_ref(cfg), fix.model, cfg, errors)
+    key_ref = fix_api_key_ref(cfg)
+    _doctor_key_and_pricing("fix", key_ref, fix.model, cfg, errors)
+    if cfg.lanes.investigate.api_key is not None and fix.api_key is None:
+        warnings.append(
+            "fix: lanes.investigate.api_key is set but lanes.fix.api_key is not: the fix lane"
+            f" uses {key_ref.env_name}, which may belong to another organization"
+            " (set lanes.fix.api_key)"
+        )
     if draft_pr == Mode.OFF:
         typer.echo("fix: draft_pr is off")
         warnings.append("fix: draft_pr is off: the lane drafts no fix specs")
@@ -668,6 +675,11 @@ def run(
             f"run: stages {shown}"
             + ("" if poll else " (no intake polling: triage is not among them)")
         )
+        if only <= FIX_STAGES and not cfg.lanes.fix.enabled:
+            typer.echo(
+                "run: notice: lanes.fix is off: this process runs no fix job (fix_build and"
+                " fix_pr jobs wait in the queue until the lane is on)"
+            )
     interval = min((s.poll_every_seconds for s in cfg.sources), default=300)
     try:
         if once:

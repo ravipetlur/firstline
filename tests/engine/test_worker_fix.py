@@ -3,6 +3,7 @@ stages, the stage filter, the fix stages' limits and the pending-spec expiry."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -29,16 +30,20 @@ from investigate_support import (
     finding,
 )
 
+from firstline.actions.writeback import LazyCodeHost
 from firstline.agents.fake import FakeCodeAgent, ScriptedBuild
 from firstline.autonomy import ActionKind, Mode
-from firstline.config import FixConfig
+from firstline.config import ConfigError, FixConfig
+from firstline.connectors.base import RetryableError
 from firstline.connectors.code.fake import FakeCodeReader, FakeRepo
 from firstline.connectors.container_fake import FakeTestRunner
 from firstline.engine.fix_build_job import FixBuildJob
 from firstline.engine.fix_spec_job import FixSpecJob
 from firstline.llm.pricing import Pricing
 from firstline.ports.agent import AgentResult
+from firstline.ports.codehost import CodeHostWriter
 from firstline.store import JobQueue
+from firstline.store.db import iso
 from firstline.store.fixes import FixSpecRow, FixStatus, FixStore
 
 FIX_SHA = "c" * 40
@@ -61,12 +66,15 @@ class FixWorkerEnv(InvEnv):
         draft_pr_mode: Mode = Mode.SHADOW,
         stages: frozenset[str] | None = None,
         investigation: AgentResult | None = None,
+        code_host: Callable[[FixWorkerEnv], CodeHostWriter] | None = None,
         **kw: Any,
     ) -> None:
+        """`code_host`: builds Writeback's code host from the env (default: `self.host`)."""
         self.fix_cfg = fix_cfg if fix_cfg is not None else FixConfig(enabled=True)
         self.draft_pr_mode = draft_pr_mode
         self.stages = stages
         self.host = FakeCodeHost()
+        self._code_host = code_host
         self.runner = FakeTestRunner({REPO: [passing_run()]})
         self.fix_agent = FakeCodeAgent(
             {},
@@ -131,13 +139,14 @@ class FixWorkerEnv(InvEnv):
             "fix_build": self.build_job,
             "fixes": self.fixes,
             "stages": self.stages,
+            "clock": self.clock,
         }
 
     def _writeback_extra(self) -> dict[str, Any]:
         spec = fix_repo().fix
         assert spec is not None
         return {
-            "code_host": self.host,
+            "code_host": self.host if self._code_host is None else self._code_host(self),
             "fix_repos": {REPO: spec},
             "fixes": FixStore(self.conn, clock=self.clock),
             "approvers": frozenset({APPROVER}),
@@ -366,6 +375,166 @@ def test_build_redaction_refusal_fails_the_approved_spec(tmp_path: Path) -> None
     spec = env.spec()
     assert (spec.status, spec.reasons) == (FixStatus.FAILED, ["redaction"])
     assert env.fixes.blocking("fake", KEY) is None  # the ticket may get a new spec
+    assert env.audit("fix.failed") == [
+        {"spec_id": spec.id, "reason": "redaction", "job_id": env.jobs("fix_build")[0]["id"]}
+    ]
+
+
+def test_redaction_refusal_ack_and_spec_failure_are_atomic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = FixWorkerEnv(tmp_path)
+    env.drain()
+    env.fixes.approve(env.spec().id, APPROVER, env.queue)
+    env.source.edit(KEY, body="x" * 200_001)
+    real = env.fixes.transition
+
+    def crash(*args: Any, **kwargs: Any) -> bool:
+        raise Crash()
+
+    monkeypatch.setattr(env.fixes, "transition", crash)
+    with pytest.raises(Crash):
+        env.worker.run_once()
+    # Neither the ack nor the spec's failure is committed.
+    assert [r["state"] for r in env.jobs("fix_build")] == ["leased"]
+    assert env.spec().status is FixStatus.APPROVED
+    assert env.audit("fix.failed") == []
+
+    monkeypatch.setattr(env.fixes, "transition", real)
+    env.clock.advance(301)  # the crashed worker's lease lapses; the job is replayed
+    assert env.worker.run_once() is True
+    assert [r["state"] for r in env.jobs("fix_build")] == ["done"]
+    assert env.spec().status is FixStatus.FAILED
+    assert len(env.audit("fix.failed")) == 1
+
+
+@pytest.mark.parametrize("stage", ["fix_build", "fix_pr"])
+def test_source_outage_defers_a_build_without_using_attempts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    env = FixWorkerEnv(tmp_path, draft_pr_mode=Mode.SUGGEST)
+    env.drain()
+    env.fixes.approve(env.spec().id, APPROVER, env.queue)
+    if stage == "fix_pr":
+        env.drain()
+        outbox_id = env.spec().outbox_id
+        assert outbox_id is not None
+        env.fixes.approve_pr(outbox_id, APPROVER, env.queue)
+    real = env.source.get_case
+
+    def down(key: str) -> Any:
+        raise RetryableError("source unavailable (status 503)")
+
+    monkeypatch.setattr(env.source, "get_case", down)
+    for _ in range(8):  # more passes than the queue's attempts: never dead-lettered
+        assert env.worker.run_once() is True
+        row = env.conn.execute(
+            "SELECT state, attempts, not_before FROM jobs WHERE stage=?", (stage,)
+        ).fetchone()
+        assert (row["state"], row["attempts"]) == ("queued", 0)
+        assert row["not_before"] == iso(env.clock() + timedelta(minutes=5))
+        assert env.worker.run_once() is False  # not before then
+        env.clock.advance(301)
+    monkeypatch.setattr(env.source, "get_case", real)
+    env.drain()
+    assert [r["state"] for r in env.jobs(stage)] == ["done"]
+    assert env.spec().status is (FixStatus.BUILT if stage == "fix_build" else FixStatus.OPENED)
+
+
+def test_build_job_reaching_a_lane_off_worker_waits(tmp_path: Path) -> None:
+    """Build jobs are not claimed while the lane is off; one that is claimed all the same
+    (a filter bug, say) is deferred, never acked away from its approved spec."""
+    env = FixWorkerEnv(tmp_path, fix_cfg=FixConfig(enabled=False))
+    env.conn.execute("DELETE FROM jobs")
+    env.queue.enqueue("fake", KEY, env.revision(), stage="fix_build")
+    env.worker._stages = None  # the claim filter is gone
+    assert env.worker.run_once() is True
+    row = env.conn.execute(
+        "SELECT state, attempts, not_before FROM jobs WHERE stage='fix_build'"
+    ).fetchone()
+    assert (row["state"], row["attempts"]) == ("queued", 0)
+    assert row["not_before"] == iso(env.clock() + timedelta(hours=1))
+    assert env.runs_of("fix_build") == []
+
+
+def test_failed_candidate_check_is_audited(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = FixWorkerEnv(tmp_path)
+
+    def broken(*args: Any) -> bool:
+        raise RuntimeError("database disk image is malformed: jane.doe@acme.example")
+
+    monkeypatch.setattr(env.spec_job, "wants", broken)
+    env.drain()
+    assert [r["state"] for r in env.jobs("investigate")] == ["done"]  # the investigation stands
+    assert env.jobs("fix_spec") == []
+    [detail] = env.audit("fix.candidate_check_failed")
+    assert detail == {
+        "source": "fake",
+        "key": KEY,
+        "job_id": env.jobs("investigate")[0]["id"],
+        "error": "RuntimeError",
+    }
+
+
+# -- the code host is built only when a PR goes out -------------------------------------------
+
+
+class Factory:
+    """A code host factory for `LazyCodeHost`: fails like an unset token until `ok`."""
+
+    def __init__(self, host: FakeCodeHost) -> None:
+        self.host = host
+        self.ok = False
+        self.calls = 0
+
+    def __call__(self) -> CodeHostWriter:
+        self.calls += 1
+        if not self.ok:
+            raise ConfigError("missing env var FL_TEST_FORK_TOKEN for fix.github fork token")
+        return self.host
+
+
+def _lazy(env: FixWorkerEnv) -> CodeHostWriter:
+    env.factory = Factory(env.host)  # type: ignore[attr-defined]
+    return LazyCodeHost(env.factory, clock=env.clock)  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize("mode", [Mode.SHADOW, Mode.SUGGEST])
+def test_shadow_and_unapproved_suggest_never_touch_the_host(tmp_path: Path, mode: Mode) -> None:
+    env = FixWorkerEnv(tmp_path, draft_pr_mode=mode, code_host=_lazy)
+    env.drain()
+    env.fixes.approve(env.spec().id, APPROVER, env.queue)
+    env.drain()  # nothing raises
+    assert env.spec().status is FixStatus.BUILT
+    expected = "shadowed" if mode is Mode.SHADOW else "suggested"
+    assert [r["outcome"] for r in env.outbox("fix_build")] == [expected]
+    assert env.factory.calls == 0  # type: ignore[attr-defined]
+    assert env.host.opened == []
+
+
+@pytest.mark.parametrize("mode", [Mode.AUTO, Mode.SUGGEST])
+def test_token_outage_keeps_the_built_change(tmp_path: Path, mode: Mode) -> None:
+    env = FixWorkerEnv(tmp_path, draft_pr_mode=mode, code_host=_lazy)
+    env.drain()
+    env.fixes.approve(env.spec().id, APPROVER, env.queue)
+    env.drain()
+    if mode is Mode.SUGGEST:
+        outbox_id = env.spec().outbox_id
+        assert outbox_id is not None
+        env.fixes.approve_pr(outbox_id, APPROVER, env.queue)
+        env.drain()
+    # The token does not resolve: nothing was sent, and the paid-for build is kept.
+    assert env.factory.calls == 1  # type: ignore[attr-defined]
+    assert env.spec().status is FixStatus.BUILT
+    row = env.conn.execute("SELECT state, not_before FROM jobs WHERE stage='fix_pr'").fetchone()
+    assert (row["state"], row["not_before"]) == ("queued", iso(env.clock() + timedelta(minutes=30)))
+    assert env.host.opened == []
+
+    env.factory.ok = True  # type: ignore[attr-defined]  # the token is set, the process restarted
+    env.clock.advance(30 * 60 + 1)
+    env.drain()
+    assert env.spec().status is FixStatus.OPENED
+    assert len(env.host.opened) == 1
 
 
 # -- the stage filter and limits ------------------------------------------------------------

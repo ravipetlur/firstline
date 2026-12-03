@@ -374,3 +374,50 @@ def test_doctor_fix_github_token_needed_above_shadow(
     code, out = _invoke("doctor", "--config", str(_config(tmp_path / "shadow")))
     assert code == 0, out
     assert f"warning: fix: github: missing env var {FORK_TOKEN}" in out
+
+
+def test_run_stages_notice_when_only_fix_stages_and_the_lane_is_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    off = _config(tmp_path / "off", enabled=False)
+    _patch_build(monkeypatch)
+    code, out = _invoke("run", "--config", str(off), "--once", "--stages", "fix_build,fix_pr")
+    assert code == 0, out
+    assert "notice: lanes.fix is off: this process runs no fix job" in out
+
+    code, out = _invoke("run", "--config", str(off), "--once", "--stages", "triage,fix_build")
+    assert code == 0, out
+    assert "notice:" not in out  # it has triage to work
+
+    on = _config(tmp_path / "on")
+    code, out = _invoke("run", "--config", str(on), "--once", "--stages", "fix_build,fix_pr")
+    assert code == 0, out
+    assert "notice:" not in out
+
+
+def test_doctor_fix_warns_when_only_investigate_has_its_own_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _patch_sdk(monkeypatch)
+    _patch_runner(monkeypatch, StubRunner())
+    cfg = _config(tmp_path)
+    text = cfg.read_text().replace(
+        "  investigate:\n    enabled: true\n",
+        "  investigate:\n    enabled: true\n    api_key: env:FL_TEST_INVESTIGATE_KEY\n",
+    )
+    cfg.write_text(text)
+    env = {"FL_TEST_INVESTIGATE_KEY": "inv-key"}
+    code, out = _invoke("doctor", "--config", str(cfg), "--offline", **env)
+    assert code == 0, out
+    assert (
+        "warning: fix: lanes.investigate.api_key is set but lanes.fix.api_key is not: the fix"
+        " lane uses ANTHROPIC_API_KEY, which may belong to another organization"
+        " (set lanes.fix.api_key)"
+    ) in out
+
+    cfg.write_text(
+        text.replace("    approvers: [maya]\n", "    approvers: [maya]\n    api_key: env:FL_FIX\n")
+    )
+    code, out = _invoke("doctor", "--config", str(cfg), "--offline", FL_FIX="fix-key", **env)
+    assert code == 0, out
+    assert "lanes.fix.api_key is not" not in out

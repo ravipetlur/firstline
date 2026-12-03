@@ -28,11 +28,15 @@ writes dedupe in the outbox and the enqueue happens exactly once. An investigate
 ack and, after a DONE run whose stored finding `FixSpecJob.wants`, the enqueue of the
 `fix_spec` job commit the same way. A `fix_spec` job runs `FixSpecJob.run`; `fix_build` runs
 `FixBuildJob.run` and `fix_pr` `FixBuildJob.run_pr`. Those two re-fetch and redact the case but
-skip the revision check: a ticket edit after an approval does not cancel the build or its PR;
-a case that can no longer be redacted safely fails an approved spec (`redaction`), so the
-ticket is not left blocked. A `fix_spec` job whose lane is off (or not wired) is acked as
-SKIPPED; `fix_build` and `fix_pr` jobs are then not claimed at all: they wait for the lane, as
-an approval acked away would leave its spec blocking the ticket for good.
+skip the revision check: a ticket edit after an approval does not cancel the build or its PR.
+An approved build is never dropped:
+- a case that can no longer be redacted safely fails the approved spec (`redaction`), in the
+  same transaction as the job's ack, so the ticket is not left blocked;
+- a source outage while re-fetching the case (a retryable error naming no time) defers the
+  job SOURCE_RETRY on, without using an attempt;
+- with the lane off (or not wired) `fix_build` and `fix_pr` jobs are not claimed: they wait for
+  the lane; one claimed all the same is deferred LANE_OFF_RETRY on, never acked away.
+A `fix_spec` job whose lane is off (or not wired) is acked as SKIPPED.
 
 Every claim passes the stages' concurrency caps (`investigate`, `fix_spec` and `fix_build` from
 their lanes' `max_concurrent`, `fix_pr` one at a time) and, when the worker was given
@@ -44,7 +48,8 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from datetime import timedelta
+from collections.abc import Callable
+from datetime import datetime, timedelta
 from typing import Any
 
 from pydantic import BaseModel, ValidationError
@@ -52,6 +57,7 @@ from pydantic import BaseModel, ValidationError
 from firstline.actions.models import ActionProposal
 from firstline.actions.writeback import Writeback, WriteOutcome
 from firstline.case import Case, case_revision
+from firstline.clock import utcnow
 from firstline.config import FixConfig, InvestigateConfig
 from firstline.connectors.base import PermanentError, RetryableError, TicketReader
 from firstline.engine.fix_build_job import BUILD_STAGE as FIX_BUILD
@@ -85,6 +91,10 @@ STALE_RESERVATION_AGE = timedelta(hours=1)
 TRIAGE = "triage"
 # Every job stage, in pipeline order (`firstline run --stages` takes these names).
 STAGES: tuple[str, ...] = (TRIAGE, INVESTIGATE, FIX_SPEC, FIX_BUILD, FIX_PR)
+FIX_STAGES: frozenset[str] = frozenset({FIX_SPEC, FIX_BUILD, FIX_PR})
+# How long an approved build or PR job waits when it cannot run now (it is never dropped).
+SOURCE_RETRY = timedelta(minutes=5)  # the ticket source did not answer
+LANE_OFF_RETRY = timedelta(hours=1)  # the fix lane is off
 SNAPSHOT_TITLE_CHARS = 200
 SNAPSHOT_EXCERPT_CHARS = 600
 
@@ -144,6 +154,7 @@ class Worker:
         fix_build: FixBuildJob | None = None,
         fixes: FixStore | None = None,
         stages: frozenset[str] | None = None,
+        clock: Callable[[], datetime] = utcnow,
     ) -> None:
         """`fix_spec` and `fix_build` run the fix lane's stages (`fix_build` serves `fix_pr`
         too); `fixes` (on `conn`) expires pending specs. `stages`: claim only jobs of these
@@ -172,6 +183,7 @@ class Worker:
         self._fix_spec = fix_spec
         self._fix_build = fix_build
         self._fixes = fixes
+        self._clock = clock
         claimable = set(STAGES if stages is None else stages)
         if fix_build is None or not fix_build.cfg.enabled:
             claimable -= {FIX_BUILD, FIX_PR}  # they wait for the lane (an approval is kept)
@@ -288,7 +300,7 @@ class Worker:
         if job.stage == INVESTIGATE:
             self._process_investigate(job)
             return
-        if job.stage in (FIX_SPEC, FIX_BUILD, FIX_PR):
+        if job.stage in FIX_STAGES:
             self._process_fix(job)
             return
         if job.stage != TRIAGE:
@@ -390,6 +402,18 @@ class Worker:
                 job.id,
                 type(exc).__name__,
             )
+            try:
+                self._audit(
+                    "fix.candidate_check_failed",
+                    {
+                        "source": job.source,
+                        "key": job.key,
+                        "job_id": job.id,
+                        "error": type(exc).__name__,  # never the message: it may carry text
+                    },
+                )
+            except Exception as audit_exc:
+                log.warning("job %s: could not audit it (%s)", job.id, type(audit_exc).__name__)
             return False
 
     def _process_fix(self, job: Job) -> None:
@@ -404,15 +428,26 @@ class Worker:
             case, redactor, _ = prepared
             spec.run(job, case, redactor)
         else:
-            if build is None or not build.cfg.enabled:  # not claimed then; kept as a backstop
-                self._skip_disabled(job)
-                return
+            if build is None or not build.cfg.enabled:
+                # Not claimed while the lane is off; a backstop that keeps the approval.
+                raise RetryableError("the fix lane is off", retry_at=self._clock() + LANE_OFF_RETRY)
+
             # Owner decision 9: a ticket edit after the approval does not cancel the build
-            # or its PR; the case is still fetched and redacted as it is now.
-            prepared = self._prepare(job, check_revision=False)
-            if prepared is None:  # the case cannot be redacted safely any more
-                if job.stage == FIX_BUILD:
-                    self._fail_approved_spec(job, "redaction")
+            # or its PR; the case is still fetched and redacted as it is now. A case that can
+            # no longer be redacted fails an approved spec, with the ack.
+            def refused() -> None:
+                self._fail_approved_spec(job, "redaction")
+
+            try:
+                prepared = self._prepare(
+                    job, check_revision=False, refused=refused if job.stage == FIX_BUILD else None
+                )
+            except RetryableError as exc:
+                if exc.retry_at is not None:
+                    raise
+                # A source outage must not use up an approved build's attempts.
+                raise RetryableError(str(exc), retry_at=self._clock() + SOURCE_RETRY) from exc
+            if prepared is None:
                 return
             case, redactor, _ = prepared
             if job.stage == FIX_BUILD:
@@ -422,23 +457,32 @@ class Worker:
         self._queue.ack(job)
 
     def _fail_approved_spec(self, job: Job, reason: str) -> None:
-        """Fail the job's spec if it is still approved: its build can never run, and an
-        approved spec blocks a new one for the ticket."""
+        """Fail the job's spec if it is still approved, and audit it: its build can never
+        run, and an approved spec blocks a new one for the ticket. Runs inside the caller's
+        transaction on `conn` (the FixStore's connection)."""
         fixes = self._fixes
         row = fixes.for_revision(job.source, job.key, job.revision) if fixes else None
-        if fixes is not None and row is not None:
-            fixes.transition(
-                row.id, FixStatus.FAILED, expect={FixStatus.APPROVED}, reasons=[reason]
-            )
+        if fixes is None or row is None:
+            return
+        if fixes.transition(
+            row.id, FixStatus.FAILED, expect={FixStatus.APPROVED}, reasons=[reason]
+        ):
+            self._audit("fix.failed", {"spec_id": row.id, "reason": reason, "job_id": job.id})
 
     def _prepare(
-        self, job: Job, *, check_revision: bool = True
+        self,
+        job: Job,
+        *,
+        check_revision: bool = True,
+        refused: Callable[[], None] | None = None,
     ) -> tuple[Case, Redactor, Case] | None:
         """Re-fetch the case, re-check its revision (unless `check_revision` is False) and
         redact it (shared by every stage).
 
         Returns (case, redactor, redacted), or None when the job was finished here: superseded
-        by a newer revision, or refused because the case cannot be redacted safely.
+        by a newer revision, or refused because the case cannot be redacted safely. On a
+        refusal, `refused` runs in the same transaction as the job's ack (only if the ack
+        held).
         """
         reader = self._readers.get(job.source)
         if reader is None:
@@ -467,7 +511,9 @@ class Worker:
                 "engine.redaction_refused",
                 {"source": job.source, "key": job.key, "job_id": job.id, "run_id": rid},
             )
-            self._queue.ack(job)
+            with transaction(self._conn):
+                if self._queue.ack(job) and refused is not None:
+                    refused()
             return None
         self._active[case.key] = redactor
         return case, redactor, redacted

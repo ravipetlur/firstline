@@ -42,9 +42,10 @@ the agent was called is never retried. `fix_pr` jobs (an approver's "Open draft 
 11. The spec moves `building -> built` (with this run as `build_run_id`), then `draft_pr` is
     proposed (stage `fix_build`). A permanent not-sent error fails the spec. A retryable one,
     the daily PR cap or a stale fence keeps the paid-for build: the revision's `fix_pr` job
-    is queued to open it later (the next UTC day for the cap, a few minutes otherwise). A
-    refusal that left the spec unlinked to a `draft_pr` row fails it (`draft PR <outcome>`).
-    Any other error leaves it `built` (the request may have reached the host).
+    is queued to open it later (the next UTC day for the cap, the error's `retry_at` when it
+    names one, a few minutes otherwise). A refusal that left the spec unlinked to a
+    `draft_pr` row fails it (`draft PR <outcome>`). Any other error leaves it `built` (the
+    request may have reached the host).
 
 `run_pr`: the spec must be `built` with an `outbox_id` (else SKIPPED, `not_built`). That
 outbox row's proposal is resubmitted as is, with this run's id, stage `fix_pr` and
@@ -647,11 +648,12 @@ class FixBuildJob:
         retry_at: datetime | None = None
         try:
             outcome = hooks.submit(proposal, job)
-        except RetryableError:
-            # Not sent, for a passing reason (rate limit, host down): keep the paid-for build
-            # and open the PR from a fix_pr job shortly.
+        except RetryableError as exc:
+            # Not sent, for a passing reason (rate limit, host down, a token not set yet): keep
+            # the paid-for build and open the PR from a fix_pr job when the error says, or
+            # shortly.
             out["outcomes"] = ["error"]
-            retry_at = self._clock() + PR_RETRY
+            retry_at = exc.retry_at or self._clock() + PR_RETRY
         except PermanentError as exc:
             # Not sent and never will be: free the ticket. Any other error may mean the PR
             # exists, so the spec stays built.

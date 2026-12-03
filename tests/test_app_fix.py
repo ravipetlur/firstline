@@ -185,10 +185,14 @@ def test_build_app_wires_fix_parts(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 def test_lazy_code_host_without_its_token_sends_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A PR that leaves shadow builds the real host then: a token that does not resolve is
-    a failure before anything was sent, never an uncertain write."""
+    """A PR that leaves shadow builds the real host then. A token that does not resolve sent
+    nothing and is retryable: the built change waits (30 minutes on) for the token and a
+    restart, rather than failing a paid-for, approved build."""
+    from datetime import timedelta
+
     from firstline.agents.fake import FakeCodeAgent
-    from firstline.connectors.base import PermanentError
+    from firstline.clock import utcnow
+    from firstline.connectors.base import RetryableError
     from firstline.ports.codehost import NotSentError
 
     monkeypatch.delenv(FORK_TOKEN, raising=False)
@@ -203,11 +207,16 @@ def test_lazy_code_host_without_its_token_sends_nothing(
     try:
         host = app.writeback._code_host
         assert host is not None
-        with pytest.raises(PermanentError, match=FORK_TOKEN):
+        before = utcnow()
+        with pytest.raises(RetryableError, match=FORK_TOKEN) as found:
             host.find_pr(_draft())
-        with pytest.raises(NotSentError, match=FORK_TOKEN) as exc:
+        after = utcnow()
+        retry_at = found.value.retry_at
+        assert retry_at is not None
+        assert before + timedelta(minutes=30) <= retry_at <= after + timedelta(minutes=30)
+        with pytest.raises(NotSentError, match=FORK_TOKEN) as opened:
             host.open_draft_pr(_draft())
-        assert exc.value.retryable is False
+        assert opened.value.retryable is True
     finally:
         app.close()
 

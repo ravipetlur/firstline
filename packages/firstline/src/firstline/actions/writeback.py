@@ -14,7 +14,7 @@ import json
 import logging
 import sqlite3
 from collections.abc import Callable, Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 
 from firstline.actions.models import ActionProposal
@@ -94,18 +94,27 @@ def _short(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {str(exc)[:200]}"
 
 
+# How long a draft PR waits when its code host cannot be built (a token that does not
+# resolve): setting the token needs a restart, so there is no point trying sooner.
+CODE_HOST_RETRY = timedelta(minutes=30)
+
+
 class LazyCodeHost:
     """A `CodeHostWriter` that builds the real host on its first call.
 
     The host resolves its tokens when it is built, so a deployment whose `draft_pr` never
     leaves `shadow` never needs them. A host that cannot be built (a token that does not
-    resolve) sent nothing: `find_pr` raises `PermanentError` and `open_draft_pr` a non-retryable
-    `NotSentError`, as for any other failure before a request. A failed build is tried again
-    on the next call; a built host is kept.
+    resolve) sent nothing and may be fixed by the operator: `find_pr` raises `RetryableError`
+    with `retry_at` CODE_HOST_RETRY from now and `open_draft_pr` a retryable `NotSentError`,
+    so an approved, built change waits for the token instead of failing. A failed build is
+    tried again on the next call; a built host is kept.
     """
 
-    def __init__(self, build: Callable[[], CodeHostWriter]) -> None:
+    def __init__(
+        self, build: Callable[[], CodeHostWriter], *, clock: Callable[[], datetime] = utcnow
+    ) -> None:
         self._build = build
+        self._clock = clock
         self._host: CodeHostWriter | None = None
 
     def _get(self) -> CodeHostWriter:
@@ -117,14 +126,16 @@ class LazyCodeHost:
         try:
             host = self._get()
         except ConfigError as exc:
-            raise PermanentError(f"code host not configured: {exc}") from None
+            raise RetryableError(
+                f"code host not configured: {exc}", retry_at=self._clock() + CODE_HOST_RETRY
+            ) from None
         return host.find_pr(draft)
 
     def open_draft_pr(self, draft: PullRequestDraft) -> OpenedPr:
         try:
             host = self._get()
         except ConfigError as exc:
-            raise NotSentError(f"code host not configured: {exc}", retryable=False) from None
+            raise NotSentError(f"code host not configured: {exc}", retryable=True) from None
         return host.open_draft_pr(draft)
 
 
