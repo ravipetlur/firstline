@@ -11,6 +11,11 @@ read-only tools of `AgentTools`), `SPEC_PROFILE` (the same object: drafting a fi
 read-only and uses the same tools) and `BUILD_PROFILE` (the four tools of `FixTools`:
 `edit_file`, `create_file`, `run_tests`, `view_diff`). The root is the snapshot root, or the
 scratch root for a build; "snapshot root" below means whichever root the guard was given.
+These name the MCP tools as the Claude SDK does (`mcp__firstline__kb_search`). Firstline's
+own loop offers the same tools by their bare names (`kb_search`), so its profiles
+(`LOCAL_INVESTIGATE_PROFILE`, `LOCAL_SPEC_PROFILE`, the same object, and
+`LOCAL_BUILD_PROFILE`) are derived from these by `bare_profile`, with every rule unchanged;
+under them a prefixed name is not in the allowlist.
 
 `pre` denies, in this order: every call once the run is aborted; a call when the checkpoint
 (run on the first call, every 5th call, and when 60 s have passed since the last check)
@@ -228,6 +233,33 @@ BUILD_PROFILE = ToolProfile(
     write_paths=frozenset({_EDIT_FILE, _CREATE_FILE}),
 )
 ALLOWED_MCP = frozenset(INVESTIGATE_PROFILE.mcp_args)
+
+_MCP_PREFIX = "mcp__firstline__"  # how the Claude SDK names our in-process MCP tools
+
+
+def bare_profile(profile: ToolProfile, *, name: str) -> ToolProfile:
+    """`profile` with `mcp__firstline__` dropped from every table: the names Firstline's own loop
+    offers the model (the ones the released prompts use). Every name must carry the prefix,
+    so deriving twice fails instead of passing a profile through unchanged."""
+
+    def bare(tool: str) -> str:
+        if not tool.startswith(_MCP_PREFIX):
+            raise ValueError(f"{tool!r} does not start with {_MCP_PREFIX}")
+        return tool.removeprefix(_MCP_PREFIX)
+
+    return ToolProfile(
+        name=name,
+        mcp_args={bare(tool): args for tool, args in profile.mcp_args.items()},
+        name_args={bare(tool): fields for tool, fields in profile.name_args.items()},
+        relative_paths=frozenset(bare(tool) for tool in profile.relative_paths),
+        write_paths=frozenset(bare(tool) for tool in profile.write_paths),
+    )
+
+
+# Firstline's own loop: the same tables, by bare name. The SDK's tables are unchanged.
+LOCAL_INVESTIGATE_PROFILE = bare_profile(INVESTIGATE_PROFILE, name="local_investigate")
+LOCAL_SPEC_PROFILE = LOCAL_INVESTIGATE_PROFILE
+LOCAL_BUILD_PROFILE = bare_profile(BUILD_PROFILE, name="local_build")
 
 
 class ToolGuard:
