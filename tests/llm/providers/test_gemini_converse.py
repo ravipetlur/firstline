@@ -200,7 +200,7 @@ def test_answer_schema_inlines_refs_and_closes_objects(
     assert schema["properties"]["evidence"]["items"]["additionalProperties"] is False
 
 
-def test_missing_call_ids_generated_and_echoed(
+def test_missing_call_ids_generated_not_sent_back(
     gemini_mock: GeminiConverseMock, provider: GeminiProvider
 ) -> None:
     gemini_mock.respond_calls([("", "echo", {"text": "a"}), ("", "echo", {"text": "b"})], ids=False)
@@ -349,3 +349,36 @@ def test_nudge_follows_assistant_text(
     contents = gemini_mock.bodies()[1]["contents"]
     assert [c["role"] for c in contents] == ["user", "model", "user"]
     assert contents[-1]["parts"] == [{"text": NUDGE}]
+
+
+@pytest.mark.parametrize(
+    "candidate",
+    [
+        {"finishReason": "MALFORMED_FUNCTION_CALL"},
+        {"content": {"role": "model"}, "finishReason": "MAX_TOKENS"},
+        {"content": {"role": "model", "parts": []}, "finishReason": "MAX_TOKENS"},
+    ],
+)
+def test_empty_model_turn_skipped_and_user_turns_merged(
+    gemini_mock: GeminiConverseMock, provider: GeminiProvider, candidate: dict[str, Any]
+) -> None:
+    gemini_mock.serve({"candidates": [candidate], "usageMetadata": _usage_json(USAGE)})
+    first = provider.converse(make_converse_request())
+    assert first.turn.tool_calls == ()
+    gemini_mock.respond_text("done", "end_turn")
+    provider.converse(make_converse_request(turns=(UserTurn(PROMPT), first.turn, UserTurn(NUDGE))))
+    assert gemini_mock.bodies()[1]["contents"] == [
+        {"role": "user", "parts": [{"text": PROMPT}, {"text": NUDGE}]}
+    ]
+
+
+def test_empty_foreign_turn_skipped(
+    gemini_mock: GeminiConverseMock, provider: GeminiProvider
+) -> None:
+    gemini_mock.respond_text("done", "end_turn")
+    provider.converse(
+        make_converse_request(turns=(UserTurn(PROMPT), AssistantTurn("", ()), UserTurn(NUDGE)))
+    )
+    assert gemini_mock.bodies()[0]["contents"] == [
+        {"role": "user", "parts": [{"text": PROMPT}, {"text": NUDGE}]}
+    ]

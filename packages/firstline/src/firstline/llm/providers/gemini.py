@@ -59,7 +59,7 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Sequence
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from google import genai
 from google.genai import errors, types
@@ -201,25 +201,37 @@ def _call_ids(content: types.Content) -> set[str]:
     }
 
 
+def _add_user(out: list[Any], content: dict[str, Any]) -> None:
+    """Append a user content, merging into a user content just before it (roles alternate)."""
+    last: Any = out[-1] if out else None
+    if isinstance(last, dict) and cast("dict[str, Any]", last).get("role") == "user":
+        cast("list[Any]", cast("dict[str, Any]", last)["parts"]).extend(content["parts"])
+    else:
+        out.append(content)
+
+
 def _contents_for(turns: Sequence[Turn]) -> list[Any]:
     out: list[Any] = []
     native: set[str] = set()  # call ids the vendor made (the rest are ours: never sent back)
     for turn in turns:
         if isinstance(turn, UserTurn):
-            out.append({"role": "user", "parts": [{"text": turn.text}]})
+            _add_user(out, {"role": "user", "parts": [{"text": turn.text}]})
         elif isinstance(turn, AssistantTurn):
             if isinstance(turn.state, types.Content):
                 native = _call_ids(turn.state)
-                out.append(turn.state)
+                # The API rejects a content without parts: an empty turn is left out.
+                if turn.state.parts:
+                    out.append(turn.state)
                 continue
             native = set()
             parts: list[dict[str, Any]] = [{"text": turn.text}] if turn.text else []
             for call in turn.tool_calls:
                 args = dict(call.arguments) if call.arguments is not None else {}
                 parts.append({"function_call": {"name": call.name, "args": args}})
-            out.append({"role": "model", "parts": parts})
+            if parts:
+                out.append({"role": "model", "parts": parts})
         else:
-            out.append(_results(turn, native))
+            _add_user(out, _results(turn, native))
     return out
 
 
