@@ -2,6 +2,7 @@ import json
 from typing import Any
 
 import httpx
+import httpx2
 import openai
 import pytest
 import respx
@@ -614,14 +615,50 @@ def test_compat_structured_param_decides(
     assert "store" in second  # a structured param naming something else wins over the prose
 
 
-def test_compat_body_without_error_wrapper_is_read(
-    compat: tuple[OpenAIProvider, OpenAIConverseMock],
-) -> None:
-    provider, mock = compat
-    bare = httpx.Response(400, json={"message": "Unknown parameter: 'include'."})
-    mock.route.mock(side_effect=[bare, _ok()])
-    provider.converse(make_converse_request())
-    assert "include" not in mock.bodies()[1]
+def _status_error(message: str, body: Any) -> openai.BadRequestError:
+    request = httpx2.Request("POST", INTERNAL_URL)
+    response = httpx2.Response(400, request=request)
+    return openai.BadRequestError(message, response=response, body=body)
+
+
+def test_compat_body_text_is_read_not_the_generic_message() -> None:
+    from firstline.llm.providers.openai import _rejected_field  # pyright: ignore
+
+    sent = ["store", "include", "reasoning"]
+    for body in (
+        {"message": "Unknown parameter: 'include'."},
+        {"detail": "Unknown parameter: 'include'."},
+        {"error": {"message": "Unknown parameter: 'include'."}},
+    ):
+        assert _rejected_field(_status_error("Bad request", body), sent) == "include"
+    assert _rejected_field(_status_error("Bad request", {"code": 7}), sent) is None
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Invalid schema for function 'get_order': In context=('properties', 'store'), "
+        "'patternProperties' is not permitted.",
+        "Unknown parameter: 'tools'. Supported parameters are 'model', 'input', 'store', "
+        "'reasoning'.",
+        "Unknown item 'rs_1': items are not stored when 'store' is false.",
+        "Unsupported input item type: 'reasoning'.",
+        "Failed to extract 'reasoning' summary",
+    ],
+)
+def test_compat_rejection_must_sit_beside_the_field(message: str) -> None:
+    from firstline.llm.providers.openai import _rejected_field  # pyright: ignore
+
+    exc = _status_error(message, {"error": {"message": message}})
+    assert _rejected_field(exc, ["store", "include", "reasoning"]) is None
+
+
+def test_compat_not_persisted_beats_a_structured_param() -> None:
+    from firstline.llm.providers.openai import _rejected_field  # pyright: ignore
+
+    message = "Items are not persisted when `store` is set to false."
+    exc = _status_error(message, {"error": {"message": message, "param": "store"}})
+    assert _rejected_field(exc, ["store", "include", "reasoning"]) is None
 
 
 def test_dropping_store_warns_once_with_fixed_text(

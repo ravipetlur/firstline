@@ -12,7 +12,7 @@ The client is built with `max_retries=0` and an explicit timeout; the engine own
 `base_url`, a 400 that rejects `store`, `include` or `reasoning` drops that one field and retries,
 remembered per instance and shared by `complete` and `converse`; each field is dropped at most
 once. A structured error `param` decides when the 400 has one; otherwise (compat servers have no
-stable error code) the field must be named as a quoted parameter next to a rejection word (a bare
+stable error code) the rejection phrase must sit directly beside the quoted field (a bare
 word or a "not persisted" message never counts), `include` before `store` before `reasoning`.
 Dropping `store` logs one fixed warning per
 instance. The text is used to match and never surfaced. Compat only.
@@ -110,9 +110,11 @@ _Stop = Literal["tool_use", "end_turn", "max_tokens", "other"]
 # A compat server that rejects one of these fields loses it for good (see `_post`). `include` is
 # first: its error text can quote `reasoning.encrypted_content`.
 _DROPPABLE = ("include", "store", "reasoning")
-_REJECTION = re.compile(
-    r"unsupported|unknown|unrecognized|not supported|extra|not permitted|not allowed", re.I
+_NOT_KEPT = re.compile(r"persist|stored", re.I)  # the stateless-mode complaint, not a rejection
+_PHRASE = (
+    r"(?:unsupported|unknown|unrecognized|unexpected|extra)\s+(?:parameter|argument|field|name|key)"
 )
+_SUFFIX = r"(?:is\s+|are\s+)?(?:not\s+(?:supported|permitted|allowed)|unsupported)"
 _log = logging.getLogger(__name__)
 
 
@@ -140,21 +142,27 @@ def _rejected_field(exc: openai.APIStatusError, sent: Sequence[str]) -> str | No
     """The droppable field this 400 rejects, or None.
 
     The structured `param` decides when the server gives one (a prefix match, so
-    `reasoning.effort` is `reasoning`). Otherwise the message must name the field as a quoted
-    token next to a rejection word; a bare word (`include`, `store`) in prose never counts, and
-    "not persisted" is the stateless-mode complaint about a stored item, not a rejection of
-    `store`. The text is only matched, never surfaced.
+    `reasoning.effort` is `reasoning`). Otherwise the message must put a rejection phrase
+    directly beside the quoted field ("Unsupported parameter: 'store'", "'store' is not
+    supported"); a bare word or a field quoted elsewhere in the message never counts. A message
+    about items not being persisted or stored (the stateless-mode complaint) is checked first and
+    never drops anything. The text is only matched, never surfaced.
     """
+    text = _error_message(exc)
+    if _NOT_KEPT.search(text):
+        return None
     param: Any = exc.param or _error_object(exc).get("param")
     if isinstance(param, str) and param:
         return next(
             (f for f in _DROPPABLE if f in sent and re.split(r"[.\[]", param)[0] == f), None
         )
-    text = _error_message(exc)
-    if not _REJECTION.search(text) or re.search(r"persist", text, re.I):
-        return None
     for field in _DROPPABLE:
-        if field in sent and re.search(rf"""['"`]{field}(?:[.\[][^'"`]*)?['"`]""", text, re.I):
+        if field not in sent:
+            continue
+        token = rf"""['"`]{field}(?:[.\[][^'"`]*)?['"`]"""
+        before = rf"\b{_PHRASE}s?\s*:?\s*{token}"
+        after = rf"{token}\s+{_SUFFIX}\b"
+        if re.search(before, text, re.I) or re.search(after, text, re.I):
             return field
     return None
 
