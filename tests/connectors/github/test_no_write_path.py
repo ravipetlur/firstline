@@ -66,7 +66,9 @@ def _callee_name(func: ast.expr) -> str:
 
 
 def _sources() -> list[Path]:
-    files = sorted(GITHUB_SRC.rglob("*.py"))
+    # code.py is the fix lane's code host (a writer by design, see WRITE_CLIENT_ALLOWED in
+    # test_write_path_enforcement.py); everything else here stays read-only.
+    files = sorted(p for p in GITHUB_SRC.rglob("*.py") if p.name != "code.py")
     assert len(files) >= 2
     return files
 
