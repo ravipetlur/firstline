@@ -77,12 +77,9 @@ def test_gather_evidence_ignores_unknown_kinds() -> None:
 def test_promotion_blocker_messages() -> None:
     bar = 0.9
     kind = ActionKind.INTERNAL_NOTE
-    draft = ActionKind.DRAFT_PR
     field = ActionKind.FIELD_SUGGESTION
-    assert (
-        promotion_blocker(draft, Mode.SUGGEST, Evidence(draft, 0, 0, bar))
-        == "Capped at shadow: draft_pr never goes above shadow."
-    )
+    draft = ActionKind.DRAFT_PR
+    assert promotion_blocker(draft, Mode.SUGGEST, Evidence(draft, 0, 0, bar)) is None
     assert (
         promotion_blocker(field, Mode.AUTO, Evidence(field, 99, 0, bar))
         == "Capped at suggest: field_suggestion never goes above suggest."

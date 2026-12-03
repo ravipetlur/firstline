@@ -71,9 +71,14 @@ def test_rows_on_replay_db(db: Path, cfg: FirstlineConfig, make_client: MakeClie
     assert note_auto is not None and "No reviews yet" in note_auto
     assert rows[0].blockers[Mode.SUGGEST] is None
     pr = next(r for r in rows if r.kind == ActionKind.DRAFT_PR)
-    assert pr.cap == Mode.SHADOW
-    pr_suggest = pr.blockers[Mode.SUGGEST]
-    assert pr_suggest is not None and "Capped at shadow" in pr_suggest
+    assert pr.cap is None
+    assert pr.blockers[Mode.SUGGEST] is None
+    pr_auto = pr.blockers[Mode.AUTO]
+    assert pr_auto is not None and "No reviews yet" in pr_auto
+    field = next(r for r in rows if r.kind == ActionKind.FIELD_SUGGESTION)
+    assert field.cap == Mode.SUGGEST
+    field_auto = field.blockers[Mode.AUTO]
+    assert field_auto is not None and "Capped at suggest" in field_auto
 
     page = make_client(db).get("/autonomy")
     assert page.status_code == 200
@@ -161,9 +166,9 @@ def test_investigation_note_row_and_gate(
 
 def test_caps_refused_server_side(db: Path, make_client: MakeClient, csrf: Csrf) -> None:
     client = make_client(db)
-    pr = _post(client, csrf, "draft_pr", "suggest")
+    pr = _post(client, csrf, "draft_pr", "auto")
     assert pr.status_code == 409
-    assert "Capped at shadow" in pr.text
+    assert "No reviews yet" in pr.text
     fields = _post(client, csrf, "field_suggestion", "auto")
     assert fields.status_code == 409
     assert "Capped at suggest" in fields.text
@@ -246,12 +251,12 @@ def test_mode_group_one_pressed_one_reason(db: Path, make_client: MakeClient) ->
         assert row.count('<form method="post" action="/autonomy/') == 4
         assert row.count('<input type="hidden" name="csrf" value="') == 4
         assert row.count('<p class="auto-why') <= 1
-    # draft_pr is capped at shadow: the reason shows once (not once per blocked button),
-    # and the disabled buttons still carry it as their title.
-    pr = _row_html(html, "draft_pr")
-    reason = "Capped at shadow: draft_pr never goes above shadow."
-    assert _text(pr).count(reason) == 1
-    assert pr.count(f'title="{reason}"') == 2
+    # field_suggestion is capped at suggest: the reason shows once (not once per blocked
+    # button), and the disabled button still carries it as its title.
+    row = _row_html(html, "field_suggestion")
+    reason = "Capped at suggest: field_suggestion never goes above suggest."
+    assert _text(row).count(reason) == 1
+    assert row.count(f'title="{reason}"') == 1
 
 
 def _why(row: str) -> str:
@@ -317,8 +322,8 @@ def test_ladder_draws_the_current_stage(db: Path, make_client: MakeClient) -> No
     html = make_client(db).get("/autonomy").text
     rungs = re.findall(r'<span class="(rung[^"]*)"', _row_html(html, "internal_note"))
     assert rungs == ["rung rung-suggest", "rung rung-suggest", "rung rung-suggest", "rung"]
-    rungs = re.findall(r'<span class="(rung[^"]*)"', _row_html(html, "draft_pr"))
-    assert rungs == ["rung rung-shadow", "rung rung-shadow", "rung capped", "rung capped"]
+    rungs = re.findall(r'<span class="(rung[^"]*)"', _row_html(html, "field_suggestion"))
+    assert rungs == ["rung rung-shadow", "rung rung-shadow", "rung", "rung capped"]
 
 
 def test_evidence_paragraph_has_no_stray_whitespace(db: Path, make_client: MakeClient) -> None:

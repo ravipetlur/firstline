@@ -50,7 +50,6 @@ class ActionKind(StrEnum):
 
 MODE_CAPS: dict[ActionKind, Mode] = {
     ActionKind.FIELD_SUGGESTION: Mode.SUGGEST,
-    ActionKind.DRAFT_PR: Mode.SHADOW,
 }
 
 

@@ -140,6 +140,10 @@ class JiraSourceConfig(_Model):
 GITHUB_REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}")
 
 
+# Reviewer and `ui.users` names. `firstline.ui.net` re-exports it (config cannot import the UI).
+REVIEWER_RE = re.compile(r"[A-Za-z0-9._-]{1,32}")
+
+
 class GitHubSourceConfig(_Model):
     type: Literal["github"] = "github"
     api_url: HttpUrl = HttpUrl("https://api.github.com")
@@ -226,10 +230,63 @@ class InvestigateConfig(_Model):
     slack_when: Literal["needs_engineering", "never"] = "needs_engineering"
 
 
+class FixContainerConfig(_Model):
+    runtime: Literal["docker", "podman"] = "docker"
+    memory: Annotated[str, Field(pattern=r"^[1-9][0-9]{0,5}[kmg]$")] = "2g"
+    cpus: Decimal = Field(default=Decimal(2), gt=0, le=64)
+    pids: int = Field(default=512, ge=16, le=65536)
+
+
+class FixGitHubConfig(_Model):
+    api_url: HttpUrl = HttpUrl("https://api.github.com")
+    web_url: HttpUrl = HttpUrl("https://github.com")
+    fork_token: SecretRef
+    pr_token: SecretRef | None = None
+
+    def pr_token_ref(self) -> SecretRef:
+        return self.pr_token if self.pr_token is not None else self.fork_token
+
+
+class FixConfig(_Model):
+    enabled: bool = False  # opt in
+    # The lane's own Anthropic key; same resolution rule as investigate's.
+    api_key: SecretRef | None = None
+    approvers: list[str] = []  # names in ui.users who may approve a spec
+    skip_labels: list[str] = ["firstline-no-fix"]
+    closed_statuses: list[str] = ["closed", "resolved", "done"]
+    model: str = "claude-opus-5-5"
+    effort: AgentEffort = "high"
+    max_usd_per_spec: Decimal = Field(default=Decimal(1), gt=0)
+    max_usd_per_build: Decimal = Field(default=Decimal(5), gt=0)
+    max_specs_per_day: int = Field(default=10, ge=0)
+    max_builds_per_day: int = Field(default=5, ge=0)
+    max_files: int = Field(default=10, ge=1)
+    max_changed_lines: int = Field(default=300, ge=1)
+    spec_ttl_days: int = Field(default=7, ge=1)
+    test_timeout_seconds: int = Field(default=300, ge=1)
+    max_test_runs: int = Field(default=5, ge=1)
+    max_test_output_chars: int = Field(default=20000, ge=1)
+    max_wall_seconds: int = Field(default=3600, ge=1)
+    max_turns: int = Field(default=60, ge=1)
+    max_tool_calls: int = Field(default=150, ge=1)
+    max_concurrent: int = Field(default=1, ge=1)
+    container: FixContainerConfig = FixContainerConfig()
+    github: FixGitHubConfig | None = None
+
+    @field_validator("approvers")
+    @classmethod
+    def _approver_names(cls, v: list[str]) -> list[str]:
+        for name in v:
+            if not REVIEWER_RE.fullmatch(name):
+                raise ValueError(f"approver {name!r} is not a valid user name")
+        return v
+
+
 class LanesConfig(_Model):
     triage: LaneToggle = LaneToggle()
     assist: LaneToggle = LaneToggle()
     investigate: InvestigateConfig = InvestigateConfig()
+    fix: FixConfig = FixConfig()
 
 
 class SafetyConfig(_Model):
@@ -288,6 +345,16 @@ class PromotionConfig(_Model):
 
 class UIConfig(_Model):
     auth_token: SecretRef | None = None
+    # Named approvers' login tokens: user name -> secret ref.
+    users: dict[str, SecretRef] = {}
+
+    @field_validator("users")
+    @classmethod
+    def _user_names(cls, v: dict[str, SecretRef]) -> dict[str, SecretRef]:
+        for name in v:
+            if not REVIEWER_RE.fullmatch(name):
+                raise ValueError(f"ui.users name {name!r} must match [A-Za-z0-9._-]{{1,32}}")
+        return v
 
 
 def _all_shadow() -> dict[ActionKind, Mode]:
@@ -495,6 +562,22 @@ class FirstlineConfig(_Model):
     def _empty_ui_section(cls, value: Any) -> Any:
         # `ui:` with every key commented out parses as None.
         return {} if value is None else value
+
+    @model_validator(mode="after")
+    def _fix_lane_prerequisites(self) -> Self:
+        fix = self.lanes.fix
+        if not fix.enabled:
+            return self
+        if not self.lanes.investigate.enabled:
+            raise ValueError("lanes.fix needs lanes.investigate.enabled")
+        if fix.github is None:
+            raise ValueError("lanes.fix needs lanes.fix.github")
+        if not fix.approvers:
+            raise ValueError("lanes.fix needs a non-empty lanes.fix.approvers")
+        for name in fix.approvers:
+            if name not in self.ui.users:
+                raise ValueError(f"lanes.fix approver {name!r} is not a key of ui.users")
+        return self
 
     @field_validator("autonomy")
     @classmethod

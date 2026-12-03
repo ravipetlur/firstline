@@ -5,7 +5,8 @@ from __future__ import annotations
 import ipaddress
 import re
 
-REVIEWER_RE = re.compile(r"[A-Za-z0-9._-]{1,32}")
+from firstline.config import REVIEWER_RE as REVIEWER_RE
+
 DEFAULT_REVIEWER = "reviewer"
 _NOT_REVIEWER_CHAR = re.compile(r"[^A-Za-z0-9._-]")
 _MAX_REVIEWER = 32
