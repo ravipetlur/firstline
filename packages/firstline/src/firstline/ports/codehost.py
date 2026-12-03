@@ -11,7 +11,7 @@ import difflib
 from collections.abc import Mapping, Sequence
 from typing import Literal, Protocol
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class NotSentError(Exception):
@@ -30,6 +30,9 @@ class _Model(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+_LINE_BREAKS = ("\n", "\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029")
+
+
 class Hunk(_Model):
     """Replace `old` (lines starting at 1-based `start` in the base) with `new`.
 
@@ -39,6 +42,14 @@ class Hunk(_Model):
     start: int = Field(ge=1)
     old: list[str]
     new: list[str]
+
+    @field_validator("old", "new")
+    @classmethod
+    def _single_lines(cls, lines: list[str]) -> list[str]:
+        for line in lines:
+            if any(c in line for c in _LINE_BREAKS):
+                raise ValueError("a line may not contain a line separator")
+        return lines
 
 
 class FileChange(_Model):

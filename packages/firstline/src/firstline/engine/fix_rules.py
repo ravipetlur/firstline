@@ -96,6 +96,8 @@ def text_refusal(text: str, originals: frozenset[str]) -> str | None:
         return f"contains {found[0][2].lower()}-like data"
     result = scrub(text, originals=originals, allowed_hosts=frozenset())
     for violation in result.violations:
+        if violation.startswith("leak:"):
+            return "contains a redacted original value"
         if violation.startswith("pii:"):
             return f"contains {violation[4:].lower()}-like data"
     return None
@@ -111,12 +113,18 @@ def hunks(base: Sequence[str], new: Sequence[str]) -> list[Hunk]:
     ]
 
 
+def _prefixes(path: str) -> list[str]:
+    parts = path.split("/")
+    return ["/".join(parts[:i]) for i in range(1, len(parts))]
+
+
 def _check_file(
     f: FileChange,
     *,
     protected: Callable[[str, int], bool],
     rules: PathRules,
     real_folded: frozenset[str],
+    real_dirs: frozenset[str],
     originals: frozenset[str],
 ) -> list[str]:
     reasons: list[str] = []
@@ -127,8 +135,16 @@ def _check_file(
     if not f.hunks:
         return [f"{f.path}: no changes"]
     if f.action == "create":
-        if f.path.casefold() in real_folded:
+        folded = f.path.casefold()
+        if folded in real_folded:
             reasons.append(f"{f.path}: file already exists in the repo")
+        elif folded in real_dirs:
+            reasons.append(f"{f.path}: path is a directory in the repo")
+        elif any(p in real_folded for p in _prefixes(folded)):
+            reasons.append(f"{f.path}: a parent of this path is a file in the repo")
+        why = text_refusal(f.path, originals)
+        if why:
+            reasons.append(f"{f.path}: path {why}")
         if len(f.hunks) != 1 or f.hunks[0].start != 1 or f.hunks[0].old:
             reasons.append(f"{f.path}: a new file must be one insert at line 1")
     else:
@@ -173,6 +189,7 @@ def check_change(
     if lines > max_changed_lines:
         reasons.append(f"change touches {lines} lines; the limit is {max_changed_lines}")
     real_folded = frozenset(p.casefold() for p in real_paths)
+    real_dirs = frozenset(d for p in real_folded for d in _prefixes(p))
     seen: set[str] = set()
     for f in change.files:
         if f.path in seen:
@@ -181,7 +198,12 @@ def check_change(
         seen.add(f.path)
         reasons.extend(
             _check_file(
-                f, protected=protected, rules=rules, real_folded=real_folded, originals=originals
+                f,
+                protected=protected,
+                rules=rules,
+                real_folded=real_folded,
+                real_dirs=real_dirs,
+                originals=originals,
             )
         )
     return reasons

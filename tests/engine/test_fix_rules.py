@@ -201,3 +201,36 @@ def test_slug_and_branch_name() -> None:
     assert slug("x" * 100) == "x" * 40
     assert slug("!!!") == "ticket"
     assert branch_name("SUP-5", "0123456789ab") == "firstline/sup-5-01234567"
+
+
+def test_text_refusal_rewritten_originals() -> None:
+    assert text_refusal("p = '4155550132'", frozenset({"415-555-0132"})) is not None
+    assert text_refusal("v = 'Hunter​2Original'", frozenset({"Hunter2Original"})) is not None
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "src/jane.doe@acme.example.py",
+        "src/<EMAIL_ab12cd>.py",
+        f"src/{AWS_KEY}.py",
+        "src/Hunter2Original.py",
+        "src/10.20.30.40.py",
+    ],
+)
+def test_check_change_create_path_text_refused(path: str) -> None:
+    new = FileChange(path=path, action="create", hunks=[Hunk(start=1, old=[], new=["x"])])
+    reasons = _check(_chg(new), originals=frozenset({"Hunter2Original"}))
+    assert any("path" in r for r in reasons)
+    assert all("jane.doe" not in r.split(": path ", 1)[-1] for r in reasons)
+
+
+def test_check_change_create_over_directory_or_under_file() -> None:
+    new = lambda p: FileChange(  # noqa: E731
+        path=p, action="create", hunks=[Hunk(start=1, old=[], new=["x"])]
+    )
+    real = frozenset({"vendor/lib/x.go", "data/blob.bin"})
+    assert _check(_chg(new("vendor")), real_paths=real)
+    assert _check(_chg(new("Vendor/lib")), real_paths=real)
+    assert _check(_chg(new("data/blob.bin/x.py")), real_paths=real)
+    assert _check(_chg(new("vendor/other.go")), real_paths=real) == []

@@ -87,3 +87,13 @@ def test_draft_title_max_72() -> None:
     PullRequestDraft(title="t" * 72, **kwargs)  # type: ignore[arg-type]
     with pytest.raises(ValidationError):
         PullRequestDraft(title="t" * 73, **kwargs)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "sep", ["\n", "\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", " ", " "]
+)
+def test_hunk_items_reject_line_separators(sep: str) -> None:
+    with pytest.raises(ValidationError):
+        Hunk(start=1, old=[f"a{sep}b"], new=[])
+    with pytest.raises(ValidationError):
+        Hunk(start=1, old=[], new=[f"a{sep}b"])
