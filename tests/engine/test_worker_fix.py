@@ -135,6 +135,7 @@ class FixWorkerEnv(InvEnv):
             cfg=self.fix_cfg,
             fixes=self.fixes,
             settings_conn=self.conn,
+            draft_pr_mode=self.draft_pr_mode,
             clock=self.clock,
         )
         return {

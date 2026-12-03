@@ -471,19 +471,18 @@ class Writeback:
 
     def _relink_fresh_suggestion(self, row_id: int, proposal: ActionProposal) -> None:
         """A resubmission left a fresh `suggested` row: point the built spec at it (the row an
-        approver clicks now, and the only one the inbox shows) unless its current row must
-        keep the link: one holding an approval (a new click there re-arms it), or one that
-        may have reached the host (`uncertain`, `posting`: only `find_pr` settles those)."""
+        approver clicks now, and the only one the inbox shows) unless its current row holds an
+        approval (a new click there re-arms it). A current row that may have reached the host
+        (`uncertain`, `posting`) is no reason to keep it: a click on the fresh row reaches the
+        host only through `_claim_posting`'s dedupe, then `find_pr` and `_resolve_unsettled`,
+        and `expire_built` leaves such a revision alone."""
         if self._fixes is None:
             return
         spec = self._fixes.for_revision(proposal.source, proposal.key, proposal.revision)
         if spec is None or spec.status is not FixStatus.BUILT:
             return
-        if spec.outbox_id is not None:
-            if self._fixes.pr_approver(spec.outbox_id) is not None:
-                return
-            if self._row_outcome(spec.outbox_id) in ("uncertain", "posting"):
-                return
+        if spec.outbox_id is not None and self._fixes.pr_approver(spec.outbox_id) is not None:
+            return
         if not self._fixes.set_outbox(spec.id, row_id):
             log.error("could not link fix spec %s to outbox row %s", spec.id, row_id)
 

@@ -15,8 +15,9 @@ rules (investigate keeps its own copy):
   cap (day and month caps still apply).
 - `refusal_retry`: when a refused run can next succeed: the kill switch KILL_SWITCH_RETRY on,
   doubling for each consecutive kill-switch deferral of the same job up to
-  KILL_SWITCH_MAX_RETRY; the daily cap and the day budget the next UTC day; the month budget
-  the next month.
+  KILL_SWITCH_MAX_RETRY (`kill_switch_retry`, which other waits with nothing to do but wait,
+  such as `draft_pr` in shadow for a `fix_pr` job, use under their own reason); the daily cap
+  and the day budget the next UTC day; the month budget the next month.
 - `export`: a snapshot of one repo; then the lease is extended again (never revived) and the
   kill switch re-read, so the agent starts with a full lease. A mirror that is not available
   is a retryable error (the agent never ran), here and in `real_paths`, deferred by
@@ -75,7 +76,6 @@ MIRROR_RETRY = timedelta(minutes=3)
 # to the cap (a switch left on for a day costs a run record an hour, not every five minutes).
 KILL_SWITCH_RETRY = timedelta(minutes=5)
 KILL_SWITCH_MAX_RETRY = timedelta(hours=1)
-_KILL_SWITCH_DEFERRED = "deferred: kill_switch"
 
 
 def next_utc_day(now: datetime) -> datetime:
@@ -220,9 +220,11 @@ class AgentStage:
             return next_utc_month(now)
         return next_utc_day(now)
 
-    def kill_switch_retry(self, job: Job, run_id: str) -> datetime:
+    def kill_switch_retry(self, job: Job, run_id: str, reason: str = "kill_switch") -> datetime:
         """KILL_SWITCH_RETRY from now, doubled for each run of this job just before this one
-        that was deferred by the kill switch too, capped at KILL_SWITCH_MAX_RETRY."""
+        that was deferred for the same `reason` too (the run's reason `deferred: <reason>`),
+        capped at KILL_SWITCH_MAX_RETRY."""
+        deferred = f"deferred: {reason}"
         rows = self._conn.execute(
             "SELECT status, output_json FROM runs WHERE job_id=? AND run_id != ?"
             " ORDER BY rowid DESC LIMIT 8",
@@ -231,10 +233,10 @@ class AgentStage:
         streak = 0
         for r in rows:
             try:
-                reason = json.loads(r["output_json"] or "{}").get("reason")
+                seen = json.loads(r["output_json"] or "{}").get("reason")
             except (ValueError, AttributeError):
-                reason = None
-            if r["status"] != RunStatus.SKIPPED.value or reason != _KILL_SWITCH_DEFERRED:
+                seen = None
+            if r["status"] != RunStatus.SKIPPED.value or seen != deferred:
                 break
             streak += 1
         wait = min(KILL_SWITCH_RETRY * (2**streak), KILL_SWITCH_MAX_RETRY)

@@ -584,6 +584,7 @@ class BuildEnv(FixEnv):
             cfg=self.cfg,
             fixes=self.fixes,
             settings_conn=self.conn,
+            draft_pr_mode=draft_pr_mode,
             clock=self.clock,
             config_kill_switch=config_kill_switch,
         )

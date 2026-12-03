@@ -53,8 +53,13 @@ the agent was called is never retried. `fix_pr` jobs (an approver's "Open draft 
     other error leaves it `built` (the request may have reached the host; Writeback asks the
     host on the next resubmission).
 
-`run_pr`: the spec must be `built` with an `outbox_id` (else SKIPPED, `not_built`). That
-outbox row's proposal is resubmitted as is, with this run's id, stage `fix_pr` and
+`run_pr`: the spec must be `built` with an `outbox_id` (else SKIPPED, `not_built`). While
+nothing may be written (either kill switch, or `draft_pr` off or in shadow, the settings
+override beating the configured mode) the job waits: a `RetryableError` with `retry_at`, five
+minutes on and doubling per consecutive wait of the job up to an hour (SKIPPED,
+`deferred: kill_switch` or `deferred: draft_pr_<mode>`). Shadowing it and acking would leave a
+change built in auto on its capped, error or uncertain row with nothing to click. Otherwise
+the spec's outbox row's proposal is resubmitted as is, with this run's id, stage `fix_pr` and
 `payload["suggested_outbox_id"]`; Writeback checks the approval itself. A mirror that no
 longer holds the base commit is `PermanentError("base commit not in mirror")` and the spec stays
 `built`. The daily PR cap defers the job to the next UTC day and a retryable not-sent error to
@@ -83,7 +88,7 @@ from pydantic import ValidationError
 from firstline import prompts
 from firstline.actions.models import ActionProposal
 from firstline.actions.writeback import WriteOutcome
-from firstline.autonomy import ActionKind
+from firstline.autonomy import ActionKind, Mode, effective_mode
 from firstline.case import RUN_MARKER_PREFIX, Case
 from firstline.clock import utcnow
 from firstline.config import FixConfig
@@ -123,7 +128,7 @@ from firstline.ports.code import RealCodeReader, RepoUnavailableError, SnapshotE
 from firstline.ports.codehost import Change, PullRequestDraft
 from firstline.ports.tests import TestRun, TestRunner
 from firstline.safety.redact import Redactor
-from firstline.store import Job, JobQueue, RunStatus, RunStore
+from firstline.store import Job, JobQueue, RunStatus, RunStore, SettingsStore
 from firstline.store.db import iso
 from firstline.store.fixes import FixSpecRow, FixStatus, FixStore
 
@@ -196,6 +201,7 @@ class FixBuildJob:
         cfg: FixConfig,
         fixes: FixStore,
         settings_conn: sqlite3.Connection,
+        draft_pr_mode: Mode,
         clock: Callable[[], datetime] = utcnow,
         config_kill_switch: bool = False,
         max_binary_bytes: int = DEFAULT_LIMITS.max_file_bytes,
@@ -204,7 +210,9 @@ class FixBuildJob:
         trees get real binary files up to `max_binary_bytes` (the reader's `max_file_bytes`).
         `repos` is the catalog by name (a fix repo has a `fix:` block; its tracked branch is
         the PR's base). `settings_conn` serves kill switch reads, overrun audit rows and the
-        read of a suggested `draft_pr` row. `config_kill_switch` is `safety.kill_switch`."""
+        read of a suggested `draft_pr` row. `draft_pr_mode` is the configured
+        `autonomy.draft_pr` (the settings override beats it, as Writeback reads it): a `fix_pr`
+        job waits while it is off or in shadow. `config_kill_switch` is `safety.kill_switch`."""
         self._queue = queue
         self._runs = runs
         self._agent = agent
@@ -215,6 +223,8 @@ class FixBuildJob:
         self._cfg = cfg
         self._fixes = fixes
         self._conn = settings_conn
+        self._settings = SettingsStore(settings_conn, clock=clock)
+        self._draft_pr_mode = draft_pr_mode
         self._clock = clock
         self._max_binary_bytes = max_binary_bytes
         prompt_sha = prompts.load(PROMPT_TAG).sha256  # ties ledger rows to the prompt
@@ -736,6 +746,18 @@ class FixBuildJob:
             return None
         return proposal if proposal.pr is not None else None
 
+    def _pr_wait(self) -> str | None:
+        """Why a `fix_pr` job cannot write now (either kill switch, or `draft_pr` off or in
+        shadow, the settings override beating the configured mode), else None."""
+        if self._pr_stage.kill_switch_on():
+            return "kill_switch"
+        mode = effective_mode(
+            ActionKind.DRAFT_PR,
+            self._settings.autonomy_mode(ActionKind.DRAFT_PR, self._draft_pr_mode),
+            kill_switch=False,
+        )
+        return f"draft_pr_{mode.value}" if mode in (Mode.OFF, Mode.SHADOW) else None
+
     def _resubmit(
         self, job: Job, redactor: Redactor, run_id: str, hooks: StageHooks, progress: Progress
     ) -> RunStatus:
@@ -745,6 +767,14 @@ class FixBuildJob:
             out["reason"] = "not_built"
             return RunStatus.SKIPPED
         out.update(spec_id=row.id, outbox_id=row.outbox_id)
+        wait = self._pr_wait()
+        if wait is not None:
+            # Nothing may be written now: wait, never shadow and ack the change away.
+            out["reason"] = wait
+            raise RetryableError(
+                f"{PR_STAGE} waits: {wait}",
+                retry_at=self._pr_stage.kill_switch_retry(job, run_id, reason=wait),
+            )
         stored = self._suggested(row.outbox_id, job)
         if stored is None or stored.pr is None:
             out["reason"] = "no_proposal"

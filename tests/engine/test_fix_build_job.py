@@ -1148,3 +1148,94 @@ def test_withdraw_refused_while_the_build_opens_its_pr(monkeypatch: pytest.Monke
     assert len(env.host.opened) == 1
     assert env.spec().status is FixStatus.OPENED
     assert env.fixes.blocking("fake", KEY) is not None
+
+
+# -- fix_pr waits while nothing may be written (it is deferred, never acked away) -----------
+
+
+def _mine(env: BuildEnv) -> list[tuple[str, str]]:
+    return [(r["stage"], r["outcome"]) for r in env.outbox_rows() if r["key"] == KEY]
+
+
+def test_fix_pr_waits_out_the_kill_switch_on_a_capped_change() -> None:
+    """Auto over the daily cap: the change waits for tomorrow's fix_pr job. The kill switch is
+    on when it runs: deferred (not shadowed and acked, which left the spec on its capped row
+    with nothing to click), and the PR opens once the switch is off."""
+    env = BuildEnv(draft_pr_mode=Mode.AUTO)
+    _three_prs_today(env)
+    assert env.work("fix_build") is None
+    assert _mine(env) == [("fix_build", "refused_cap")]
+    env.settings.set_kill_switch(True, actor="test")
+    env.clock.now = NEXT_DAY
+    exc = env.work("fix_pr")
+    assert isinstance(exc, RetryableError) and "kill_switch" in str(exc)
+    assert exc.retry_at == NEXT_DAY + timedelta(minutes=5)
+    row = env.job_row("fix_pr")
+    assert (row["state"], row["attempts"], row["not_before"]) == (
+        "queued",
+        0,
+        iso(NEXT_DAY + timedelta(minutes=5)),
+    )
+    _, status, out = env.lane_runs("fix_pr")[-1]
+    assert (status, out["reason"]) == ("skipped", "deferred: kill_switch")
+    assert _mine(env) == [("fix_build", "refused_cap")]  # nothing submitted, nothing shadowed
+    env.clock.now = NEXT_DAY + timedelta(minutes=5)
+    exc = env.work("fix_pr")  # still on: it backs off
+    assert isinstance(exc, RetryableError)
+    assert exc.retry_at == NEXT_DAY + timedelta(minutes=15)
+    env.settings.set_kill_switch(False, actor="test")
+    env.clock.now = NEXT_DAY + timedelta(minutes=15)
+    assert env.work("fix_pr") is None
+    assert len(env.host.opened) == 1
+    assert env.spec().status is FixStatus.OPENED
+
+
+def test_fix_pr_waits_out_the_kill_switch_then_find_pr_settles_an_uncertain_change() -> None:
+    from firstline.ports.codehost import OpenedPr
+
+    env = BuildEnv(draft_pr_mode=Mode.AUTO)
+    env.host.fail = RetryableError("github create pull request: status 502")  # maybe sent
+    assert env.work("fix_build") is None
+    assert _mine(env) == [("fix_build", "uncertain")]
+    env.host.fail = None
+    env.settings.set_kill_switch(True, actor="test")
+    env.clock.advance(120)  # the fix_pr job's time
+    exc = env.work("fix_pr")
+    assert isinstance(exc, RetryableError) and "kill_switch" in str(exc)
+    assert env.job_row("fix_pr")["state"] == "queued"
+    assert _mine(env) == [("fix_build", "uncertain")]
+    env.settings.set_kill_switch(False, actor="test")
+    env.clock.now = exc.retry_at  # type: ignore[assignment]
+    env.host.found = OpenedPr(
+        number=5, url="https://github.example.com/acme/acme-api/pull/5", head="h"
+    )
+    assert env.work("fix_pr") is None
+    assert env.host.opened == []  # the earlier attempt had opened it: found, never re-sent
+    assert env.spec().status is FixStatus.OPENED
+    assert _mine(env)[-1] == ("fix_pr", "already_written")
+
+
+@pytest.mark.parametrize("mode", [Mode.SHADOW, Mode.OFF])
+def test_fix_pr_waits_while_draft_pr_is_shadow_or_off(mode: Mode) -> None:
+    from firstline.autonomy import ActionKind
+    from firstline.store.settings import SettingsStore
+
+    env = BuildEnv(draft_pr_mode=Mode.AUTO)
+    _three_prs_today(env)
+    assert env.work("fix_build") is None
+    SettingsStore(env.conn).set_autonomy(ActionKind.DRAFT_PR, mode, actor="test")
+    env.clock.now = NEXT_DAY
+    waits: list[timedelta] = []
+    for _ in range(3):
+        start = env.clock()
+        exc = env.work("fix_pr")
+        assert isinstance(exc, RetryableError) and exc.retry_at is not None
+        waits.append(exc.retry_at - start)
+        env.clock.now = exc.retry_at
+    assert [int(w.total_seconds() // 60) for w in waits] == [5, 10, 20]  # the same backoff
+    _, status, out = env.lane_runs("fix_pr")[-1]
+    assert (status, out["reason"]) == ("skipped", f"deferred: draft_pr_{mode.value}")
+    assert _mine(env) == [("fix_build", "refused_cap")]
+    SettingsStore(env.conn).set_autonomy(ActionKind.DRAFT_PR, Mode.AUTO, actor="test")
+    assert env.work("fix_pr") is None
+    assert env.spec().status is FixStatus.OPENED

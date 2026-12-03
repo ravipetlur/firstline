@@ -37,11 +37,14 @@ class FakeCodeHost:
         self.found: OpenedPr | None = None
         self.fail: BaseException | None = None
         self.opened: list[PullRequestDraft] = []
+        self.calls: list[str] = []  # "find" and "open", in order
 
     def find_pr(self, draft: PullRequestDraft) -> OpenedPr | None:
+        self.calls.append("find")
         return self.found
 
     def open_draft_pr(self, draft: PullRequestDraft) -> OpenedPr:
+        self.calls.append("open")
         if self.fail is not None:
             raise self.fail
         self.opened.append(draft)
@@ -762,14 +765,33 @@ def test_draft_pr_kill_switch_during_the_pr_job_keeps_the_approved_click() -> No
 
 
 @pytest.mark.parametrize("outcome", ["uncertain", "posting"])
-def test_draft_pr_never_relinks_away_from_a_row_that_may_have_opened_it(outcome: str) -> None:
-    """Only find_pr (a write attempt) settles a row that may have reached the host."""
+@pytest.mark.parametrize("found", [True, False])
+def test_draft_pr_relinks_away_from_a_row_that_may_have_opened_it(
+    outcome: str, found: bool
+) -> None:
+    """A fresh suggestion replaces a row that may have reached the host: a click on it still
+    reaches the host only through the dedupe, so find_pr runs before any post. One PR at
+    most, and the spec ends opened."""
     env = Env(Mode.SUGGEST)
     maybe = _unsettled(env, outcome, NOW - timedelta(minutes=30))
     env.fixes.set_outbox(env.spec().id, maybe)
-    out = env.wb.submit(env.proposal(suggested_outbox_id=str(maybe)), job=env.job("fix_pr"))
+    job = env.job("fix_pr")
+    out = env.wb.submit(env.proposal(suggested_outbox_id=str(maybe)), job=job)
     assert out == WriteOutcome.SUGGESTED
-    assert env.spec().outbox_id == maybe
+    fresh = int(env.outbox()[-1]["id"])
+    assert env.spec().outbox_id == fresh  # the row an approver clicks now
+    assert env.host.calls == []
+    env.queue.ack(job)
+    env.fixes.approve_pr(fresh, "maya", env.queue)
+    if found:
+        env.host.found = OpenedPr(
+            number=3, url="https://github.example.com/acme/web/pull/3", head="h"
+        )
+    out = env.wb.submit(env.proposal(suggested_outbox_id=str(fresh)), job=env.job("fix_pr"))
+    assert out == (WriteOutcome.ALREADY_WRITTEN if found else WriteOutcome.WRITTEN)
+    assert env.host.calls[0] == "find"
+    assert len(env.host.opened) == (0 if found else 1)
+    assert env.spec().status is FixStatus.OPENED
 
 
 def test_draft_pr_refused_resubmission_keeps_the_specs_row() -> None:

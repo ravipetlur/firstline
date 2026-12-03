@@ -553,6 +553,7 @@ def build_app(
                 cfg=fix_cfg,
                 fixes=fixes,
                 settings_conn=conn,
+                draft_pr_mode=autonomy[ActionKind.DRAFT_PR],
                 config_kill_switch=cfg.safety.kill_switch,
                 max_binary_bytes=fix.reader.limits.max_file_bytes,
             )
