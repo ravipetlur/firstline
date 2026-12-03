@@ -44,8 +44,10 @@ Response: the `text` blocks give the turn's text and the `tool_use` blocks (`id`
 as a valid but partial object), so it comes back as a `ToolCall` with an error and no arguments.
 Usage: when a fallback served the response (a `fallback_message` entry in `usage.iterations`),
 top-level `usage` covers only the serving attempt, so the iterations are summed per `model` (an
-entry without a model ran on the requested model). Otherwise the top-level `usage` is reported
-under `message.model`, as `complete` does.
+entry without a model ran on the requested model). Usage is reported under the requested model
+(`req.model`, which is what pricing keys on), whatever snapshot id the vendor reports; only a
+fallback attempt is reported under its own model. Otherwise the top-level `usage` is reported
+under the requested model.
 
 Errors: an `APIStatusError` with status 429 or 5xx (`RateLimitError`, `InternalServerError`, 529
 overloaded) raises `LLMRetryable(maybe_billed=False)`, and any other 4xx raises
@@ -200,10 +202,12 @@ def _tool_calls(content: Sequence[Any], cut: bool) -> tuple[ToolCall, ...]:
 def _model_usages(message: Any, requested: str) -> tuple[ModelUsage, ...]:
     iterations: list[Any] = list(getattr(message.usage, "iterations", None) or [])
     if not any(getattr(it, "type", None) == "fallback_message" for it in iterations):
-        return (ModelUsage(message.model, _usage(message.usage)),)
+        return (ModelUsage(requested, _usage(message.usage)),)
     totals: dict[str, Usage] = {}
     for it in iterations:
-        model = getattr(it, "model", None) or requested
+        # Only a fallback attempt ran on another model; the rest is the requested model's.
+        fallback = getattr(it, "type", None) == "fallback_message"
+        model = (getattr(it, "model", None) or requested) if fallback else requested
         usage = _usage(it)
         seen = totals.get(model)
         totals[model] = (

@@ -38,10 +38,19 @@ def test_self_test_catches_leak() -> None:
 
 
 class _Probe(FakeProvider):
-    def __init__(self, calls: tuple[ToolCall, ...], error: Exception | None = None) -> None:
+    def __init__(
+        self,
+        calls: tuple[ToolCall, ...],
+        error: Exception | None = None,
+        *,
+        served: str | None = None,
+        usage_missing: bool = False,
+    ) -> None:
         super().__init__({})
         self.calls = calls
         self.error = error
+        self.served = served
+        self.usage_missing = usage_missing
 
     def converse(self, req: ConverseRequest) -> ConverseResponse:
         self.converse_requests.append(req)
@@ -49,8 +58,9 @@ class _Probe(FakeProvider):
             raise self.error
         return ConverseResponse(
             turn=AssistantTurn("", self.calls),
-            usage=(ModelUsage(req.model, Usage(10, 5)),),
+            usage=(ModelUsage(self.served or req.model, Usage(10, 5)),),
             stop="tool_use",
+            usage_missing=self.usage_missing,
         )
 
 
@@ -69,3 +79,16 @@ def test_live_probe_bad_call_and_error() -> None:
     assert not live_probe(_Probe((ToolCall("c", "ping", {"text": 1}),)), PRICING, MODEL).ok
     failed = live_probe(_Probe((), LLMRetryable("vendor says: sk-secret")), PRICING, MODEL)
     assert not failed.ok and "sk-secret" not in failed.detail and "LLMRetryable" in failed.detail
+
+
+def test_live_probe_fails_when_a_serving_model_is_unpriced() -> None:
+    ping = (ToolCall("c1", "ping", {"text": "ok"}),)
+    probe = live_probe(_Probe(ping, served="gpt-5-2025-08-07"), PRICING, MODEL)
+    assert not probe.ok
+    assert probe.detail == "a model that served the call has no price"
+
+
+def test_live_probe_reports_missing_usage_not_zeros() -> None:
+    ping = (ToolCall("c1", "ping", {"text": "ok"}),)
+    probe = live_probe(_Probe(ping, usage_missing=True), PRICING, MODEL)
+    assert not probe.ok and probe.detail == "the provider reported no usage"

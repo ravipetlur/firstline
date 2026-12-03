@@ -317,6 +317,16 @@ def test_missing_usage_is_flagged(
     assert resp.usage[0].usage == Usage(0, 0)
 
 
+def test_usage_is_under_the_requested_model_not_the_version(
+    gemini_mock: GeminiConverseMock, provider: GeminiProvider
+) -> None:
+    body = _response([{"text": "ok"}])
+    body["modelVersion"] = f"{MODEL}-001"
+    gemini_mock.serve(body)
+    resp = provider.converse(make_converse_request())
+    assert [u.model for u in resp.usage] == [MODEL]
+
+
 def test_stop_decided_by_calls_and_foreign_turn_rebuilt(
     gemini_mock: GeminiConverseMock, provider: GeminiProvider
 ) -> None:

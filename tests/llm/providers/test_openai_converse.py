@@ -32,7 +32,7 @@ from firstline.llm.converse import (
     UserTurn,
 )
 from firstline.llm.providers.openai import OpenAIProvider
-from firstline.llm.types import LLMRejected, LLMRetryable, Usage
+from firstline.llm.types import LLMRejected, LLMRetryable, ModelUsage, Usage
 
 URL = "https://api.openai.com/v1/responses"
 MODELS_URL = f"https://api.openai.com/v1/models/{MODEL}"
@@ -356,6 +356,16 @@ def test_missing_usage_is_marked(openai_mock: OpenAIConverseMock, provider: Open
     openai_mock.serve(_response([_message("x")], usage=None))
     resp = provider.converse(make_converse_request())
     assert resp.usage_missing is True
+
+
+def test_usage_is_under_the_requested_model_not_the_snapshot_id(
+    openai_mock: OpenAIConverseMock, provider: OpenAIProvider
+) -> None:
+    body = _response([_message("x")])
+    body["model"] = f"{MODEL}-2025-08-07"
+    openai_mock.serve(body)
+    resp = provider.converse(make_converse_request())
+    assert resp.usage == (ModelUsage(MODEL, USAGE),)
 
 
 def test_errors_carry_only_the_type_name(

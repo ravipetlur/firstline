@@ -43,7 +43,7 @@ not `thought`. A call at the end of a response whose `finish_reason` is MAX_TOKE
 returned with no arguments and a fixed error. Stop: MAX_TOKENS is `max_tokens`; otherwise calls
 give `tool_use`, STOP `end_turn`, anything else `other`. A blocked prompt (`prompt_feedback.
 block_reason`) or a blocked finish reason raises `LLMRefusal` (fixed text, with usage per model).
-Usage is `usage_metadata` under `model_version`.
+Usage is `usage_metadata` under the requested model (`req.model`, which pricing keys on).
 
 Errors: `ServerError` and a 429 `ClientError` raise `LLMRetryable(maybe_billed=False)`, any other
 4xx `LLMRejected(status)`. The SDK does not wrap transport errors: the `httpx`/`httpx2` exception
@@ -374,11 +374,7 @@ class GeminiProvider:
             raise mapped from None
 
         raw = _usage(response.usage_metadata)
-        usage = (
-            ModelUsage(
-                response.model_version or req.model, raw or Usage(input_tokens=0, output_tokens=0)
-            ),
-        )
+        usage = (ModelUsage(req.model, raw or Usage(input_tokens=0, output_tokens=0)),)
         feedback = response.prompt_feedback
         candidate = response.candidates[0] if response.candidates else None
         finish = _name(candidate.finish_reason) if candidate else ""

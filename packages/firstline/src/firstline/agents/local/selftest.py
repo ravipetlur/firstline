@@ -197,10 +197,18 @@ def live_probe(
         for m in resp.usage
     )
     output_tokens = sum(m.usage.output_tokens for m in resp.usage)
+    if resp.usage_missing:
+        return LiveProbe(False, "the provider reported no usage", 0, 0, Decimal(0))
     try:
         cost = sum((pricing.cost(m.model or model, m.usage) for m in resp.usage), Decimal(0))
     except UnknownModelError:
-        cost = Decimal(0)
+        return LiveProbe(
+            False,
+            "a model that served the call has no price",
+            input_tokens,
+            output_tokens,
+            Decimal(0),
+        )
     calls = resp.turn.tool_calls
     valid = (
         len(calls) >= 1

@@ -47,7 +47,8 @@ a last output item that is a call when the response stopped at `max_output_token
 the `output_text` parts of the `message` items. Stop: `incomplete_details.reason ==
 "max_output_tokens"` is `max_tokens`; otherwise calls give `tool_use`, a `completed` response
 `end_turn` and anything else `other`. A `refusal` part raises `LLMRefusal` (fixed text, with the
-usage). Usage is `usage` with cached tokens split out, under `response.model`.
+usage). Usage is `usage` with cached tokens split out, under the requested model (`req.model`,
+which pricing keys on; the vendor reports a dated snapshot id).
 
 Errors: 429 and 5xx raise `LLMRetryable(maybe_billed=False)`, any other 4xx `LLMRejected(status)`,
 and `APIConnectionError` `LLMRetryable`, with `maybe_billed=False` when the connection was never
@@ -478,7 +479,7 @@ class OpenAIProvider:
             raise
 
         raw = _usage(response.usage)
-        usage = (ModelUsage(response.model, raw or Usage(input_tokens=0, output_tokens=0)),)
+        usage = (ModelUsage(req.model, raw or Usage(input_tokens=0, output_tokens=0)),)
         if _refusal_text(response) is not None:
             raise LLMRefusal(
                 _REFUSED, usage=usage[0].usage if raw else None, model_usage=usage if raw else ()

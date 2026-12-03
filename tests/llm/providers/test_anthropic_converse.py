@@ -448,7 +448,22 @@ def test_usage_reported_per_model_when_fallback_ran(
     )
 
 
-def test_usage_without_fallback_is_top_level_under_served_model(
+def test_primary_iterations_are_under_the_requested_model_despite_a_snapshot_id(
+    anthropic_mock: AnthropicConverseMock, provider: AnthropicProvider
+) -> None:
+    body = _message([{"type": "text", "text": "ok"}], "end_turn", Usage(30, 9))
+    body["usage"]["iterations"] = [
+        {"type": "message", "model": f"{MODEL}-20260101", "input_tokens": 20, "output_tokens": 5,
+         "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+        {"type": "fallback_message", "model": "claude-opus-4-8", "input_tokens": 30,
+         "output_tokens": 9, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+    ]  # fmt: skip
+    anthropic_mock.serve(body)
+    resp = provider.converse(make_converse_request())
+    assert [u.model for u in resp.usage] == [MODEL, "claude-opus-4-8"]
+
+
+def test_usage_without_fallback_is_top_level_under_requested_model(
     anthropic_mock: AnthropicConverseMock, provider: AnthropicProvider
 ) -> None:
     body = _message([{"type": "text", "text": "ok"}], "end_turn", Usage(100, 20, 5, 3))
@@ -464,7 +479,8 @@ def test_usage_without_fallback_is_top_level_under_served_model(
     ]
     anthropic_mock.serve(body)
     resp = provider.converse(make_converse_request())
-    assert resp.usage == (ModelUsage("claude-opus-5-5", Usage(100, 20, 5, 3)),)
+    # The served snapshot id differs from the request's: pricing keys on the requested model.
+    assert resp.usage == (ModelUsage(MODEL, Usage(100, 20, 5, 3)),)
 
 
 def test_refusal_after_fallback_keeps_usage_per_model(
