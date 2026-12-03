@@ -4,7 +4,8 @@
 - Token mode: a signed session cookie from `/login`, or `Authorization: Bearer <token>`.
 - Named users (`ui.users`): a user's own token logs in as that person (the verified `user`);
   the shared `auth_token` logs in as a self-declared reviewer with no `user`. Only a verified
-  `user` can approve fix specs (see `ui.commands.require_approver`).
+  `user` can approve fix specs (see `ui.commands.require_approver`). A session with no
+  verified user never shows a `ui.users` name as its reviewer (audits would name that person).
 - Every POST: no `Sec-Fetch-Site: cross-site`, an `Origin` (if sent) matching `Host`, and a
   CSRF token (form `csrf` or header `X-CSRF-Token`) equal to the `fl_csrf` cookie, checked by
   `read_form`. Requests with a valid bearer token skip the CSRF token (browsers cannot send one
@@ -30,7 +31,13 @@ from starlette.requests import Request
 from starlette.responses import PlainTextResponse, RedirectResponse, Response
 from starlette.types import ASGIApp
 
-from firstline.ui.net import REVIEWER_RE, host_without_port, is_loopback, sanitize_reviewer
+from firstline.ui.net import (
+    REVIEWER_RE,
+    host_without_port,
+    is_loopback,
+    sanitize_reviewer,
+    unverified_name,
+)
 
 __all__ = [
     "CSRF_COOKIE",
@@ -199,7 +206,8 @@ def _with_headers(response: Response) -> Response:
 class SecurityMiddleware(BaseHTTPMiddleware):
     """Host check, authentication, cross-site POST refusal, CSRF cookie, security headers.
 
-    Sets `request.state.reviewer` (bare name; a verified user's own name), `request.state.user`
+    Sets `request.state.reviewer` (bare name; a verified user's own name; never another
+    `ui.users` name without that user's login), `request.state.user`
     (the verified `ui.users` name or None), `request.state.csrf` (the token pages embed),
     `request.state.bearer` (a valid bearer token was sent) and `request.state.session_auth`
     (the session cookie carries a login).
@@ -240,8 +248,8 @@ class SecurityMiddleware(BaseHTTPMiddleware):
         request.state.bearer = bearer
         request.state.session_auth = authed
         request.state.user = user
-        request.state.reviewer = user or (
-            name if REVIEWER_RE.fullmatch(name) else self._default_reviewer
+        request.state.reviewer = user or unverified_name(
+            name if REVIEWER_RE.fullmatch(name) else self._default_reviewer, self._users
         )
 
         response = self._refusal(request, host_header)

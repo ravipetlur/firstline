@@ -20,7 +20,7 @@ from firstline.ui import commands
 from firstline.ui.db import connect
 from firstline.ui.queries.autonomy import autonomy_rows
 
-from .conftest import MakeClient
+from .conftest import MakeClient, approver_config
 
 AddReviews = Callable[..., list[int]]
 Csrf = Callable[[TestClient], str]
@@ -164,11 +164,32 @@ def test_investigation_note_row_and_gate(
     assert _setting(db, kind) == "suggest"
 
 
-def test_caps_refused_server_side(db: Path, make_client: MakeClient, csrf: Csrf) -> None:
+def test_caps_refused_server_side(
+    db: Path, make_client: MakeClient, csrf: Csrf, cfg: FirstlineConfig
+) -> None:
     client = make_client(db)
-    pr = _post(client, csrf, "draft_pr", "auto")
+    # A local session names no user: draft_pr is approver-only.
+    pr = client.post(
+        "/autonomy/draft_pr",
+        data={"mode": "auto", "csrf": csrf(client)},
+        headers={"Accept": "application/json"},
+    )
     assert pr.status_code == 409
-    assert "No reviews yet" in pr.text
+    assert pr.json()["error"] == "Only a named fix approver can do this."
+    # An approver passes that check and meets the evidence gate instead.
+    approver = make_client(
+        db,
+        token="shared-ui-token",
+        users={"maya": "maya-ui-token-0001"},
+        cfg=approver_config(cfg, "maya"),
+    )
+    res = approver.post(
+        "/autonomy/draft_pr",
+        data={"mode": "auto"},
+        headers={"Accept": "application/json", "Authorization": "Bearer maya-ui-token-0001"},
+    )
+    assert res.status_code == 409
+    assert res.json()["error"].startswith("No reviews yet.")
     fields = _post(client, csrf, "field_suggestion", "auto")
     assert fields.status_code == 409
     assert "Capped at suggest" in fields.text

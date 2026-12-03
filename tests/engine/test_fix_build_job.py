@@ -962,3 +962,41 @@ def test_build_test_runs_are_redacted_when_stored() -> None:
     pr = env.proposal(env.outbox_rows()[0]).pr
     assert pr is not None and "- Run 1: failed (2.0 s)" in pr.body
     assert EMAIL not in pr.body
+
+
+def test_auto_moved_to_suggest_before_a_deferred_pr_opens_by_a_click() -> None:
+    # Built in auto over the daily cap, so a fix_pr job waits for the next day. The mode
+    # moves to suggest first: that job leaves a fresh suggested row (the spec still points at
+    # its refused_cap row). An approver's click on the new row (the UI command) opens the PR.
+    from pathlib import Path
+
+    from firstline.autonomy import ActionKind
+    from firstline.config import load_config
+    from firstline.store.settings import SettingsStore
+    from firstline.ui.commands import approve_draft_pr
+
+    base = load_config(Path(__file__).resolve().parents[2] / "firstline.example.yaml")
+    fix = base.lanes.fix.model_copy(update={"approvers": [APPROVER]})
+    cfg = base.model_copy(update={"lanes": base.lanes.model_copy(update={"fix": fix})})
+
+    env = BuildEnv(draft_pr_mode=Mode.AUTO)
+    _three_prs_today(env)
+    assert env.work("fix_build") is None
+    [capped] = [r for r in env.outbox_rows() if r["key"] == KEY]
+    assert capped["outcome"] == "refused_cap"
+    SettingsStore(env.conn).set_autonomy(ActionKind.DRAFT_PR, Mode.SUGGEST, actor="test")
+    env.clock.now = NEXT_DAY
+    assert env.work("fix_pr") is None
+    mine = [r for r in env.outbox_rows() if r["key"] == KEY]
+    assert [(r["stage"], r["outcome"]) for r in mine] == [
+        ("fix_build", "refused_cap"),
+        ("fix_pr", "suggested"),
+    ]
+    assert (env.spec().status, env.spec().outbox_id) == (FixStatus.BUILT, capped["id"])
+    assert env.host.opened == []
+
+    approve_draft_pr(env.conn, cfg, outbox_id=mine[1]["id"], user=APPROVER, clock=env.clock)
+    env.run_pr()
+    assert env.spec().status is FixStatus.OPENED
+    assert len(env.host.opened) == 1
+    assert len(env.build_agent.build_requests) == 1  # built once

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Iterable
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any, cast
 
@@ -18,6 +20,7 @@ PENDING = (
 )
 """The inbox's rule for a pending proposal (outbox alias `o`); the status strip counts with it."""
 PENDING_ARGS: tuple[str, ...] = (*REVIEWABLE_OUTCOMES, *_KINDS)
+_SQL_CHUNK = 500  # stays under SQLite's bound-parameter limit
 
 
 def pending_count(conn: sqlite3.Connection) -> int:
@@ -43,6 +46,51 @@ def row_spend(status: object, est_usd: object, actual_usd: object) -> Decimal:
     if status == "reserved":
         return to_decimal(est_usd)
     return Decimal(0)
+
+
+def spend_by_run(conn: sqlite3.Connection, run_ids: Iterable[str]) -> dict[str, Decimal]:
+    """Ledger spend per run: settled rows count `actual_usd`, open reservations `est_usd`,
+    released reservations nothing (the rule `Ledger.spent` and the status strip use)."""
+    ids = sorted(set(run_ids))
+    spent: dict[str, Decimal] = {}
+    for start in range(0, len(ids), _SQL_CHUNK):
+        chunk = ids[start : start + _SQL_CHUNK]
+        marks = ", ".join("?" for _ in chunk)
+        for row in conn.execute(
+            f"SELECT run_id, status, est_usd, actual_usd FROM ledger WHERE run_id IN ({marks})"
+            " AND status IN ('reserved', 'settled')",
+            chunk,
+        ):
+            run_id = str(row["run_id"])
+            spent[run_id] = spent.get(run_id, Decimal(0)) + row_spend(
+                row["status"], row["est_usd"], row["actual_usd"]
+            )
+    return spent
+
+
+@dataclass(frozen=True)
+class SnapshotText:
+    """The redacted ticket text kept for the UI: None when no snapshot was stored for the
+    revision (or it was withheld by the leak check)."""
+
+    title: str | None
+    excerpt: str | None
+    withheld: bool
+
+
+def snapshot_text(conn: sqlite3.Connection, source: str, key: str, revision: str) -> SnapshotText:
+    row = conn.execute(
+        "SELECT title, excerpt, withheld FROM case_snapshots"
+        " WHERE source = ? AND key = ? AND revision = ?",
+        (source, key, revision),
+    ).fetchone()
+    if row is None:
+        return SnapshotText(title=None, excerpt=None, withheld=False)
+    if row["withheld"]:
+        return SnapshotText(title=None, excerpt=None, withheld=True)
+    return SnapshotText(
+        title=as_text(row["title"]) or None, excerpt=as_text(row["excerpt"]), withheld=False
+    )
 
 
 def load_json(text: object) -> dict[str, Any]:

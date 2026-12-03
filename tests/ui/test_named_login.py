@@ -68,9 +68,12 @@ def test_whoami_cannot_set_user(make_client: MakeClient, empty_db: Path, csrf: C
     shared = make_client(empty_db, token=SHARED, users=USERS)
     _login(shared, csrf, SHARED, name="ana")
     token = shared.cookies.get("fl_csrf") or ""
-    shared.post("/whoami", data={"name": "maya", "csrf": token}, follow_redirects=False)
+    # A named login's name is refused to an unverified session (audits would show ui:maya).
+    res = shared.post("/whoami", data={"name": "maya", "csrf": token}, follow_redirects=False)
+    assert res.status_code == 400
+    shared.post("/whoami", data={"name": "lee", "csrf": token}, follow_redirects=False)
     assert _session(shared)["user"] == ""
-    assert _session(shared)["name"] == "maya"
+    assert _session(shared)["name"] == "lee"
 
     named = make_client(empty_db, token=SHARED, users=USERS)
     _login(named, csrf, SAM)

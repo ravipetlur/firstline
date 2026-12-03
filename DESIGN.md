@@ -82,9 +82,18 @@
 - Say what will happen in the system: "Shadow: computed, nothing written to Jira." Never "AI magic".
 - Numbers in mono with units: `$0.84`, `4:51`, `212 reviews`.
 
+## Fix lane
+- **Spec items** share the Review Inbox queue with the proposals, oldest first, marked `spec`. The detail shows the redacted ticket, then the spec in the proposal card (problem, the planned change per file with its path in mono, tests, risks), the repo and what drafting cost. Keys: `A` Approve (the primary button; the note beside it says what a build may cost) and `X` Reject with an optional reason (`↵` rejects, `Esc` cancels: rejecting is never the default). Both print the review stamp: `APPROVED` in teal, `REJECTED` in vermilion.
+- **Approvers only.** Only a named login listed in `lanes.fix.approvers` gets live `A`, `X` and `O` (and `1` / `2` on a built change). Everyone else sees the same item read-only: the buttons stay in place, disabled, with one muted line saying why ("Only a named fix approver can do this. Sign in with your own token."). With no named logins the line says nobody can approve yet.
+- **Built changes** (a `draft_pr` row in `shadow` or `suggest`) show the redacted unified diff in place of "As it would be written": Geist Mono 12/16, one row per line, `+` / `-` in a 16px `--muted` gutter; added lines on `--surface-2` with a 2px `--ink` left rule (an inset shadow: side tabs stay the `suggest` stage's own), removed lines `--muted` with line-through, context plain, each file headed by its path, hunk headers `--muted`. A long line scrolls inside the diff box. Below it: the test runs (one mono line each, `passed · exit 0 · 1.50s`, the output tail folded) and the build report. No new colors.
+- **`O` Open draft PR** appears only while `draft_pr` is in `suggest`, on a built change waiting for a click, for approvers. After the click the button gives way to a muted line: `Approved by maya · the draft PR opens when the worker runs.`
+- **Ticket timeline:** the fix spec on the run that drafted it (or why it is invalid, superseded or withheld), `Approved by NAME` / `Rejected by NAME` with the reason / `Expired` as rows of their own, the build (test runs, `+12 −3 in 2 files`, cost), and the PR outcome with its link.
+- **Sign in / Sign out** sit beside the reviewer name in the top bar when named logins exist (and in `⌘K`): plain muted text links, no button chrome.
+
 ## Decisions Log
 | Date | Decision | Rationale |
 |---|---|---|
 | 2026-12-01 | Initial design system created | /design-consultation: startup SaaS feel, not enterprise; memorable thing is speed with the keyboard. Quick research: peers converge on dark-first Linear-style density; Firstline keeps the density but owns three signature elements (speedrun HUD, print-stage autonomy, hazard kill switch) |
 | 2026-12-01 | Mockups approved by the owner | Inbox, ticket timeline, autonomy, kill switch and receipt screens on the "Firstline UI" canvas are the reference for the Phase 1 admin UI |
 | 2026-12-01 | Own design tokens | Firstline defines its own tokens rather than reusing an existing design system |
+| 2026-12-03 | Fix lane section | Owner decision 8 of the fix lane spec: spec items with `A` Approve and `X` Reject for named approvers, built changes as a redacted diff in Geist Mono with `+`/`-` markers and their test runs, `O` Open draft PR in `suggest`; existing tokens only, no new colors |

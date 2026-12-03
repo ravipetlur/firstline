@@ -300,6 +300,10 @@
         keepOpen: true,
         run: () => ask("Your name", reviewerName(), setReviewer),
       });
+      const signIn = $("[data-sign-in]");
+      const signOut = $("[data-sign-out]");
+      if (signIn) out.push({ label: "Sign in with your own token", run: () => go(signIn.getAttribute("href")) });
+      if (signOut) out.push({ label: "Sign out", run: () => signOut.form.requestSubmit() });
       if (!killed()) {
         out.push({ label: "Stop everything", keys: ["⇧Esc"], danger: true, run: engageKill });
       } else if (resumeDialog) {
@@ -549,8 +553,10 @@
   });
 })();
 
-/* ---- Review Inbox: J/K, 1 / 2 / E / S / F, the stamp, the speedrun HUD and the receipt.
-   Every pending proposal's detail is already in the page; one is shown at a time. ---- */
+/* ---- Review Inbox: J/K, 1 / 2 / E / S / F, A / X / O, the stamp, the speedrun HUD and the
+   receipt. Every pending item's detail is already in the page; one is shown at a time. Items
+   are proposals (`data-outbox-id`) and fix specs (`data-spec-id`); `data-item` names either.
+   A fix control this session may not use carries `data-why` on its article. ---- */
 (function () {
   "use strict";
 
@@ -658,15 +664,15 @@
   /* ---- Queue and detail ---- */
 
   const rows = () => (queue ? $$(".q-row:not(.leaving)", queue) : []);
-  const rowFor = (id) => queue && queue.querySelector('.q-row[data-outbox-id="' + id + '"]');
-  const articleFor = (id) =>
-    detail && detail.querySelector('article[data-outbox-id="' + id + '"]');
+  const rowFor = (id) => queue && queue.querySelector('.q-row[data-item="' + id + '"]');
+  const articleFor = (id) => detail && detail.querySelector('article[data-item="' + id + '"]');
+  const isSpec = (id) => Boolean(articleFor(id) && articleFor(id).dataset.specId);
   function keyOf(id) {
     const row = rowFor(id);
     const key = row && $(".q-key", row);
     return key ? key.textContent : "";
   }
-  let currentId = rows().length ? rows()[0].dataset.outboxId : null;
+  let currentId = rows().length ? rows()[0].dataset.item : null;
   let busy = false; // a label is being saved or stamped: inbox keys wait
 
   function replay(el, name) {
@@ -684,7 +690,7 @@
       r.classList.toggle("current", on);
       r.setAttribute("aria-selected", on ? "true" : "false");
     });
-    $$("article[data-outbox-id]", detail).forEach((a) => {
+    $$("article[data-item]", detail).forEach((a) => {
       a.hidden = a !== article;
     });
     queue.setAttribute("aria-activedescendant", row.id);
@@ -697,9 +703,9 @@
 
   function move(delta) {
     const list = rows();
-    const at = list.findIndex((r) => r.dataset.outboxId === currentId);
+    const at = list.findIndex((r) => r.dataset.item === currentId);
     const next = list[Math.max(0, Math.min(list.length - 1, at + delta))];
-    if (next) select(next.dataset.outboxId);
+    if (next) select(next.dataset.item);
   }
 
   // 720-1099px: the detail is an overlay over the list.
@@ -738,8 +744,22 @@
     const row = reasonRow(currentId);
     if (!row) return;
     row.classList.add("open");
-    row.dataset.for = mode; // "wrong" (after 2) or "note" (after E: the label comes next)
+    // "wrong" (after 2), "note" (after E: the label comes next) or "reject" (after X)
+    row.dataset.for = mode;
     $("[data-reason]", row).focus();
+  }
+  function closeReason(id) {
+    const row = reasonRow(id);
+    if (!row) return;
+    row.classList.remove("open");
+    const input = $("[data-reason]", row);
+    input.blur();
+  }
+
+  /** The reason this session may not use the current item's fix controls, else "". */
+  function lockedWhy(id) {
+    const article = articleFor(id);
+    return (article && article.dataset.why) || "";
   }
   function wrongKey() {
     if (reasonText(currentId).trim()) mark("wrong", reasonText(currentId));
@@ -748,13 +768,14 @@
 
   /* ---- Marking: save, stamp (160ms), fold the row and slide the next one up (120ms) ---- */
 
+  const STAMPS = { useful: "USEFUL", wrong: "WRONG", approved: "APPROVED", rejected: "REJECTED" };
   function stamp(id, label) {
     const article = articleFor(id);
     const card = article && ($(".proposal", article) || article);
     if (!card) return;
     const el = document.createElement("span");
     el.className = "stamp stamp-" + label;
-    el.textContent = label === "useful" ? "USEFUL" : "WRONG";
+    el.textContent = STAMPS[label] || label.toUpperCase();
     el.setAttribute("aria-hidden", "true");
     card.append(el);
   }
@@ -796,13 +817,13 @@
     }, SLIDE_MS);
   }
 
-  async function mark(label, reason) {
-    const id = currentId;
-    if (busy || !id) return;
+  /** POST `url` for the current item; on success stamp it `stampLabel`, announce `said` and
+      take it out of the queue. Resolves when the item is gone or the save failed. */
+  async function settle(id, url, fields, stampLabel, said, failText) {
     busy = true;
     let res;
     try {
-      res = await FL.postForm("/reviews", { outbox_id: id, label, reason: (reason || "").trim() });
+      res = await FL.postForm(url, fields);
     } catch (err) {
       busy = false;
       FL.toast("Could not reach the server. Nothing was saved; try again.");
@@ -810,7 +831,7 @@
     }
     if (!res.ok) {
       busy = false;
-      FL.toast(await FL.errorText(res, "The label was not saved (" + res.status + ")."));
+      FL.toast(await FL.errorText(res, failText + " (" + res.status + ")."));
       return;
     }
     let data = null;
@@ -819,21 +840,95 @@
     } catch (err) {
       data = null;
     }
-    stamp(id, label);
-    announce("Marked " + keyOf(id) + " " + label + ".");
+    stamp(id, stampLabel);
+    announce(said);
     if (data) applySession(data);
     setTimeout(() => leave(id, data), STAMP_MS);
   }
 
+  function mark(label, reason) {
+    const id = currentId;
+    if (busy || !id || isSpec(id)) return;
+    const why = lockedWhy(id);
+    if (why) {
+      FL.toast(why);
+      return;
+    }
+    const outboxId = articleFor(id).dataset.outboxId;
+    const fields = { outbox_id: outboxId, label, reason: (reason || "").trim() };
+    settle(id, "/reviews", fields, label, "Marked " + keyOf(id) + " " + label + ".",
+      "The label was not saved");
+  }
+
+  /** A: approve the current spec; X with a reason open (or from the reason field): reject. */
+  function decide(decision, reason) {
+    const id = currentId;
+    if (busy || !id || !isSpec(id)) return;
+    const why = lockedWhy(id);
+    if (why) {
+      FL.toast(why);
+      return;
+    }
+    const specId = articleFor(id).dataset.specId;
+    const fields = decision === "reject" ? { reason: (reason || "").trim() } : {};
+    const done = decision === "approve" ? "approved" : "rejected";
+    settle(id, "/fixes/" + specId + "/" + decision, fields, done,
+      "Spec for " + keyOf(id) + " " + done + ".",
+      decision === "approve" ? "The spec was not approved" : "The spec was not rejected");
+  }
+  function rejectKey() {
+    if (!currentId || !isSpec(currentId)) return;
+    const why = lockedWhy(currentId);
+    if (why) FL.toast(why);
+    else openReason("reject");
+  }
+
+  /** O: the "Open draft PR" click on the current built change. It stays in the queue (it can
+      still be marked); the button gives way to a note while the worker opens the PR. */
+  async function openPr() {
+    const id = currentId;
+    const article = id && articleFor(id);
+    const button = article && $("[data-open-pr]", article);
+    if (busy || !button) return;
+    if (button.disabled) {
+      FL.toast(lockedWhy(id) || button.title || "Open draft PR is not available here.");
+      return;
+    }
+    busy = true;
+    button.disabled = true;
+    let res;
+    try {
+      res = await FL.postForm("/fixes/pr/" + article.dataset.outboxId + "/open", {});
+    } catch (err) {
+      busy = false;
+      button.disabled = false;
+      FL.toast("Could not reach the server. Nothing was saved; try again.");
+      return;
+    }
+    busy = false;
+    if (!res.ok) {
+      button.disabled = false;
+      FL.toast(await FL.errorText(res, "The draft PR was not approved (" + res.status + ")."));
+      return;
+    }
+    const note = document.createElement("p");
+    note.className = "d-opening caption";
+    note.textContent = "Approved by you · the draft PR opens when the worker runs.";
+    button.closest(".action-bar").before(note);
+    button.remove();
+    announce("Draft PR for " + keyOf(id) + " approved.");
+    FL.toast("Approved. The draft PR opens when the worker runs.", "ok");
+  }
+
   function leave(id, data) {
     const list = rows();
-    const at = list.findIndex((r) => r.dataset.outboxId === id);
+    const at = list.findIndex((r) => r.dataset.item === id);
     const next = at >= 0 ? list[at + 1] || list[at - 1] : null;
     const article = articleFor(id);
     if (article) article.remove();
     busy = false;
     if (next) {
-      fold(list[at], () => select(next.dataset.outboxId, { slide: true }));
+      fold(list[at], () => select(next.dataset.item, { slide: true }));
       return;
     }
     if (at >= 0) list[at].remove();
@@ -849,13 +944,13 @@
   function skip() {
     const list = rows();
     if (list.length < 2) return;
-    const at = list.findIndex((r) => r.dataset.outboxId === currentId);
+    const at = list.findIndex((r) => r.dataset.item === currentId);
     if (at < 0) return;
     const skipped = list[at];
     const next = list[at + 1] || list[0];
     queue.append(skipped);
-    select(next.dataset.outboxId, { slide: true });
-    announce("Skipped " + keyOf(skipped.dataset.outboxId) + ": it is last in the queue.");
+    select(next.dataset.item, { slide: true });
+    announce("Skipped " + keyOf(skipped.dataset.item) + ": it is last in the queue.");
   }
 
   /* ---- The receipt ---- */
@@ -903,7 +998,7 @@
     queue.addEventListener("click", (event) => {
       const row = event.target instanceof Element && event.target.closest(".q-row");
       if (!row || row.classList.contains("leaving") || busy) return;
-      select(row.dataset.outboxId);
+      select(row.dataset.item);
       openDetail();
     });
   }
@@ -922,31 +1017,39 @@
   if (detail) {
     // The forms work without the script (POST, then back to /inbox); with it they save in place.
     detail.addEventListener("submit", (event) => {
-      const form = event.target.closest("[data-review-form]");
+      const form = event.target.closest("[data-review-form], [data-fix-form]");
       if (!form) return;
       event.preventDefault();
-      if (form.closest("article").dataset.outboxId !== currentId) return;
-      const value = event.submitter ? event.submitter.value : "";
-      if (value === "useful") mark("useful", reasonText(currentId));
+      if (form.closest("article").dataset.item !== currentId) return;
+      const submitter = event.submitter;
+      const value = submitter ? submitter.value : "";
+      if (submitter && submitter.hasAttribute("data-open-pr")) openPr();
+      else if (value === "useful") mark("useful", reasonText(currentId));
       else if (value === "wrong" && reasonOpen(currentId)) mark("wrong", reasonText(currentId));
       else if (value === "wrong") openReason("wrong");
+      else if (value === "approve") decide("approve");
+      else if (value === "reject" && reasonOpen(currentId)) decide("reject", reasonText(currentId));
+      else if (value === "reject") openReason("reject");
     });
 
     detail.addEventListener("keydown", (event) => {
       const input = event.target instanceof Element && event.target.closest("[data-reason]");
       if (!input) return;
-      const asked = input.closest("[data-reason-row]").dataset.for === "wrong";
+      const purpose = input.closest("[data-reason-row]").dataset.for;
+      const asked = purpose === "wrong";
       if (event.repeat && (event.key === "Enter" || event.key === "Escape")) {
         event.preventDefault(); // a held key saves once
         return;
       }
       if (event.key === "Enter" && !event.isComposing) {
         event.preventDefault();
-        if (asked) mark("wrong", input.value);
+        if (purpose === "reject") decide("reject", input.value);
+        else if (asked) mark("wrong", input.value);
         else input.blur(); // after E the reason is kept; 1 or 2 marks next
       } else if (event.key === "Escape" && !event.shiftKey) {
         event.preventDefault();
-        if (asked) mark("wrong", "");
+        if (purpose === "reject") closeReason(currentId); // rejecting is never the default
+        else if (asked) mark("wrong", "");
         else input.blur();
       }
     });
@@ -957,7 +1060,10 @@
   const onControl = (event) =>
     event.target instanceof Element && Boolean(event.target.closest("button, a, summary"));
   const MOVE_KEYS = new Set(["j", "J", "k", "K", "ArrowDown", "ArrowUp"]);
-  const ACT_KEYS = new Set(["1", "2", "e", "E", "s", "S", "f", "F", "c", "C", "Enter", "Escape"]);
+  const ACT_KEYS = new Set([
+    "1", "2", "e", "E", "s", "S", "f", "F", "c", "C", "a", "A", "x", "X", "o", "O",
+    "Enter", "Escape",
+  ]);
   const INBOX_KEYS = new Set([...MOVE_KEYS, ...ACT_KEYS]);
 
   FL.onKey((event) => {
@@ -983,15 +1089,36 @@
         move(-1);
         return true;
       case "1":
+        if (isSpec(currentId)) return false;
         mark("useful", reasonText(currentId));
         return true;
       case "2":
-        wrongKey();
+        if (isSpec(currentId)) return false;
+        if (lockedWhy(currentId)) mark("wrong", "");
+        else wrongKey();
         return true;
       case "e":
       case "E":
+        if (isSpec(currentId) || lockedWhy(currentId)) return false;
         openReason("note");
         return true;
+      case "a":
+      case "A":
+        if (!isSpec(currentId)) return false;
+        decide("approve");
+        return true;
+      case "x":
+      case "X":
+        if (!isSpec(currentId)) return false;
+        rejectKey();
+        return true;
+      case "o":
+      case "O": {
+        const article = articleFor(currentId);
+        if (!article || !article.querySelector("[data-open-pr]")) return false;
+        openPr();
+        return true;
+      }
       case "s":
       case "S":
         skip();

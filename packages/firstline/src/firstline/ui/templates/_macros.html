@@ -1,4 +1,5 @@
-{#- Shared pieces. Import with: {% from "_macros.html" import keycap, stage, ladder %} -#}
+{#- Shared pieces. Import with: {% from "_macros.html" import keycap, stage, ladder %} (and the
+    fix lane's diff_view, test_runs, build_report, spec_body). -#}
 
 {#- A key as a small mono chip: {{ keycap("⌘K") }} -#}
 {% macro keycap(k) -%}
@@ -37,5 +38,104 @@
 no reviews yet · bar {{ ev.bar|pct }}
 {%- else -%}
 agreement {{ ev.agreement|pct }} · lower bound {{ ev.lower_bound|pct1 }} · {{ ev.reviews }} review{{ "" if ev.reviews == 1 else "s" }} · bar {{ ev.bar|pct }}
+{%- endif -%}
+{%- endmacro %}
+
+{#- ---- Fix lane (DESIGN.md "Fix lane"). Everything here is redacted model or test output:
+    always escaped, never marked safe. ---- -#}
+
+{#- "Diff withheld by the output scrub (secret)." for a part the scrub withheld. -#}
+{% macro withheld_note(what, categories) -%}
+<p class="muted">{{ what }} withheld by the output scrub ({{ categories|join(", ") }}).</p>
+{%- endmacro %}
+
+{#- A redacted unified diff: Geist Mono, `+`/`-` in a gutter, added lines on surface-2 with an
+    ink rule, removed lines muted and struck through. `change` is a BuildSummary. -#}
+{% macro diff_view(change) -%}
+{%- if change.diff_withheld is not none -%}
+{{ withheld_note("Diff", change.diff_withheld) }}
+{%- elif not change.diff -%}
+<p class="muted">No diff stored for this build.</p>
+{%- else -%}
+<div class="diff" role="group" aria-label="Redacted diff: {{ change.files }} file{{ '' if change.files == 1 else 's' }}, {{ change.added }} added, {{ change.removed }} removed">
+{%- for line in change.diff -%}
+{%- if line.kind == "file" -%}
+<div class="diff-file"><span class="diff-path">{{ line.text }}</span>{% if line.created %}<span class="diff-new">new file</span>{% endif %}</div>
+{%- elif line.kind == "hunk" or line.kind == "meta" -%}
+<div class="diff-line diff-{{ line.kind }}"><span class="diff-gutter" aria-hidden="true"></span><span class="diff-text">{{ line.text }}</span></div>
+{%- else -%}
+<div class="diff-line diff-{{ line.kind }}"><span class="diff-gutter" aria-hidden="true">{{ line.marker }}</span><span class="diff-text">{{ line.text }}</span></div>
+{%- endif -%}
+{%- endfor -%}
+</div>
+{%- endif -%}
+{%- endmacro %}
+
+{#- The build's test runs, one mono line each (`passed · exit 0 · 1.50s`), output folded. -#}
+{% macro test_runs(change) -%}
+{%- if change.test_runs_withheld is not none -%}
+{{ withheld_note("Test runs", change.test_runs_withheld) }}
+{%- elif not change.test_runs -%}
+<p class="muted">The build ran no tests.</p>
+{%- else -%}
+<ol class="runs">
+{%- for run in change.test_runs %}
+  <li class="run">
+    <p class="run-line mono"><span class="run-n">{{ loop.index }}</span><span class="run-{{ 'passed' if run.passed else 'failed' }}">{{ run.summary }}</span>{% if run.error %}<span class="muted"> · {{ run.error }}</span>{% endif %}</p>
+    {%- if run.output_tail %}
+    <details class="run-tail"><summary class="caption">Output (last lines)</summary><pre class="run-out">{{ run.output_tail }}</pre></details>
+    {%- endif %}
+  </li>
+{%- endfor %}
+</ol>
+{%- endif -%}
+{%- endmacro %}
+
+{#- The build report: summary, tests added, notes for the reviewer. -#}
+{% macro build_report(change) -%}
+{%- if change.report_withheld is not none -%}
+{{ withheld_note("Report", change.report_withheld) }}
+{%- elif change.report -%}
+<div class="report">
+  {%- if change.report.summary %}<p>{{ change.report.summary }}</p>{% endif %}
+  {%- if change.report.tests_added %}
+  <h4 class="p-heading">Tests added</h4>
+  <ul class="p-lines mono">{% for t in change.report.tests_added %}<li>{{ t }}</li>{% endfor %}</ul>
+  {%- endif %}
+  {%- if change.report.notes %}
+  <h4 class="p-heading">Notes for the reviewer</h4>
+  <ul class="p-lines">{% for n in change.report.notes %}<li>{{ n }}</li>{% endfor %}</ul>
+  {%- endif %}
+</div>
+{%- else -%}
+<p class="muted">No report stored for this build.</p>
+{%- endif -%}
+{%- endmacro %}
+
+{#- A fix spec: problem, the planned change per file, tests, risks, out of scope. -#}
+{% macro spec_body(spec, reasons=[]) -%}
+{%- if spec.withheld is not none -%}
+{{ withheld_note("Spec text", spec.withheld) }}
+{%- elif spec.empty -%}
+<p class="muted">No spec text stored.</p>
+{%- else -%}
+{%- if spec.problem %}
+<section class="p-section"><h4 class="p-heading">Problem</h4><p>{{ spec.problem }}</p></section>
+{%- endif %}
+{%- if spec.changes %}
+<section class="p-section"><h4 class="p-heading">Change</h4>
+  <ul class="spec-changes">
+  {%- for c in spec.changes %}
+    <li><span class="mono spec-path">{{ c.path }}</span><span class="spec-action caption">{{ c.action }}</span><span class="spec-what">{{ c.what }}</span></li>
+  {%- endfor %}
+  </ul>
+</section>
+{%- endif %}
+{%- for heading, lines in (("Tests", spec.tests), ("Risks", spec.risks), ("Out of scope", spec.out_of_scope)) if lines %}
+<section class="p-section"><h4 class="p-heading">{{ heading }}</h4><ul class="p-lines">{% for line in lines %}<li>{{ line }}</li>{% endfor %}</ul></section>
+{%- endfor %}
+{%- endif -%}
+{%- if reasons %}
+<section class="p-section"><h4 class="p-heading">Why it is not reviewable</h4><ul class="p-lines">{% for r in reasons %}<li>{{ r }}</li>{% endfor %}</ul></section>
 {%- endif -%}
 {%- endmacro %}
