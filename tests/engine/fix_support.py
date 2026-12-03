@@ -5,6 +5,9 @@ source, a `FakeCodeReader` holding one fix repo (it is both the snapshot exporte
 code reader), Writeback with a fake Slack notifier, and hooks that stand in for the worker's.
 `seed` stores what the earlier stages leave behind for a ticket (a triage verdict and a checked
 finding, both from DONE runs) and queues its `fix_spec` job.
+
+`BuildEnv` adds a `FixBuildJob` on the same parts: a scripted test runner, a fake code host
+behind Writeback (`draft_pr` in the given mode) and an approved spec with its `fix_build` job.
 """
 
 from __future__ import annotations
@@ -20,19 +23,22 @@ from investigate_support import FakeClock, FakeTools, SeqRunStore, spend
 
 from firstline.actions.models import ActionProposal
 from firstline.actions.writeback import Writeback, WriteOutcome
-from firstline.agents.fake import FakeCodeAgent
+from firstline.agents.fake import FakeCodeAgent, ScriptedBuild, ScriptedEdit
 from firstline.autonomy import ActionKind, Mode
 from firstline.case import Case, Comment, case_revision
 from firstline.config import BudgetConfig, FixConfig
 from firstline.connectors.code.catalog import FixRepoSpec, RepoSpec
 from firstline.connectors.code.fake import FakeCodeReader, FakeRepo
+from firstline.connectors.container_fake import FakeTestRunner
 from firstline.connectors.fake import FAKE_BOT_ID, FakeNotifier, FakeTicketSource
+from firstline.engine.fix_build_job import FixBuildJob
 from firstline.engine.fix_spec_job import FixSpecJob
 from firstline.engine.investigate_job import StageHooks
 from firstline.lanes.investigate import CheckedFinding
 from firstline.llm.ledger import Ledger
 from firstline.llm.pricing import Pricing
 from firstline.ports.agent import (
+    BuildReport,
     BuildRequest,
     BuildResult,
     Evidence,
@@ -42,11 +48,13 @@ from firstline.ports.agent import (
     SpecRequest,
     SpecResult,
 )
+from firstline.ports.codehost import OpenedPr, PullRequestDraft
+from firstline.ports.tests import TestRun, TestRunner
 from firstline.safety.redact import Redactor
 from firstline.safety.scrub import scrub
 from firstline.store import Job, JobQueue, SettingsStore, open_db
 from firstline.store.db import iso
-from firstline.store.fixes import FixSpecRow, FixStore
+from firstline.store.fixes import FixSpecRow, FixStatus, FixStore
 
 BOTS = frozenset({FAKE_BOT_ID})
 T0 = datetime(2026, 1, 1, 12, tzinfo=UTC)
@@ -61,10 +69,11 @@ TEST_PY = "def test_retry():\n    assert True\n"
 OWN_NOTE = "Firstline investigation: own-note-sentinel"
 
 
-def fix_repo(name: str = REPO, *, fix: bool = True) -> RepoSpec:
+def fix_repo(name: str = REPO, *, fix: bool = True, branch: str = "main") -> RepoSpec:
     return RepoSpec(
         name=name,
         url=f"file:///fake/{name}.git",
+        default_branch=branch,
         fix=FixRepoSpec(
             github=f"acme/{name}",
             fork=f"firstline-bot/{name}",
@@ -387,3 +396,247 @@ class FixEnv:
 
     def outbox(self) -> list[sqlite3.Row]:
         return self.conn.execute("SELECT kind, stage, outcome FROM outbox ORDER BY id").fetchall()
+
+
+# -- the build stage ------------------------------------------------------------------------
+
+APPROVER = "maya"
+GOOD_EDIT = ScriptedEdit(
+    tool="edit_file",
+    path="webhooks/retry.py",
+    old_text="line 10 of the retry loop\n",
+    new_text="line 10 of the retry loop, counter kept across passes\n",
+)
+NEW_TEST = ScriptedEdit(
+    tool="create_file",
+    path="tests/test_retry_attempts.py",
+    content="def test_three_attempts():\n    assert 3 == 3\n",
+)
+
+
+def build_report(**over: Any) -> BuildReport:
+    data: dict[str, Any] = {
+        "summary": "Moved the retry counter out of the loop.",
+        "tests_added": ["tests/test_retry_attempts.py"],
+    }
+    data.update(over)
+    return BuildReport.model_validate(data)
+
+
+def build_result(**over: Any) -> BuildResult:
+    data: dict[str, Any] = {
+        "report": build_report(),
+        "terminal": "completed",
+        "sdk_cost_usd": Decimal("2.10"),
+        "spend": spend(),
+        "turns": 12,
+    }
+    data.update(over)
+    return BuildResult.model_validate(data)
+
+
+def passing_run() -> TestRun:
+    return TestRun(exit_code=0, duration_s=1.5, output_tail="3 passed in 1.50s")
+
+
+class FakeCodeHost:
+    def __init__(self) -> None:
+        self.found: OpenedPr | None = None
+        self.fail: BaseException | None = None
+        self.opened: list[PullRequestDraft] = []
+
+    def find_pr(self, draft: PullRequestDraft) -> OpenedPr | None:
+        return self.found
+
+    def open_draft_pr(self, draft: PullRequestDraft) -> OpenedPr:
+        if self.fail is not None:
+            raise self.fail
+        self.opened.append(draft)
+        return OpenedPr(number=7, url="https://github.example.com/acme/acme-api/pull/7", head="h")
+
+
+class CallbackBuildAgent:
+    """A FixAgent whose build is a test function (it may call the tools or the checkpoint)."""
+
+    def __init__(self, fn: Callable[[BuildRequest], BuildResult]) -> None:
+        self.fn = fn
+        self.build_requests: list[BuildRequest] = []
+
+    def draft_spec(self, req: SpecRequest) -> SpecResult:
+        raise AssertionError("the build stage never drafts a spec")
+
+    def build_fix(self, req: BuildRequest) -> BuildResult:
+        self.build_requests.append(req)
+        return self.fn(req)
+
+
+class BuildEnv(FixEnv):
+    def __init__(
+        self,
+        *,
+        agent: FixAgent | None = None,
+        builds: dict[str, ScriptedBuild] | None = None,
+        runner: TestRunner | None = None,
+        cfg: FixConfig | None = None,
+        budget: BudgetConfig | None = None,
+        draft_pr_mode: Mode = Mode.SHADOW,
+        approvers: frozenset[str] = frozenset({APPROVER}),
+        config_kill_switch: bool = False,
+        spec_status: FixStatus | None = FixStatus.APPROVED,
+        found: CheckedFinding | None = None,
+        stored_hosts: frozenset[str] = ALLOWED_HOSTS,
+        branch: str = "main",
+    ) -> None:
+        """`branch`: the branch the catalog tracks for the repo.
+        `spec_status`: the spec row the build finds (APPROVED through `FixStore.approve`,
+        which queues the job; any other status gets a queued job by hand; None: no row)."""
+        scripted = (
+            builds
+            if builds is not None
+            else {KEY: ScriptedBuild(edits=[GOOD_EDIT, NEW_TEST], result=build_result())}
+        )
+        self.build_agent = FakeCodeAgent({}, builds=scripted)
+        super().__init__(
+            agent=agent if agent is not None else self.build_agent,
+            cfg=cfg,
+            budget=budget,
+            draft_pr_mode=draft_pr_mode,
+            slack=False,
+            config_kill_switch=config_kill_switch,
+            seed=False,
+            stored_hosts=stored_hosts,
+        )
+        self.host = FakeCodeHost()
+        self.fake_runner = FakeTestRunner({REPO: [passing_run()]})
+        self.runner: TestRunner = runner if runner is not None else self.fake_runner
+        spec = fix_repo().fix
+        assert spec is not None
+        self.wb = Writeback(
+            self.conn,
+            settings=self.settings,
+            queue=self.queue,
+            autonomy={**{k: Mode.AUTO for k in ActionKind}, ActionKind.DRAFT_PR: draft_pr_mode},
+            readers={"fake": self.source},
+            note_writers={"fake": self.source},
+            notifier=None,
+            slack_channel=None,
+            bot_account_ids=BOTS,
+            originals=self._originals,
+            allowed_hosts=ALLOWED_HOSTS,
+            clock=self.clock,
+            config_kill_switch=config_kill_switch,
+            code_host=self.host,
+            fix_repos={REPO: spec},
+            fixes=self.fixes,
+            approvers=approvers,
+        )
+        self.build_job = FixBuildJob(
+            queue=self.queue,
+            runs=self.runs,
+            ledger=self.ledger,
+            pricing=Pricing.load(),
+            agent=self.agent,
+            exporter=self.reader,
+            real=self.reader,
+            runner=self.runner,
+            repos={
+                REPO: fix_repo(branch=branch),
+                "docs-site": fix_repo("docs-site", fix=False),
+            },
+            cfg=self.cfg,
+            fixes=self.fixes,
+            settings_conn=self.conn,
+            clock=self.clock,
+            config_kill_switch=config_kill_switch,
+        )
+        self.build_job.attach(
+            StageHooks(
+                hold=self._hold,
+                submit=self._submit,
+                revision=self._revision,
+                stored=self._stored,
+                safe_error=lambda exc, r: f"{type(exc).__name__}: {exc}"[:200],
+            )
+        )
+        self.spec_id: int | None = None
+        self.seed_build(found, spec_status)
+
+    def seed_build(self, found: CheckedFinding | None, status: FixStatus | None) -> None:
+        """What the earlier stages leave: the verdict, the finding and (unless None) the
+        spec row in `status`, with its fix_build job queued."""
+        self._done_run(KEY, "triage", {"output": {"route": "bug"}, "outcomes": []})
+        agent = {"output": {"finding": (found or finding()).model_dump(mode="json")}}
+        self._done_run(KEY, "investigate", {"agent": agent, "outcomes": ["written"]})
+        if status is None:
+            self.queue.enqueue("fake", KEY, self.revision(), stage="fix_build")
+            return
+        self.spec_id = self.fixes.add(
+            source="fake",
+            key=KEY,
+            revision=self.revision(),
+            run_id="fix_spec-SUP-1",
+            repo=REPO,
+            status=FixStatus.PENDING,
+            spec=fix_spec().model_dump(mode="json"),
+        )
+        if status is FixStatus.APPROVED:
+            self.fixes.approve(self.spec_id, APPROVER, self.queue)
+            return
+        self.conn.execute("UPDATE fix_specs SET status=? WHERE id=?", (status.value, self.spec_id))
+        self.queue.enqueue("fake", KEY, self.revision(), stage="fix_build")
+
+    # -- running -----------------------------------------------------------------------------
+
+    def claim_stage(self, stage: str) -> Job:
+        job = self.queue.claim("w1", lease_seconds=900)
+        assert job is not None and job.stage == stage, job
+        return job
+
+    def run_build(self) -> Job:
+        """Claim and run the fix_build job; acked when it returns (as the worker does)."""
+        job = self.claim_stage("fix_build")
+        case, redactor = self.prepared(job)
+        self.build_job.run(job, case, redactor)
+        self.queue.ack(job)
+        return job
+
+    def run_pr(self) -> Job:
+        job = self.claim_stage("fix_pr")
+        case, redactor = self.prepared(job)
+        self.build_job.run_pr(job, case, redactor)
+        self.queue.ack(job)
+        return job
+
+    def approve_pr(self, approver: str = APPROVER) -> int:
+        """Click "Open draft PR" on the spec's suggested row; its outbox id."""
+        oid = self.spec().outbox_id
+        assert oid is not None
+        self.fixes.approve_pr(oid, approver, self.queue)
+        return oid
+
+    # -- reading -----------------------------------------------------------------------------
+
+    def lane_runs(self, lane: str) -> list[tuple[str, str, dict[str, Any]]]:
+        rows = self.conn.execute(
+            "SELECT run_id, status, output_json FROM runs WHERE lane=? ORDER BY rowid", (lane,)
+        ).fetchall()
+        return [
+            (r["run_id"], r["status"], json.loads(r["output_json"] or "null") or {}) for r in rows
+        ]
+
+    def build_run(self) -> tuple[str, str, dict[str, Any]]:
+        runs = self.lane_runs("fix_build")
+        assert len(runs) == 1, runs
+        return runs[0]
+
+    def spec(self) -> FixSpecRow:
+        assert self.spec_id is not None
+        row = self.fixes.get(self.spec_id)
+        assert row is not None
+        return row
+
+    def outbox_rows(self) -> list[sqlite3.Row]:
+        return self.conn.execute("SELECT * FROM outbox ORDER BY id").fetchall()
+
+    def proposal(self, row: sqlite3.Row) -> ActionProposal:
+        return ActionProposal.model_validate_json(row["payload_json"])

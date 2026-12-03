@@ -173,3 +173,32 @@ def test_renew_refused_after_reclaim_or_finish() -> None:
     assert q.is_current(newer)
     assert q.ack(newer)
     assert q.renew(newer) is False
+
+
+def test_rearm_requeues_only_a_finished_job() -> None:
+    q, _ = make()
+    args = ("jira", "ACME-1", "r1")
+    assert q.rearm(*args, stage="fix_pr") is False  # no such job
+    q.enqueue(*args, stage="fix_pr")
+    assert q.rearm(*args, stage="fix_pr") is False  # still queued
+    job = q.claim("w1")
+    assert job is not None
+    assert q.rearm(*args, stage="fix_pr") is False  # leased
+    assert q.ack(job)
+    assert q.rearm(*args, stage="triage") is False  # another stage
+    assert q.rearm(*args, stage="fix_pr") is True
+    again = q.claim("w1")
+    assert again is not None
+    assert (again.id, again.attempts, again.fence) == (job.id, 1, job.fence + 1)
+    assert not q.ack(job)  # the old fence is stale
+    assert q.fail(again, "gone", retryable=False)
+    assert q.rearm(*args, stage="fix_pr") is True  # dead jobs too
+    row = q._conn.execute(  # pyright: ignore[reportPrivateUsage]
+        "SELECT state, attempts, last_error, lease_owner FROM jobs WHERE id=?", (job.id,)
+    ).fetchone()
+    assert (row["state"], row["attempts"], row["last_error"], row["lease_owner"]) == (
+        "queued",
+        0,
+        None,
+        None,
+    )

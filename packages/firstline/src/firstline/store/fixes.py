@@ -156,19 +156,23 @@ class FixStore:
         expect: Collection[FixStatus],
         build_run_id: str | None = None,
         outbox_id: int | None = None,
+        reasons: Sequence[str] | None = None,
     ) -> bool:
-        """Move to `to` only while the status is in `expect`; False if it was not."""
+        """Move to `to` only while the status is in `expect`; False if it was not. `reasons`,
+        when given, replace the stored ones (why a build failed, say)."""
         if not expect:
             return False
         cur = self._conn.execute(
             "UPDATE fix_specs SET status=?, updated_at=?,"
-            " build_run_id=COALESCE(?, build_run_id), outbox_id=COALESCE(?, outbox_id)"
+            " build_run_id=COALESCE(?, build_run_id), outbox_id=COALESCE(?, outbox_id),"
+            " reasons_json=COALESCE(?, reasons_json)"
             f" WHERE id=? AND status IN ({_marks(expect)})",
             (
                 to.value,
                 iso(self._clock()),
                 build_run_id,
                 outbox_id,
+                None if reasons is None else json.dumps(list(reasons)),
                 spec_id,
                 *(s.value for s in expect),
             ),
@@ -242,6 +246,12 @@ class FixStore:
         return len(rows)
 
     def approve_pr(self, outbox_id: int, approver: str, queue: JobQueue) -> None:
+        """Record the "Open draft PR" click on a built spec's suggested row and queue `fix_pr`.
+
+        A click after an earlier `fix_pr` job ended without opening the PR (the spec is still
+        built: the approver was removed, the mirror lost the base commit, the job died) takes
+        that job's place: the approval names the new approver and the finished job is queued
+        again. While the job waits or runs, a further click is refused."""
         with transaction(self._conn):
             r = self._conn.execute(
                 "SELECT id, source, key, revision FROM fix_specs"
@@ -250,15 +260,26 @@ class FixStore:
             ).fetchone()
             if r is None:
                 raise FixStateError("spec is not built")
-            try:
+            args: tuple[str, str, str] = (r["source"], r["key"], r["revision"])
+            now = iso(self._clock())
+            if self.pr_approver(outbox_id) is None:
+                try:
+                    self._conn.execute(
+                        "INSERT INTO fix_approvals (outbox_id, approver, created_at)"
+                        " VALUES (?, ?, ?)",
+                        (outbox_id, approver, now),
+                    )
+                except sqlite3.IntegrityError as exc:
+                    raise FixStateError("pull request already approved") from exc
+                if not (queue.enqueue(*args, stage="fix_pr") or queue.rearm(*args, stage="fix_pr")):
+                    raise FixStateError("a pull request job already exists for this spec")
+            else:
+                if not queue.rearm(*args, stage="fix_pr"):
+                    raise FixStateError("pull request already approved")
                 self._conn.execute(
-                    "INSERT INTO fix_approvals (outbox_id, approver, created_at) VALUES (?, ?, ?)",
-                    (outbox_id, approver, iso(self._clock())),
+                    "UPDATE fix_approvals SET approver=?, created_at=? WHERE outbox_id=?",
+                    (approver, now, outbox_id),
                 )
-            except sqlite3.IntegrityError as exc:
-                raise FixStateError("pull request already approved") from exc
-            if not queue.enqueue(r["source"], r["key"], r["revision"], stage="fix_pr"):
-                raise FixStateError("a pull request job already exists for this spec")
             audit(
                 self._conn,
                 actor=f"ui:{approver}",

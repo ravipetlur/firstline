@@ -243,3 +243,78 @@ def test_approve_pr_rolls_back_when_a_pr_job_already_exists() -> None:
         store.approve_pr(oid, "maya", queue)
     assert store.pr_approver(oid) is None
     assert _audits(conn, "fix.pr_approved") == []
+
+
+def test_transition_records_reasons_only_when_given() -> None:
+    conn, store, _ = _store()
+    sid = _add(store, FixStatus.BUILDING)
+    assert store.transition(
+        sid, FixStatus.FAILED, expect={FixStatus.BUILDING}, reasons=["no_change"]
+    )
+    row = store.get(sid)
+    assert row is not None
+    assert (row.status, row.reasons) == (FixStatus.FAILED, ["no_change"])
+    other = _add(store, FixStatus.APPROVED, rev="r2")
+    assert store.transition(other, FixStatus.BUILDING, expect={FixStatus.APPROVED})
+    kept = store.get(other)
+    assert kept is not None and kept.reasons == ["why"]
+
+
+def _built_and_approved(final: str) -> tuple[sqlite3.Connection, FixStore, JobQueue, int]:
+    """A built spec whose suggested row was approved, and whose fix_pr job then ended
+    (`done`: acked without opening; `dead`: failed for good)."""
+    conn, store, queue = _store()
+    sid = _add(store)
+    oid = _outbox(conn)
+    store.set_outbox(sid, oid)
+    store.transition(sid, FixStatus.BUILT, expect={FixStatus.PENDING})
+    store.approve_pr(oid, "maya", queue)
+    job = queue.claim("w1")
+    assert job is not None and job.stage == "fix_pr"
+    if final == "done":
+        assert queue.ack(job)
+    else:
+        assert queue.fail(job, "base commit not in mirror", retryable=False)
+    return conn, store, queue, oid
+
+
+@pytest.mark.parametrize("final", ["done", "dead"])
+def test_approve_pr_again_after_the_pr_job_ended_rearms_it(final: str) -> None:
+    conn, store, queue, oid = _built_and_approved(final)
+    store.approve_pr(oid, "omar", queue)
+    assert store.pr_approver(oid) == "omar"
+    row = conn.execute(
+        "SELECT state, attempts, last_error FROM jobs WHERE stage='fix_pr'"
+    ).fetchone()
+    assert (row["state"], row["attempts"], row["last_error"]) == ("queued", 0, None)
+    assert _jobs(conn, "fix_pr") == 1
+    audits = _audits(conn, "fix.pr_approved")
+    assert [json.loads(a["detail_json"])["approver"] for a in audits] == ["maya", "omar"]
+    assert audits[1]["actor"] == "ui:omar"
+    # While that job waits, a further click is refused and changes nothing.
+    with pytest.raises(FixStateError, match="already approved"):
+        store.approve_pr(oid, "maya", queue)
+    assert store.pr_approver(oid) == "omar"
+    assert len(_audits(conn, "fix.pr_approved")) == 2
+
+
+def test_approve_pr_again_refused_while_the_pr_job_runs() -> None:
+    conn, store, queue = _store()
+    sid = _add(store)
+    oid = _outbox(conn)
+    store.set_outbox(sid, oid)
+    store.transition(sid, FixStatus.BUILT, expect={FixStatus.PENDING})
+    store.approve_pr(oid, "maya", queue)
+    assert queue.claim("w1") is not None  # leased: the resubmission is in flight
+    with pytest.raises(FixStateError, match="already approved"):
+        store.approve_pr(oid, "omar", queue)
+    assert store.pr_approver(oid) == "maya"
+
+
+def test_approve_pr_again_refused_once_the_pr_opened() -> None:
+    conn, store, queue, oid = _built_and_approved("done")
+    sid = conn.execute("SELECT id FROM fix_specs").fetchone()["id"]
+    store.transition(sid, FixStatus.OPENED, expect={FixStatus.BUILT})
+    with pytest.raises(FixStateError, match="not built"):
+        store.approve_pr(oid, "omar", queue)
+    assert store.pr_approver(oid) == "maya"

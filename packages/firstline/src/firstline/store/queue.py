@@ -136,6 +136,17 @@ class JobQueue:
         ).fetchone()
         return row is not None
 
+    def rearm(self, source: str, key: str, revision: str, stage: str) -> bool:
+        """Queue a finished (`done` or `dead`) job again with a fresh attempt budget; False when
+        there is no such job or it is still queued or leased."""
+        cur = self._conn.execute(
+            "UPDATE jobs SET state='queued', attempts=0, last_error=NULL, lease_owner=NULL,"
+            " lease_expires_at=NULL WHERE source=? AND key=? AND revision=? AND stage=?"
+            " AND state IN ('done', 'dead')",
+            (source, key, revision, stage),
+        )
+        return cur.rowcount == 1
+
     def requeue_dead(self) -> int:
         """Return every dead job to the queue with a fresh attempt budget."""
         cur = self._conn.execute(
