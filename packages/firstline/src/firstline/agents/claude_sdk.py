@@ -639,11 +639,15 @@ def fix_mcp_tools(tools: FixTools, redactor: Redactor, max_chars: int) -> list[S
     minutes, and the event loop must keep serving the watchdog (lease renewal, kill switch)
     and the hooks meanwhile.
 
-    The calls run one at a time. The SDK starts a task for each MCP request, so calls the
-    CLI sends in parallel would otherwise run on parallel threads against tools that check
-    and then change the scratch tree. One `asyncio.Lock` per tool set is held across the
-    whole call: a waiting call holds no thread (the loop stays free), and a call cancelled
-    while it waits never starts. A lock inside the tools is a second layer, not relied on.
+    The tools never run two calls at once. The SDK starts a task for each MCP request, so
+    calls the CLI sends in parallel would otherwise run on parallel threads against tools
+    that check and then change the scratch tree. Each call takes a turn (one `asyncio.Lock`
+    per tool set) before its thread starts and gives it back only after that thread has
+    returned. A call waiting for its turn holds no thread (the loop stays free), and one
+    cancelled while it waits never starts. A thread cannot be stopped, so a call cancelled
+    while its thread runs keeps the turn until the thread returns (whatever further
+    cancellations arrive), drops the thread's answer, and then raises `CancelledError`. A
+    lock inside the tools is a second layer, not relied on.
 
     Only the tool runs on the worker thread: its answer is capped and redacted back on the
     event loop thread (as for the read-only tools), because the request's `Redactor` records
@@ -656,8 +660,12 @@ def fix_mcp_tools(tools: FixTools, redactor: Redactor, max_chars: int) -> list[S
     async def threaded(run: Callable[[], str]) -> dict[str, Any]:
         failed = False
         async with turn:
+            worker = asyncio.create_task(asyncio.to_thread(run))
             try:
-                text = await asyncio.to_thread(run)
+                text = await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                await _wait_out(worker)  # keep the turn until the thread has returned
+                raise
             except ToolError as exc:  # a refusal meant for the model; capped and redacted
                 text, failed = str(exc), True
             except Exception as exc:  # the message may carry data; the model gets the type
@@ -722,6 +730,18 @@ def fix_mcp_tools(tools: FixTools, redactor: Redactor, max_chars: int) -> list[S
             _schema({}, []),
         )(view_diff),
     ]
+
+
+async def _wait_out(worker: asyncio.Task[str]) -> None:
+    """Wait until `worker` (a tool call on a thread) has finished, through any cancellation,
+    and drop its answer. The caller re-raises the cancellation it is handling."""
+    while not worker.done():
+        try:
+            await asyncio.wait({worker})
+        except asyncio.CancelledError:
+            continue  # the thread is still in the tools: the turn is not free yet
+    if not worker.cancelled():
+        worker.exception()  # retrieved, so asyncio never logs it as unhandled
 
 
 def _str_args(args: Mapping[str, object], *names: str) -> tuple[str, ...]:

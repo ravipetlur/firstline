@@ -1255,15 +1255,18 @@ class _Overlap(_FixTools):
         self.active = 0
         self.most = 0
         self.started: list[str] = []
+        self.events: list[str] = []  # "start <tool>" / "end <tool>", in the order they happen
 
     def _work(self, name: str) -> str:
         with self._count:
             self.started.append(name)
+            self.events.append(f"start {name}")
             self.active += 1
             self.most = max(self.most, self.active)
         time.sleep(self._hold)
         with self._count:
             self.active -= 1
+            self.events.append(f"end {name}")
         return f"{name} done"
 
     def edit_file(self, path: str, old_text: str, new_text: str) -> str:
@@ -1335,6 +1338,41 @@ def test_cancelled_queued_fix_tool_call_never_starts() -> None:
     result = asyncio.run(main())
     assert result == {"content": [{"type": "text", "text": "run_tests done"}]}
     assert tools.started == ["run_tests"]
+
+
+@pytest.mark.parametrize("cancels", [1, 2])
+def test_cancelled_running_fix_tool_call_keeps_the_turn_until_its_thread_returns(
+    cancels: int,
+) -> None:
+    """A worker thread cannot be stopped: a running call that is cancelled (again while it
+    waits for its thread, too) keeps the turn until its thread has returned, so the next
+    call never runs beside it."""
+    tools = _Overlap(hold=0.3)
+    defs = {t.name: t for t in fix_mcp_tools(tools, Redactor("c", b"k"), 20000)}
+
+    async def main() -> dict[str, Any]:
+        running = asyncio.create_task(defs["run_tests"].handler({}))
+        await asyncio.sleep(0.05)  # its worker thread is inside the tools now
+        queued = asyncio.create_task(
+            defs["edit_file"].handler({"path": "src/a.py", "old_text": "a", "new_text": "b"})
+        )
+        for _ in range(cancels):
+            await asyncio.sleep(0.05)
+            running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+        assert tools.events == ["start run_tests", "end run_tests"]  # it ran to the end
+        return await queued
+
+    result = asyncio.run(main())
+    assert result == {"content": [{"type": "text", "text": "edit_file done"}]}
+    assert tools.most == 1
+    assert tools.events == [
+        "start run_tests",
+        "end run_tests",
+        "start edit_file",
+        "end edit_file",
+    ]
 
 
 def test_fix_mcp_tools_wrap_fix_tools() -> None:
