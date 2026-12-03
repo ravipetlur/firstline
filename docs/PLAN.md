@@ -358,8 +358,23 @@ The owner decided these for the fix lane. Spec: [design-history/specs/2026-12-03
 | F10 | Tests run on the redacted copy, even though some suites will fail or not start |
 | F11 | A built change that is never sent expires after `spec_ttl_days` (7), and an approver can Withdraw a fix (optional reason, audited) so its ticket is never blocked for good |
 | F12 | A configured `draft_pr: auto` acts as `suggest` until reviews clear the agreement bar; `firstline doctor` says so |
-| F13 | Tests the agent writes can print real binary files from the test copy into output the model reads. This stays a documented limit (README, "Known limits") and is closed with Firstline's own agent loop |
+| F13 | Tests the agent writes can print real binary files from the test copy into output the model reads. Closed with Firstline's own agent loop (3 Dec 2026): test output shaped like a byte dump is withheld before it reaches the model or storage. A disguised or short dump is a documented limit (README, "Known limits") |
 | F14 | **Open, checked at the end of v0.5:** whether the bot is also refused `Pipfile`, `bun.lockb`, `npm-shrinkwrap.json`, `requirements/*.txt`, `bitbucket-pipelines.yml`, `.drone.yml`, `appveyor.yml` and `.gitlab/**`. `Makefile`, `tox.ini`, `Dockerfile` and `conftest.py` stay editable |
+
+### Agent loop (3 Dec 2026)
+
+The owner decided these for Firstline's own agent loop. Spec: [design-history/specs/2026-12-03-agent-loop-design.md](design-history/specs/2026-12-03-agent-loop-design.md).
+
+| # | Decision |
+| --- | --- |
+| L1 | `code_agent.backend` is `local` (default) or `claude_sdk`. One setting for every agent lane, no per-lane override |
+| L2 | The local loop runs on Claude, OpenAI or Gemini through a new `converse` method on each provider |
+| L3 | Every guard around the SDK backend carries over unchanged: tool allowlists, path confinement, redaction and cap of every result, spend and kill switch |
+| L4 | `code_agent.api_key` and `base_url` default together from the `llm` block, and only for the same provider. Under `local`, per-lane keys are refused |
+| L5 | OpenAI calls send `store: false` |
+| L6 | `doctor` self-tests the local backend for free, and `doctor --live` makes one small paid tool call per model |
+| L7 | No change to the released prompts: `investigate@1`, `fix_spec@1` and `fix_build@1` are reused |
+| L8 | F13 is closed with this project: byte-dump-shaped test output is withheld on both backends |
 
 ### Decided by constraint or review
 

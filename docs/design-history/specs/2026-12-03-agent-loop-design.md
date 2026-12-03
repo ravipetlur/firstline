@@ -477,7 +477,7 @@ container.
 ```yaml
 code_agent:
   backend: local        # local (default) | claude_sdk
-  # local only; each defaults to the llm block when it is the same provider
+  # local only; api_key and base_url default together from the llm block, when it is the same provider
   provider: null        # anthropic | openai | gemini; null = llm.provider
   api_key: null         # null = llm.api_key if same provider, else the provider's env var
   base_url: null        # openai only
@@ -557,8 +557,8 @@ local backend cannot import it. These move to a new SDK-free `agents/common.py`:
 - the cap-and-redact text helper.
 
 `claude_sdk.py` imports them back and keeps every public name it has today, so its tests and
-the canary pass unchanged. The local profiles and the `StructuredOutput` tool spec live in
-`agents/local/`.
+the canary pass unchanged. The local profiles live in `agents/guard.py` (derived with
+`bare_profile`), and the `StructuredOutput` tool spec lives in `agents/local/`.
 
 ### Import contracts
 
