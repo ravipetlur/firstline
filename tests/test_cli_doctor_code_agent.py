@@ -19,7 +19,7 @@ from firstline.llm.converse import (
     ToolCall,
 )
 from firstline.llm.fake import FakeProvider
-from firstline.llm.types import Usage
+from firstline.llm.types import LLMRejected, Usage
 
 ENV: dict[str, str | None] = {
     "ANTHROPIC_API_KEY": "sk-test",
@@ -104,6 +104,23 @@ def test_doctor_model_lookup_false_error_none_warning(
     _, out, _ = _run(monkeypatch, _config(tmp_path), provider=_Provider(available))
     assert line in out, out
     assert ("error: code agent:" in out) == (code == 1), out
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_doctor_rejected_key_is_an_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    class Rejecting(_Provider):
+        def model_available(self, model: str) -> bool | None:
+            self.looked_up.append(model)
+            raise LLMRejected(status, "vendor detail jane.doe@acme.example")
+
+    _, out, p = _run(monkeypatch, _config(tmp_path), provider=Rejecting())
+    assert p.looked_up
+    for model in p.looked_up:
+        assert f"error: code agent: the provider rejected the key for {model}" in out, out
+    assert "could not be confirmed" not in out and "could not look up" not in out, out
+    assert "acme.example" not in out, out
 
 
 def test_doctor_local_key_and_pricing_errors(

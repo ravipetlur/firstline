@@ -23,6 +23,8 @@ Subclass `ToolProviderContract`, set `__test__ = True`, and provide two fixtures
 - `respond_refusal()`: a refusal that reports usage.
 - `respond_model(found)`: the model lookup finds `MODEL` (True), answers 404 (False), or fails
   some other way (None).
+- `respond_model_status(code)`: the model lookup answers the vendor's error response with that
+  HTTP status, its message holding vendor text.
 - `bodies()`: the JSON bodies of the model requests sent, in order.
 - `last_timeout()`: the per-request timeout, in seconds, that the adapter gave the SDK client
   for the last request, read through a spy on the client. `SpyClient` below is such a spy for
@@ -381,6 +383,19 @@ class ToolProviderContract:
         for found in (True, False, None):
             mock.respond_model(found)
             assert provider.model_available(MODEL) is found
+
+    @pytest.mark.parametrize("status", [401, 403])
+    def test_model_available_rejected_key(
+        self, provider: ToolProvider, mock: Any, status: int
+    ) -> None:
+        """A key the provider rejects is an error, not "could not say": `LLMRejected` with the
+        status, no vendor text, nothing chained."""
+        mock.respond_model_status(status)
+        with pytest.raises(LLMRejected) as rejected:
+            provider.model_available(MODEL)
+        assert rejected.value.status == status
+        assert "acme.example" not in str(rejected.value)
+        assert rejected.value.__cause__ is None and rejected.value.__suppress_context__
 
     @pytest.mark.parametrize("case", ["429", "500", "timeout", "400", "404", "refusal"])
     def test_error_mapping(self, provider: ToolProvider, mock: Any, case: str) -> None:

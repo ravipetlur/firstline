@@ -130,6 +130,13 @@ class AnthropicConverseMock:
         body["stop_details"] = {"type": "refusal", "category": "cyber", "explanation": None}
         self.serve(body)
 
+    def respond_model_status(self, code: int) -> None:
+        kind = {401: "authentication_error", 403: "permission_error"}.get(code, "api_error")
+        error = {"type": kind, "message": "vendor detail jane.doe@acme.example"}
+        self.model_route.mock(
+            return_value=httpx.Response(code, json={"type": "error", "error": error})
+        )
+
     def respond_model(self, found: bool | None) -> None:
         if found is True:
             info = {

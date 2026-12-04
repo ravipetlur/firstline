@@ -51,8 +51,8 @@ propagates as is, so a transport error is `LLMRetryable`, with `maybe_billed=Fal
 a `ConnectError` or `ConnectTimeout` (nothing was sent). Messages carry the exception's type name
 only, raised `from None`.
 
-`model_available` calls `models.get(model=...)`: a model gives True, a 404 False, any other error
-None.
+`model_available` calls `models.get(model=...)`: a model gives True, a 404 False, a 401 or 403
+(the key was refused) raises `LLMRejected(status)`, any other error None.
 """
 
 from __future__ import annotations
@@ -86,6 +86,7 @@ from firstline.llm.types import (
 )
 
 _TIMEOUT_MS = 120_000
+_AUTH_FAILURES = frozenset({401, 403})  # the key was refused: `model_available` raises
 _BLOCKED = {"SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "IMAGE_SAFETY"}
 # `xhigh` and `max` map to the highest level Gemini accepts.
 _LEVELS = {"low": "LOW", "medium": "MEDIUM", "high": "HIGH", "xhigh": "HIGH", "max": "HIGH"}
@@ -407,6 +408,8 @@ class GeminiProvider:
         try:
             self._client.models.get(model=model)
         except errors.APIError as exc:
+            if exc.code in _AUTH_FAILURES:
+                raise LLMRejected(exc.code) from None
             return False if exc.code == 404 else None
         except Exception as exc:
             if _is_transport_error(exc):

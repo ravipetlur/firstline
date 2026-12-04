@@ -112,6 +112,11 @@ class GeminiConverseMock:
     def respond_refusal(self) -> None:
         self.serve(_response([], "SAFETY", usage=Usage(11, 7)))
 
+    def respond_model_status(self, code: int) -> None:
+        status = {401: "UNAUTHENTICATED", 403: "PERMISSION_DENIED"}.get(code, "UNKNOWN")
+        error = {"code": code, "message": "vendor detail jane.doe@acme.example", "status": status}
+        self.model_route.mock(return_value=httpx.Response(code, json={"error": error}))
+
     def respond_model(self, found: bool | None) -> None:
         if found is True:
             self.model_route.mock(

@@ -161,6 +161,10 @@ class OpenAIConverseMock:
         output = [{**_message(""), "content": [refusal]}]
         self.serve(_response(output, usage=Usage(11, 7)))
 
+    def respond_model_status(self, code: int) -> None:
+        error = {"message": "vendor detail jane.doe@acme.example", "type": "x", "code": None}
+        self.model_route.mock(return_value=httpx.Response(code, json={"error": error}))
+
     def respond_model(self, found: bool | None) -> None:
         if found is True:
             info = {"id": MODEL, "object": "model", "created": 0, "owned_by": "acme"}
@@ -573,6 +577,18 @@ def test_model_available_on_a_compat_server_is_none_for_404_and_errors(
     for found in (False, None):
         mock.respond_model(found)
         assert provider.model_available(MODEL) is None
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_model_available_on_a_compat_server_rejects_a_refused_key(
+    compat: tuple[OpenAIProvider, OpenAIConverseMock], status: int
+) -> None:
+    """An auth failure is unambiguous on any endpoint: a compat server's too."""
+    provider, mock = compat
+    mock.respond_model_status(status)
+    with pytest.raises(LLMRejected) as rejected:
+        provider.model_available(MODEL)
+    assert rejected.value.status == status
 
 
 def test_model_available_connection_error_is_none(

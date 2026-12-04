@@ -47,7 +47,7 @@ from firstline.lanes.rules import RuleSet
 from firstline.llm.converse import ConverseEffort, ToolProvider
 from firstline.llm.pricing import Pricing
 from firstline.llm.registry import build_tool_provider
-from firstline.llm.types import UnknownModelError
+from firstline.llm.types import LLMRejected, UnknownModelError
 from firstline.store import JobQueue, SettingsStore, open_db
 
 if TYPE_CHECKING:
@@ -467,6 +467,9 @@ def _doctor_local_agent(
         for model in models:
             try:
                 found = tool_provider.model_available(model)
+            except LLMRejected:
+                errors.append(f"code agent: the provider rejected the key for {model}")
+                continue
             except Exception as exc:
                 found = None
                 warnings.append(

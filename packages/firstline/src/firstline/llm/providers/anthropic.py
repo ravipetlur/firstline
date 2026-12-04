@@ -59,7 +59,8 @@ exception's type name only, and the vendor exception is not chained, so vendor t
 echo the request) never reaches a log.
 
 `model_available` calls `models.retrieve(model)` (`GET /v1/models/{model_id}`): a model gives
-True, `NotFoundError` False, and any other `APIError` None.
+True, `NotFoundError` False, a 401 or 403 (the key was refused) raises `LLMRejected(status)`, and
+any other `APIError` None.
 """
 
 from __future__ import annotations
@@ -96,6 +97,7 @@ from firstline.llm.types import (
 
 _BETAS = ["server-side-fallback-2026-07-01"]
 _TIMEOUT_S = 120.0
+_AUTH_FAILURES = frozenset({401, 403})  # the key was refused: `model_available` raises
 _RETRYABLE = (
     anthropic.RateLimitError,
     anthropic.InternalServerError,
@@ -342,6 +344,10 @@ class AnthropicProvider:
             self._client.models.retrieve(model)
         except anthropic.NotFoundError:
             return False
+        except anthropic.APIStatusError as exc:
+            if exc.status_code in _AUTH_FAILURES:
+                raise LLMRejected(exc.status_code) from None
+            return None
         except anthropic.APIError:
             return None
         return True

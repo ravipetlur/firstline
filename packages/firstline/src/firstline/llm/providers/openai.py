@@ -57,7 +57,8 @@ exception's type name only, raised `from None`.
 
 `model_available` calls `models.retrieve(model)`: a model gives True, `NotFoundError` False, any
 other `APIError` None; with a `base_url`, a 404 or any error gives None (compat servers rarely
-implement the lookup).
+implement the lookup). A 401 or 403 (the key was refused) raises `LLMRejected(status)` on any
+endpoint.
 """
 
 from __future__ import annotations
@@ -102,6 +103,7 @@ from firstline.llm.types import (
 )
 
 _TIMEOUT_S = 120.0
+_AUTH_FAILURES = frozenset({401, 403})  # the key was refused: `model_available` raises
 _RETRYABLE = (
     openai.RateLimitError,
     openai.InternalServerError,
@@ -511,6 +513,10 @@ class OpenAIProvider:
             self._client.models.retrieve(model)
         except openai.NotFoundError:
             return None if self._compat else False
+        except openai.APIStatusError as exc:
+            if exc.status_code in _AUTH_FAILURES:  # unambiguous on any endpoint
+                raise LLMRejected(exc.status_code) from None
+            return None
         except openai.APIError:
             return None
         return True
