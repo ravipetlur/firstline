@@ -56,7 +56,8 @@ DENY_SEGMENTS: tuple[str, ...] = (
 
 _MAX_PATH = 1024
 _MAX_GLOB = 256
-_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+# C0 and C1 controls and the two Unicode line breaks: never part of a path or a shown name.
+CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
 
@@ -64,7 +65,7 @@ def normalize_path(path: str) -> str:
     """Return a clean repo-relative path or raise `PathNotAllowedError`."""
     if not path or len(path) > _MAX_PATH:
         raise PathNotAllowedError("path is empty or too long")
-    if "\\" in path or _CONTROL_RE.search(path):
+    if "\\" in path or CONTROL_RE.search(path):
         raise PathNotAllowedError("path contains forbidden characters")
     if path.startswith("/") or _DRIVE_RE.match(path):
         raise PathNotAllowedError("absolute paths are not allowed")
@@ -83,7 +84,7 @@ def validate_glob(glob: str) -> str:
     """
     if len(glob) > _MAX_GLOB:
         raise InvalidRequestError("glob is too long")
-    if "\\" in glob or _CONTROL_RE.search(glob):
+    if "\\" in glob or CONTROL_RE.search(glob):
         raise InvalidRequestError("glob contains forbidden characters")
     if glob.startswith("/"):
         glob = glob[1:]

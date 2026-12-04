@@ -6,8 +6,8 @@ itself:
 
 - A path is resolved with symlinks followed and must stay under the resolved root, so a
   symlink never leads out. Paths on the code reader's secret deny list are refused, as the
-  path given and as it resolves. Only regular files are read, opened without following a
-  final symlink.
+  path given and as it resolves; an absolute path is checked only as it resolves. Only
+  regular files are read, opened without following a final symlink.
 - Directory walks (Grep, Glob) use `os.scandir` and never follow a symlink.
 - A key outside the tool's arguments is refused. A null is an absent argument; a wrongly
   typed number is the default and an out-of-range one is clamped; other wrong values raise
@@ -22,7 +22,6 @@ dropped, no line for a final newline), which is what the investigate evidence ch
 from __future__ import annotations
 
 import os
-import re
 import stat
 import time
 from collections.abc import Callable, Iterator, Mapping
@@ -34,7 +33,13 @@ import regex as rx
 from firstline.llm.converse import ToolSpec
 from firstline.ports.agent import ToolError
 from firstline.ports.code import InvalidRequestError, PathNotAllowedError
-from firstline.safety.paths import glob_match, is_denied, normalize_path, validate_glob
+from firstline.safety.paths import (
+    CONTROL_RE,
+    glob_match,
+    is_denied,
+    normalize_path,
+    validate_glob,
+)
 from firstline.safety.regexcheck import check_regex
 from firstline.safety.textfile import decode, is_binary, split_lines
 
@@ -68,7 +73,6 @@ READ_MAX_BYTES = 20_000_000
 _LINE_CUT = "…[line cut]"
 _NOTE_ROOM = 120  # characters kept free for a closing note
 _OUTPUT_MODES = ("files_with_matches", "content", "count")
-_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f  ]")
 # Arguments of the SDK's built-ins: the only names an error may repeat.
 _KNOWN_ARGS = frozenset(
     {
@@ -187,7 +191,7 @@ def _check_keys(args: Mapping[str, object], allowed: frozenset[str]) -> None:
 
 def _shown(rel: str) -> str:
     """A root-relative path that is safe to put on one output line."""
-    if _CONTROL_RE.search(rel) or not _encodable(rel):
+    if CONTROL_RE.search(rel) or not _encodable(rel):
         return rel.encode("unicode_escape").decode("ascii")
     return rel
 
@@ -250,8 +254,9 @@ class FileTools:
     def _resolve(self, given: str) -> tuple[Path, str]:
         """The resolved path and its root-relative form ("" for the root itself).
 
-        Refuses a path that resolves outside the root, or whose given or resolved form names
-        a deny-listed segment.
+        Refuses a path that resolves outside the root, or whose given (relative) or resolved
+        form names a deny-listed segment. An absolute path's given form is not checked: it is
+        resolved first, so a symlinked directory in it is seen only as its target.
         """
         try:
             candidate = Path(given)

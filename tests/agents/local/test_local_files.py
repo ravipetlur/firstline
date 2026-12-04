@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from firstline.agents.local import files
 from firstline.agents.local.files import (
     FILE_TOOL_SPECS,
     GLOB_MAX,
@@ -152,7 +153,7 @@ def test_read_one_huge_line_cut_not_withheld(root: Path) -> None:
 def test_read_crlf_bom_no_final_newline_numbering_matches_split_lines(root: Path) -> None:
     raw = b"\xef\xbb\xbfalpha\r\nbeta\r\n\r\ngamma\xff"
     put(root, "w.txt", raw)
-    lines = split_lines(raw.decode("utf-8", errors="replace").removeprefix("﻿"))
+    lines = split_lines(raw.decode("utf-8", errors="replace").removeprefix("\ufeff"))
     t = tools(root)
     out = t.read({"file_path": "w.txt"}).splitlines()
     assert out == [f"{i:>6}\t{ln}" for i, ln in enumerate(lines, 1)]
@@ -162,6 +163,19 @@ def test_read_crlf_bom_no_final_newline_numbering_matches_split_lines(root: Path
     # A trailing newline adds no line.
     put(root, "x.txt", "a\nb\n")
     assert len(tools(root).read({"file_path": "x.txt"}).splitlines()) == 2
+
+
+def test_read_refuses_a_file_over_read_max_bytes(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file past READ_MAX_BYTES is refused rather than loaded whole to number its lines."""
+    monkeypatch.setattr(files, "READ_MAX_BYTES", 16)
+    put(root, "small.txt", "x" * 16)
+    put(root, "big.txt", "x" * 17)
+    assert tools(root).read({"file_path": "small.txt"}) == "     1\t" + "x" * 16
+    with pytest.raises(ToolError) as e:
+        tools(root).read({"file_path": "big.txt"})
+    assert str(e.value) == "file is too large to read"
 
 
 def test_read_binary_refused(root: Path) -> None:
@@ -194,62 +208,88 @@ def test_read_caps_at_2000_lines(root: Path) -> None:
 # --- arguments -----------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "args",
-    [
-        {"limit": "abc"},
-        {"limit": -5},
-        {"limit": 0},
-        {"limit": 10**9},
-        {"limit": True},
-        {"limit": 1.5},
-        {"limit": None},
-        {"limit": [1]},
-        {"offset": -5},
-        {"offset": 0},
-        {"offset": "abc"},
-        {"offset": 10**30},
-        {"offset": None},
-        {"offset": {"a": 1}},
-    ],
-)
-def test_wrong_typed_and_out_of_range_args_read(root: Path, args: dict[str, object]) -> None:
-    put(root, "a.txt", "one\ntwo\n")
-    out = tools(root).read({"file_path": "a.txt", **args})
-    assert isinstance(out, str) and out
+_ALL = "     1\tone\n     2\ttwo"
+_FIRST = "     1\tone\n[showing lines 1-1 of 2; call Read with offset=2 to read on]"
+_PAST = "[offset is past the end; the file has 2 lines]"
 
 
 @pytest.mark.parametrize(
-    "args",
+    ("args", "expected"),
     [
-        {"head_limit": 10**9},
-        {"head_limit": -1},
-        {"head_limit": 0},
-        {"head_limit": "x"},
-        {"head_limit": True},
-        {"head_limit": None},
-        {"context": True},
-        {"context": -3},
-        {"context": 10**9},
-        {"context": "2"},
-        {"context": None},
-        {"output_mode": None},
-        {"output_mode": 5},
-        {"glob": None},
-        {"glob": 3},
-        {"glob": ""},
-        {"path": None},
-        {"path": ""},
-        {"path": 5},
+        # A wrongly typed number (a bool included) or a null is the default...
+        ({"limit": "abc"}, _ALL),
+        ({"limit": True}, _ALL),
+        ({"limit": 1.5}, _ALL),
+        ({"limit": None}, _ALL),
+        ({"limit": [1]}, _ALL),
+        ({"offset": "abc"}, _ALL),
+        ({"offset": None}, _ALL),
+        ({"offset": {"a": 1}}, _ALL),
+        # ...and an out-of-range one is clamped: limit to 1..2000, offset to 1 and up.
+        ({"limit": -5}, _FIRST),
+        ({"limit": 0}, _FIRST),
+        ({"limit": 10**9}, _ALL),
+        ({"offset": -5}, _ALL),
+        ({"offset": 0}, _ALL),
+        ({"offset": 10**30}, _PAST),
     ],
 )
-def test_wrong_typed_and_out_of_range_args_grep(root: Path, args: dict[str, object]) -> None:
+def test_wrong_typed_and_out_of_range_args_read(
+    root: Path, args: dict[str, object], expected: str
+) -> None:
     put(root, "a.txt", "one\ntwo\n")
-    try:
-        out = tools(root).grep({"pattern": "one", "output_mode": "content", **args})
-    except ToolError:
-        return
-    assert isinstance(out, str) and out
+    assert tools(root).read({"file_path": "a.txt", **args}) == expected
+
+
+@pytest.mark.parametrize(
+    ("head_limit", "shown"),
+    [(10**9, 500), (-1, 1), (0, 1), ("x", 100), (True, 100), (None, 100)],
+)
+def test_grep_head_limit_default_or_clamp(root: Path, head_limit: object, shown: int) -> None:
+    put(root, "c.txt", "hit\n" * 600)
+    out = tools(root).grep({"pattern": "hit", "output_mode": "content", "head_limit": head_limit})
+    lines = out.splitlines()
+    assert len(lines) == shown + 1 and lines[-1] == f"[stopped at head_limit={shown}]"
+
+
+@pytest.mark.parametrize(
+    ("context", "around"),
+    [(True, 0), (-3, 0), ("2", 0), (None, 0), (10**9, 10)],
+)
+def test_grep_context_default_or_clamp(root: Path, context: object, around: int) -> None:
+    put(root, "b.txt", "".join(f"line{i}\n" for i in range(1, 31)))
+    out = tools(root).grep({"pattern": "line15$", "output_mode": "content", "context": context})
+    expected = [
+        f"b.txt:{i}:line{i}" if i == 15 else f"b.txt-{i}-line{i}"
+        for i in range(15 - around, 15 + around + 1)
+    ]
+    assert out.splitlines() == expected
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        ({"output_mode": None}, "a.txt"),  # the default mode, files_with_matches
+        ({"output_mode": 5}, "a.txt"),
+        ({"glob": None}, "a.txt:1:one"),
+        ({"glob": ""}, "a.txt:1:one"),
+        ({"path": None}, "a.txt:1:one"),
+        ({"path": ""}, "a.txt:1:one"),
+        ({"glob": 3}, ToolError("glob must be a string")),
+        ({"path": 5}, ToolError("path must be a string")),
+    ],
+)
+def test_wrong_typed_and_empty_args_grep(
+    root: Path, args: dict[str, object], expected: str | ToolError
+) -> None:
+    put(root, "a.txt", "one\ntwo\n")
+    call = {"pattern": "one", "output_mode": "content", **args}
+    if isinstance(expected, ToolError):
+        with pytest.raises(ToolError) as e:
+            tools(root).grep(call)
+        assert str(e.value) == str(expected)
+    else:
+        assert tools(root).grep(call) == expected
 
 
 @pytest.mark.parametrize(
