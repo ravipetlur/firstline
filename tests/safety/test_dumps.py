@@ -605,6 +605,86 @@ def test_format_characters_are_kept_for_the_redactor(text: str) -> None:
     assert count == 1 and held == unicodedata.normalize("NFKC", f"{text}\n{WITHHELD}")
 
 
+ENCODINGS: dict[str, Callable[[bytes], str]] = {
+    "hex": bytes.hex,
+    "base64": lambda d: base64.b64encode(d).decode(),
+}
+
+
+@pytest.mark.parametrize("joiner", ["\u200b", "\u2060"], ids=["ZWSP", "WJ"])
+@pytest.mark.parametrize("encoding", sorted(ENCODINGS))
+def test_a_format_character_does_not_glue_a_dump_to_a_word(joiner: str, encoding: str) -> None:
+    # View A drops the format character, which glues the dump to the word; view B reads it
+    # as a space, and finds the dump there.
+    dump = ENCODINGS[encoding](BIG)
+    for line in (
+        f"data{joiner}{dump}",
+        f"E       AssertionError: assert data{joiner}{dump} == b''",
+    ):
+        held, count = withhold_dumps(wrap(line))
+        assert count == 1, line
+        assert not leftovers(dump, held, 16), line
+        assert held.startswith(PRE + "\n") and held.endswith("\n" + POST)
+
+
+@pytest.mark.parametrize("joiner", ["\u200b", "\u2060"], ids=["ZWSP", "WJ"])
+def test_the_word_and_its_format_character_stay(joiner: str) -> None:
+    line = f"data{joiner}{BIG.hex()}"
+    assert withhold_dumps(line) == (f"data{joiner}{WITHHELD}", 1)
+
+
+def test_a_dump_glued_to_a_word_without_a_format_character_is_unchanged() -> None:
+    # No format character, no view B: hex glued to a word passes (a known limit), and
+    # random-looking base64 glued to one is still random-looking base64.
+    hexed = "data" + BIG.hex()
+    assert withhold_dumps(hexed) == (hexed, 0)
+    assert withhold_dumps("data" + base64.b64encode(BIG).decode()) == (WITHHELD, 1)
+
+
+@pytest.mark.parametrize(
+    "text", GLUED, ids=["AKIA+ZWSP+letter", "letter+ZWSP+sk-", "AKIA+WJ+digit"]
+)
+def test_format_characters_are_kept_beside_a_dump_view_b_finds(text: str) -> None:
+    held, count = withhold_dumps(f"{text}\ndata\u200b{BIG.hex()}")
+    assert count == 1
+    assert held == unicodedata.normalize("NFKC", f"{text}\ndata\u200b{WITHHELD}")
+    redacted = Redactor("SUP-1", b"test-secret").redact(held)
+    assert "ABCDEFGHIJKLMNOP" not in redacted and "abcdefgh12345678" not in redacted
+    assert "<SECRET_" in redacted
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        f"key: AKIAABCDEFGHIJKLMNOP\u200b{BIG.hex()}",
+        f"{BIG.hex()}\u200bsk-abcdefgh12345678",
+        f"data\u2060{BIG.hex()}\u2060AKIAABCDEFGHIJKLMNOP",
+    ],
+    ids=["AKIA+ZWSP+dump", "dump+ZWSP+sk-", "word+WJ+dump+WJ+AKIA"],
+)
+def test_a_secret_glued_to_a_dump_by_a_format_character_is_still_redacted(line: str) -> None:
+    # The dump goes and the format character beside it stays, so the redactor's view B
+    # still finds the key's edge.
+    held, count = withhold_dumps(f"{line}\n1 failed")
+    assert count == 1 and BIG.hex()[:16] not in held
+    redacted = Redactor("SUP-1", b"test-secret").redact(held)
+    assert "ABCDEFGHIJKLMNOP" not in redacted and "abcdefgh12345678" not in redacted
+    assert "<SECRET_" in redacted
+
+
+def test_a_format_character_inside_a_hash_or_uuid_does_not_make_a_dump() -> None:
+    # View B drops one inside a hex group or UUID of view A, as view A does: read as a space,
+    # it would split them into pieces that add up to a dump.
+    ids = [str(uuid.UUID(int=random.Random(i).getrandbits(128), version=4)) for i in range(8)]
+    sha256 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+    for text in (
+        "\n".join(f"E    '{i[:20]}\u200b{i[20:]}'," for i in ids),
+        "\n".join(f"{i[:9]}\u2060{i[9:]}" for i in ids),
+        f"sha256 of the bundle:\n{sha256[:-1]}\u2060{sha256[-1]}\nimage: acme-api",
+    ):
+        assert withhold_dumps(text) == (text, 0)
+
+
 # -- the property -------------------------------------------------------------------------------
 
 SHAPES: dict[str, Callable[[bytes], str]] = {
@@ -616,6 +696,13 @@ SHAPES: dict[str, Callable[[bytes], str]] = {
     "byte list": lambda d: str(list(d)),
     "raw": raw,
 }
+
+# README: no fragment over 32 bytes reaches the model. Each window is at most the fewest
+# characters its shape prints 32 bytes in, so such a fragment always holds a slice that long:
+# 43 for base64 (4 characters for 3 bytes), 32 for a bytes repr or raw text (a printable
+# byte is 1 character). Every other shape needs 64 or more (2 hex digits or 3 list
+# characters a byte, and an xxd or hexdump -C text column holds only 16 bytes a line).
+WINDOW = {"base64": 43, "base64 url-safe": 43, "base64 wrapped": 43, "bytes repr": 32, "raw": 32}
 
 
 @settings(max_examples=300, derandomize=True, deadline=None)
@@ -633,7 +720,7 @@ def test_hold_back_property(seed: int, size: int, shape: str, inline: bool) -> N
         dump = f"E       AssertionError: assert {printed} == b''"
     held, count = withhold_dumps(wrap(dump))
     assert count >= 1
-    assert not leftovers(printed, held, 64)
+    assert not leftovers(printed, held, WINDOW.get(shape, 64))
 
 
 # -- the note -----------------------------------------------------------------------------------
@@ -699,6 +786,10 @@ ADVERSARIAL = [
     "ab : " * 4_000,
     "ab: ab :" * 2_500,
     ("row 12: " + "ab: " * 8 + "\n") * 480,
+    ("data\u200b" + "ab" * 8 + "\n") * 900,
+    ("ab" * 33 + "\u200b zz ") * 280,
+    "21636369-8b52\u200b-4b4a-97b7-50923ceb3ffd " * 520,
+    "x\u200b" * 10_000,
 ]
 
 

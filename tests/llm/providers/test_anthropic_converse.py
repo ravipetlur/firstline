@@ -31,7 +31,7 @@ from firstline.llm.converse import (
     UserTurn,
 )
 from firstline.llm.providers.anthropic import AnthropicProvider
-from firstline.llm.types import LLMRejected, LLMRetryable, Usage
+from firstline.llm.types import LLMRefusal, LLMRejected, LLMRetryable, Usage
 
 URL = "https://api.anthropic.com/v1/messages"
 MODELS_URL = f"https://api.anthropic.com/v1/models/{MODEL}"
@@ -363,7 +363,7 @@ def test_empty_assistant_content_is_not_sent(
     ]
 
 
-def test_foreign_assistant_turn_rebuilt_from_neutral_fields(
+def test_stateless_assistant_turn_rebuilt_from_neutral_fields(
     anthropic_mock: AnthropicConverseMock, provider: AnthropicProvider
 ) -> None:
     turn = AssistantTurn(
@@ -427,25 +427,29 @@ def test_complete_call_before_text_cut_at_max_tokens_is_kept(
     assert (call.arguments, call.error) == ({"text": "whole"}, None)
 
 
+def _iteration(
+    kind: str, model: str | None, inp: int, out: int, read: int = 0, write: int = 0
+) -> dict[str, Any]:
+    """One `usage.iterations` entry (`model` left out when None)."""
+    entry: dict[str, Any] = {
+        "type": kind,
+        "input_tokens": inp,
+        "output_tokens": out,
+        "cache_read_input_tokens": read,
+        "cache_creation_input_tokens": write,
+    }
+    return entry if model is None else {**entry, "model": model}
+
+
 def test_usage_reported_per_model_when_fallback_ran(
     anthropic_mock: AnthropicConverseMock, provider: AnthropicProvider
 ) -> None:
-    def iteration(kind: str, model: str | None, inp: int, out: int, read: int, write: int):
-        entry = {
-            "type": kind,
-            "input_tokens": inp,
-            "output_tokens": out,
-            "cache_read_input_tokens": read,
-            "cache_creation_input_tokens": write,
-        }
-        return entry if model is None else {**entry, "model": model}
-
     body = _message([{"type": "text", "text": "ok"}], "end_turn", Usage(30, 9, 4, 2))
     body["model"] = "claude-opus-4-8"
     body["usage"]["iterations"] = [
-        iteration("message", None, 20, 5, 1, 0),
-        iteration("message", MODEL, 1, 1, 0, 0),
-        iteration("fallback_message", "claude-opus-4-8", 30, 9, 4, 2),
+        _iteration("message", None, 20, 5, 1, 0),
+        _iteration("message", MODEL, 1, 1, 0, 0),
+        _iteration("fallback_message", "claude-opus-4-8", 30, 9, 4, 2),
     ]
     anthropic_mock.serve(body)
     resp = provider.converse(make_converse_request())
@@ -460,14 +464,36 @@ def test_primary_iterations_are_under_the_requested_model_despite_a_snapshot_id(
 ) -> None:
     body = _message([{"type": "text", "text": "ok"}], "end_turn", Usage(30, 9))
     body["usage"]["iterations"] = [
-        {"type": "message", "model": f"{MODEL}-20260101", "input_tokens": 20, "output_tokens": 5,
-         "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
-        {"type": "fallback_message", "model": "claude-opus-4-8", "input_tokens": 30,
-         "output_tokens": 9, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
-    ]  # fmt: skip
+        _iteration("message", f"{MODEL}-20260101", 20, 5),
+        _iteration("fallback_message", "claude-opus-4-8", 30, 9),
+    ]
     anthropic_mock.serve(body)
     resp = provider.converse(make_converse_request())
     assert [u.model for u in resp.usage] == [MODEL, "claude-opus-4-8"]
+
+
+def test_usage_when_only_the_fallback_ran(
+    anthropic_mock: AnthropicConverseMock, provider: AnthropicProvider
+) -> None:
+    """Sticky routing: the fallback served the whole call, so its model carries all the usage."""
+    body = _message([{"type": "text", "text": "ok"}], "end_turn", Usage(30, 9, 4, 2))
+    body["usage"]["iterations"] = [_iteration("fallback_message", "claude-opus-4-8", 30, 9, 4, 2)]
+    anthropic_mock.serve(body)
+    resp = provider.converse(make_converse_request())
+    assert resp.usage == (ModelUsage("claude-opus-4-8", Usage(30, 9, 4, 2)),)
+
+
+def test_fallback_without_a_model_is_the_requested_model(
+    anthropic_mock: AnthropicConverseMock, provider: AnthropicProvider
+) -> None:
+    body = _message([{"type": "text", "text": "ok"}], "end_turn", Usage(30, 9))
+    body["usage"]["iterations"] = [
+        _iteration("message", None, 20, 5),
+        _iteration("fallback_message", None, 30, 9),
+    ]
+    anthropic_mock.serve(body)
+    resp = provider.converse(make_converse_request())
+    assert resp.usage == (ModelUsage(MODEL, Usage(50, 14)),)
 
 
 def test_usage_without_fallback_is_top_level_under_requested_model(
@@ -493,16 +519,12 @@ def test_usage_without_fallback_is_top_level_under_requested_model(
 def test_refusal_after_fallback_keeps_usage_per_model(
     anthropic_mock: AnthropicConverseMock, provider: AnthropicProvider
 ) -> None:
-    from firstline.llm.types import LLMRefusal
-
     body = _message([], "refusal", Usage(30, 9))
     body["stop_details"] = {"type": "refusal", "category": "cyber", "explanation": None}
     body["usage"]["iterations"] = [
-        {"type": "message", "input_tokens": 20, "output_tokens": 5,
-         "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
-        {"type": "fallback_message", "model": "claude-opus-4-8", "input_tokens": 30,
-         "output_tokens": 9, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
-    ]  # fmt: skip
+        _iteration("message", None, 20, 5),
+        _iteration("fallback_message", "claude-opus-4-8", 30, 9),
+    ]
     anthropic_mock.serve(body)
     with pytest.raises(LLMRefusal, match="cyber") as info:
         provider.converse(make_converse_request())

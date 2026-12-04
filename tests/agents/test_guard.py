@@ -350,10 +350,10 @@ def test_build_profile_records_shapes_not_contents(root: Path, build_profile: To
     guard.pre(mcp(build_profile, _RUN_TESTS), {})
     guard.pre(mcp(build_profile, _VIEW_DIFF), {})
     guard.pre(edit, {"path": "../../etc/passwd", "old_text": "PASSWDLINE", "new_text": "x"})
-    edit, create, run, diff, denied = (r.arg_shape for r in guard.records)
-    assert edit == {"path": "src/app.py", "old_text": "<str len=12>", "new_text": "<str len=8>"}
-    assert create == {"path": "src/new.py", "content": "<str len=13>"}
-    assert run == {} and diff == {}
+    edited, created, ran, diffed, denied = (r.arg_shape for r in guard.records)
+    assert edited == {"path": "src/app.py", "old_text": "<str len=12>", "new_text": "<str len=8>"}
+    assert created == {"path": "src/new.py", "content": "<str len=13>"}
+    assert ran == {} and diffed == {}
     assert denied["path"] == "../../etc/passwd"
     blob = "".join(r.model_dump_json() for r in guard.records)
     for leaked in ["TOPSECRET", "NEWBODY", "PASSWDLINE"]:

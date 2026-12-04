@@ -309,7 +309,8 @@ Known limits:
   pieces), a fragment of 32 bytes or less, digits-only hex at under 8 bytes per line, and
   signed byte lists (as some JVM tools print) can still reach the model. Plain text stored
   inside a binary prints as text and is redacted like any other text. Consecutive lines of bare
-  hashes, and repeated dashed hex words, are held back by mistake. To be safe, keep binary
+  hashes, repeated dashed hex words, and a long hash right after a word with an invisible
+  formatting character in it, are held back by mistake. To be safe, keep binary
   files out of repos you enable, or leave them out of the catalog with the repo's `include` and
   `exclude` in `repos.yaml`.
 - Docker: a `proxies` entry in the Docker client config is refused, because it would put
@@ -382,8 +383,11 @@ when a 400 plainly rejects that exact parameter, and logs a warning when that fi
 extra and a price for each lane model. It runs a free self-test that plants a secret and
 confirms it never reaches the model and that path escapes are denied, and it looks up each
 lane model (skipped with `--offline`). `firstline doctor --live` also makes one small paid
-tool call per distinct model and reports its tokens and cost. `--live` cannot be combined with
-`--offline`.
+tool call per distinct model and reports its tokens and cost; those calls are not recorded in
+the spend ledger. It skips a model the lookup says is not available. If the provider reports
+no usage for the call, doctor warns: the loop then charges each call at its worst case.
+`--live` probes the `local` backend only (with `claude_sdk` it is skipped) and cannot be
+combined with `--offline`.
 
 Known limits of the local backend:
 

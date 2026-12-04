@@ -63,6 +63,7 @@ def test_ui_contracts_present(capsys: pytest.CaptureFixture[str]) -> None:
 
 AGENT_LOOP_FORBIDDEN = {
     "firstline.llm.providers",
+    "firstline.llm.registry",  # reaches the adapters through import_module, unseen statically
     "firstline.agents.claude_sdk",
     "firstline.connectors",
     "firstline.actions.writeback",

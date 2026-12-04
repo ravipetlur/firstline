@@ -31,10 +31,13 @@ Tool calling (`converse`) is `models.generate_content` with `config` (a dict the
 
 `contents`: a `UserTurn` is a user content with one text part. An `AssistantTurn` goes back as the
 candidate's `types.Content` object exactly as received (thought signatures on the parts included;
-`AssistantTurn.state`); a turn made elsewhere is rebuilt from its text and calls. A
-`ToolResultsTurn` is one user content: a `function_response` part per result in call order
-(`name`, `response={"output": text}`, or `{"error": text}` for an error result; `id` only when the
-call part carried one), then the note as a text part.
+`AssistantTurn.state`); a turn with no state is rebuilt from its text and calls, and one holding
+another adapter's state raises `ValueError` (only the adapter that made a state reads it). A
+model turn with no parts is left out (the API rejects an empty content). A `ToolResultsTurn` is
+one user content: a `function_response` part per result in call order (`name`,
+`response={"output": text}`, or `{"error": text}` for an error result; `id` only when the call
+part carried one), then the note as a text part. A user content that would follow another
+(after a left-out model turn) is merged into it, as roles must alternate.
 
 Response: the first candidate's `content.parts`. A part with `function_call` is a call (`name`,
 `args`); a call without an `id` is named `call-<turn>-<n>`, where `<turn>` counts the assistant
@@ -59,7 +62,7 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Sequence
-from typing import Any, Literal, cast
+from typing import Any, Literal
 
 from google import genai
 from google.genai import errors, types
@@ -74,6 +77,7 @@ from firstline.llm.converse import (
     Turn,
     UserTurn,
 )
+from firstline.llm.providers._shared import CUT_OFF, FOREIGN_STATE, REFUSED
 from firstline.llm.types import (
     LLMOutputInvalid,
     LLMRefusal,
@@ -91,8 +95,6 @@ _BLOCKED = {"SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "IMAGE_SAFETY"}
 # `xhigh` and `max` map to the highest level Gemini accepts.
 _LEVELS = {"low": "LOW", "medium": "MEDIUM", "high": "HIGH", "xhigh": "HIGH", "max": "HIGH"}
 _Stop = Literal["tool_use", "end_turn", "max_tokens", "other"]
-_CUT_OFF = "the call was cut off at the output token limit"
-_REFUSED = "the model refused the request"
 
 
 def _name(value: Any) -> str:
@@ -150,17 +152,30 @@ def _contents(req: LLMRequest) -> list[dict[str, Any]]:
 
 
 def _inline_refs(node: Any, defs: dict[str, Any], depth: int = 0) -> Any:
+    """`node` with each `$ref` replaced by its definition and the `$defs` and `default` keywords
+    dropped. A `$ref`'s sibling keywords (pydantic puts a field's `description` there) are kept,
+    over the definition's own. The names under `properties` are field names, not keywords: a
+    field called `default` stays."""
     if isinstance(node, list):
         return [_inline_refs(n, defs, depth) for n in node]  # pyright: ignore[reportUnknownVariableType]
     if not isinstance(node, dict):
         return node
     schema: dict[str, Any] = node  # pyright: ignore[reportUnknownVariableType]
+    out: dict[str, Any] = {}
     ref = schema.get("$ref")
-    if isinstance(ref, str) and ref.rsplit("/", 1)[-1] in defs and depth < 16:
-        return _inline_refs(defs[ref.rsplit("/", 1)[-1]], defs, depth + 1)
-    return {
-        k: _inline_refs(v, defs, depth) for k, v in schema.items() if k not in ("$defs", "default")
-    }
+    name = ref.rsplit("/", 1)[-1] if isinstance(ref, str) else ""
+    inlined = name in defs and depth < 16
+    if inlined:
+        out.update(_inline_refs(defs[name], defs, depth + 1))
+    for key, value in schema.items():
+        if key in ("$defs", "default") or (key == "$ref" and inlined):
+            continue
+        if key == "properties" and isinstance(value, dict):
+            fields: dict[str, Any] = value  # pyright: ignore[reportUnknownVariableType]
+            out[key] = {field: _inline_refs(sub, defs, depth) for field, sub in fields.items()}
+        else:
+            out[key] = _inline_refs(value, defs, depth)
+    return out
 
 
 def _close(node: Any) -> None:
@@ -189,8 +204,9 @@ def _declaration(spec: ToolSpec) -> types.FunctionDeclaration:
     if spec.strict:
         schema = _inline_refs(schema, dict(schema.get("$defs") or {}))
         _close(schema)
-    # A typed object, so the SDK writes the wire name `parametersJsonSchema` and leaves the
-    # schema's own keys (property names included) untouched.
+    # A typed object, so the SDK sends it as `parameters_json_schema` (snake_case on the wire,
+    # which the API accepts) and leaves the schema's own keys (property names included) as they
+    # are.
     return types.FunctionDeclaration(
         name=spec.name, description=spec.description, parameters_json_schema=schema
     )
@@ -202,28 +218,31 @@ def _call_ids(content: types.Content) -> set[str]:
     }
 
 
-def _add_user(out: list[Any], content: dict[str, Any]) -> None:
+def _add_user(out: list[dict[str, Any] | types.Content], content: dict[str, Any]) -> None:
     """Append a user content, merging into a user content just before it (roles alternate)."""
-    last: Any = out[-1] if out else None
-    if isinstance(last, dict) and cast("dict[str, Any]", last).get("role") == "user":
-        cast("list[Any]", cast("dict[str, Any]", last)["parts"]).extend(content["parts"])
+    last = out[-1] if out else None
+    if isinstance(last, dict) and last["role"] == "user":
+        last["parts"].extend(content["parts"])
     else:
         out.append(content)
 
 
-def _contents_for(turns: Sequence[Turn]) -> list[Any]:
-    out: list[Any] = []
+def _contents_for(turns: Sequence[Turn]) -> list[dict[str, Any] | types.Content]:
+    out: list[dict[str, Any] | types.Content] = []
     native: set[str] = set()  # call ids the vendor made (the rest are ours: never sent back)
     for turn in turns:
         if isinstance(turn, UserTurn):
             _add_user(out, {"role": "user", "parts": [{"text": turn.text}]})
         elif isinstance(turn, AssistantTurn):
-            if isinstance(turn.state, types.Content):
-                native = _call_ids(turn.state)
+            state = turn.state
+            if isinstance(state, types.Content):
+                native = _call_ids(state)
                 # The API rejects a content without parts: an empty turn is left out.
-                if turn.state.parts:
-                    out.append(turn.state)
+                if state.parts:
+                    out.append(state)
                 continue
+            if state is not None:  # another adapter's state: never guessed at
+                raise ValueError(FOREIGN_STATE)
             native = set()
             parts: list[dict[str, Any]] = [{"text": turn.text}] if turn.text else []
             for call in turn.tool_calls:
@@ -258,7 +277,7 @@ def _tool_calls(parts: Sequence[types.Part], turn_index: int, cut: bool) -> tupl
         call_id = fc.id or f"call-{turn_index}-{len(calls)}"
         name = fc.name or ""
         if cut and i == len(parts) - 1:
-            calls.append(ToolCall(call_id, name, None, error=_CUT_OFF))
+            calls.append(ToolCall(call_id, name, None, error=CUT_OFF))
         else:
             calls.append(ToolCall(call_id, name, dict(fc.args or {})))
     return tuple(calls)
@@ -381,7 +400,7 @@ class GeminiProvider:
         finish = _name(candidate.finish_reason) if candidate else ""
         blocked = (feedback is not None and feedback.block_reason is not None) or finish in _BLOCKED
         if blocked:
-            raise LLMRefusal(_REFUSED, usage=raw, model_usage=usage if raw else ())
+            raise LLMRefusal(REFUSED, usage=raw, model_usage=usage if raw else ())
 
         content = candidate.content if candidate else None
         parts = list(content.parts or ()) if content else []

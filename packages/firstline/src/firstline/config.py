@@ -689,7 +689,8 @@ def _code_agent_endpoint(cfg: FirstlineConfig) -> tuple[SecretRef, str | None]:
         return (llm_key or default), own_url
     raise ConfigError(
         "code_agent.base_url needs code_agent.api_key too: a key only goes to the endpoint it"
-        " was set for (llm.api_key goes with llm.base_url)"
+        " was set for (llm.api_key goes with llm.base_url; the two base URLs must match"
+        " exactly, so a trailing slash differs)"
     )
 
 

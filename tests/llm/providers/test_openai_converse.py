@@ -22,7 +22,7 @@ from contract.tool_provider_contract import (
     ToolProviderContract,
     make_converse_request,
 )
-from pydantic import BaseModel
+from pydantic import BaseModel, create_model
 
 from firstline.llm.converse import (
     AssistantTurn,
@@ -297,7 +297,7 @@ def test_nudge_shape(openai_mock: OpenAIConverseMock, provider: OpenAIProvider) 
     assert items[-2]["type"] == "message" and items[-2]["role"] == "assistant"
 
 
-def test_foreign_assistant_turn_rebuilt_from_neutral_fields(
+def test_stateless_assistant_turn_rebuilt_from_neutral_fields(
     openai_mock: OpenAIConverseMock, provider: OpenAIProvider
 ) -> None:
     turn = AssistantTurn(
@@ -400,8 +400,6 @@ def test_errors_carry_only_the_type_name(
 
 
 def _model(**fields: Any) -> type[BaseModel]:
-    from pydantic import create_model
-
     return create_model("Args", **fields)
 
 
@@ -470,7 +468,7 @@ def test_non_strict_tool_schema_sent_untouched(
     assert entry["parameters"] == dict(OPEN_MAP.input_schema or {})
 
 
-def test_timeout_is_per_request_and_complete_keeps_client_default(
+def test_complete_keeps_the_client_default_timeout(
     openai_mock: OpenAIConverseMock, provider: OpenAIProvider
 ) -> None:
     openai_mock.serve(_response([_message(Verdict(label="x", confidence=1).model_dump_json())]))
@@ -653,6 +651,9 @@ def test_compat_structured_param_decides(
     assert "store" in second  # a structured param naming something else wins over the prose
 
 
+_ALL = ["store", "include", "reasoning"]
+
+
 def _status_error(message: str, body: Any) -> openai.BadRequestError:
     request = httpx2.Request("POST", INTERNAL_URL)
     response = httpx2.Response(400, request=request)
@@ -689,6 +690,44 @@ def test_compat_rejection_must_sit_beside_the_field(message: str) -> None:
 
     exc = _status_error(message, {"error": {"message": message}})
     assert _rejected_field(exc, ["store", "include", "reasoning"]) is None
+
+
+@pytest.mark.parametrize(
+    ("message", "field"),
+    [
+        ("'store' is not supported.", "store"),
+        ("Parameter `include` is not allowed for this model.", "include"),
+        ('"reasoning" are not permitted here', "reasoning"),
+        ("'reasoning.effort' unsupported", "reasoning"),
+    ],
+)
+def test_compat_rejection_after_the_field(message: str, field: str) -> None:
+    """The suffix form: the quoted field, then the rejection ("'store' is not supported")."""
+    from firstline.llm.providers.openai import _rejected_field  # pyright: ignore
+
+    exc = _status_error(message, {"error": {"message": message}})
+    assert _rejected_field(exc, ["store", "include", "reasoning"]) == field
+
+
+@pytest.mark.parametrize(
+    ("message", "param", "sent", "field"),
+    [
+        ("Unknown parameter: 'reasoning.encrypted_content'.", None, _ALL, "include"),
+        ("'reasoning.encrypted_content' is not supported.", None, _ALL, "include"),
+        ("Bad request.", "reasoning.encrypted_content", _ALL, "include"),
+        # Without `include` sent, its value names nothing Firstline sent: nothing is dropped.
+        ("'reasoning.encrypted_content' is not supported.", None, ["store", "reasoning"], None),
+        ("Unsupported parameter: 'reasoning.effort'.", None, _ALL, "reasoning"),
+    ],
+)
+def test_compat_include_value_names_include_not_reasoning(
+    message: str, param: str | None, sent: list[str], field: str | None
+) -> None:
+    from firstline.llm.providers.openai import _rejected_field  # pyright: ignore
+
+    error: dict[str, Any] = {"message": message} | ({"param": param} if param else {})
+    exc = _status_error(message, {"error": error})
+    assert _rejected_field(exc, sent) == field
 
 
 def test_compat_rejection_match_is_linear_in_the_message() -> None:

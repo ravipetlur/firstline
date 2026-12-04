@@ -293,8 +293,9 @@ fix_tests:
 # tool calls it makes, answered in order, ending with the answer tool, `StructuredOutput`. The
 # answers repeat the `investigate`, `fix_spec` and `fix_build` sections above, so the stored
 # findings and the built diff match the other replays. The tools are the real ones: Grep and
-# Read run over the fixture repo, the log query is named by the model and answered by the
-# guard (no `logs:` is configured), and the build's edits run through the line rules.
+# Read run over the fixture repo, the log query is named by the model, allowed by the guard
+# and refused by the investigate tools (no `logs:` is configured: "log source not
+# configured"), and the build's edits run through the line rules.
 agent_turns:
   - prompt: investigate
     case: SUP-5

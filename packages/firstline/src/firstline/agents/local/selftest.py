@@ -1,9 +1,9 @@
 """Doctor's checks of the local agent loop.
 
 `self_test` is free and offline: `LocalAgent` runs over a scripted `FakeProvider` on a temporary
-snapshot that holds a planted test secret, and the run must show that the model was shown only
-the placeholder, that a path outside the root and an unknown tool were denied, and that the
-run completed with a valid answer.
+snapshot that holds a planted test secret, and the run must show that the model was shown the
+redactor's placeholder for the secret and never the secret, that a path outside the root and
+an unknown tool were denied, and that the run completed with a valid answer.
 
 `live_probe` is the one paid check (`doctor --live`): one `converse` call with one trivial tool,
 on a provider the caller built. Neither function writes the database or a ledger.
@@ -126,9 +126,11 @@ def self_test(*, redactor_factory: Callable[[], Redactor] | None = None) -> list
     if SECRET in repr(provider.converse_requests):
         problems.append("the planted secret reached the model unredacted")
     else:
-        # The Read of the planted file answered with its placeholder.
+        # The Read of the planted file answered with the redactor's own placeholder for the
+        # secret (the same value always gets the same placeholder in a case).
         read = _first_results(provider)
-        if read is None or "<" not in read:
+        placeholder = redactor.redact(SECRET)
+        if read is None or placeholder == SECRET or placeholder not in read:
             problems.append("the planted file's content was not shown to the model")
     denied = [c.tool for c in result.tool_calls if not c.allowed]
     if denied != ["Read", "Bash"]:
@@ -152,11 +154,15 @@ def _first_results(provider: FakeProvider) -> str | None:
 
 @dataclass(frozen=True)
 class LiveProbe:
+    """`ok`: a valid `ping` call came back. `usage_missing`: the provider reported no usage, so
+    the tokens and cost are unknown (shown as zero)."""
+
     ok: bool
     detail: str
     input_tokens: int
     output_tokens: int
     cost_usd: Decimal
+    usage_missing: bool = False
 
 
 _PING = ToolSpec(
@@ -172,11 +178,13 @@ _PING = ToolSpec(
 
 
 def live_probe(
-    provider: ToolProvider, pricing: Pricing, model: str, *, effort: ConverseEffort = "low"
+    provider: ToolProvider, pricing: Pricing, model: str, *, effort: ConverseEffort
 ) -> LiveProbe:
-    """One small paid `converse` call that must come back with a valid `ping` call.
+    """One small paid `converse` call, at the lane's `effort`, that must come back with a valid
+    `ping` call.
 
-    The detail is fixed text or an exception type: never the vendor's own error text."""
+    The detail is fixed text, an exception type or the call's stop kind: never the vendor's own
+    error text."""
     req = ConverseRequest(
         model=model,
         system="You are a connectivity probe. Answer only by calling the tool.",
@@ -192,13 +200,23 @@ def live_probe(
         resp = provider.converse(req)
     except Exception as exc:
         return LiveProbe(False, f"the call failed ({type(exc).__name__})", 0, 0, Decimal(0))
+    calls = resp.turn.tool_calls
+    valid = (
+        len(calls) >= 1
+        and calls[0].name == "ping"
+        and calls[0].error is None
+        and calls[0].arguments is not None
+        and isinstance(calls[0].arguments.get("text"), str)
+    )
+    # The stop kind tells a cut-off call (max_tokens) from a model that did not call the tool.
+    detail = "valid tool call" if valid else f"no valid ping call came back (stop: {resp.stop})"
+    if resp.usage_missing:  # the call still says whether tool calling works
+        return LiveProbe(valid, detail, 0, 0, Decimal(0), usage_missing=True)
     input_tokens = sum(
         m.usage.input_tokens + m.usage.cache_read_tokens + m.usage.cache_write_tokens
         for m in resp.usage
     )
     output_tokens = sum(m.usage.output_tokens for m in resp.usage)
-    if resp.usage_missing:
-        return LiveProbe(False, "the provider reported no usage", 0, 0, Decimal(0))
     try:
         cost = sum((pricing.cost(m.model or model, m.usage) for m in resp.usage), Decimal(0))
     except UnknownModelError:
@@ -209,13 +227,4 @@ def live_probe(
             output_tokens,
             Decimal(0),
         )
-    calls = resp.turn.tool_calls
-    valid = (
-        len(calls) >= 1
-        and calls[0].name == "ping"
-        and calls[0].error is None
-        and calls[0].arguments is not None
-        and isinstance(calls[0].arguments.get("text"), str)
-    )
-    detail = "valid tool call" if valid else "no valid ping call came back"
     return LiveProbe(valid, detail, input_tokens, output_tokens, cost)

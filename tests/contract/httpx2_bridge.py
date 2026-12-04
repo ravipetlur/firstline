@@ -11,17 +11,22 @@ import httpx2
 import respx
 
 
-def bridge_client(router: respx.MockRouter) -> httpx2.Client:
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        forwarded = httpx.Request(
-            request.method, str(request.url), headers=request.headers.raw, content=request.read()
-        )
-        try:
-            response = router.handler(forwarded)
-        except httpx.ConnectError as exc:
-            raise httpx2.ConnectError(str(exc), request=request) from exc
-        return httpx2.Response(
-            response.status_code, headers=response.headers.raw, content=response.content
-        )
+def forward(router: respx.MockRouter, request: httpx2.Request) -> httpx2.Response:
+    """Answer one `httpx2` request from the router. An `httpx` transport error a route raises
+    (`ConnectError`, `ConnectTimeout`, `ReadTimeout`, `ReadError`, ...) becomes the `httpx2`
+    error of the same name, which the SDKs expect."""
+    forwarded = httpx.Request(
+        request.method, str(request.url), headers=request.headers.raw, content=request.read()
+    )
+    try:
+        response = router.handler(forwarded)
+    except httpx.TransportError as exc:
+        same: type[httpx2.TransportError] = getattr(httpx2, type(exc).__name__)
+        raise same(str(exc), request=request) from exc
+    return httpx2.Response(
+        response.status_code, headers=response.headers.raw, content=response.content
+    )
 
-    return httpx2.Client(transport=httpx2.MockTransport(handler))
+
+def bridge_client(router: respx.MockRouter) -> httpx2.Client:
+    return httpx2.Client(transport=httpx2.MockTransport(lambda request: forward(router, request)))

@@ -57,6 +57,10 @@ def test_request_turn_order_enforced() -> None:
         _req(UserTurn("a"), a, a)
     with pytest.raises(ValueError):
         _req()
+    results = ToolResultsTurn(())
+    for after in (UserTurn("nudge"), results):  # only an AssistantTurn may follow results
+        with pytest.raises(ValueError, match="must follow every user or results turn"):
+            _req(UserTurn("a"), a, results, after)
 
 
 def test_request_numeric_validation() -> None:

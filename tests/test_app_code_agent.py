@@ -198,6 +198,38 @@ def test_injected_agent_serves_every_lane(tmp_path: Path, monkeypatch: pytest.Mo
     assert calls == []  # nothing built, no key read
 
 
+def test_injected_agent_under_the_sdk_backend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under claude_sdk the injected agent stands in for the investigate lane's, so it serves
+    every lane on the same key; a fix lane on its own key still builds its own agent."""
+    calls = _fake_registry(monkeypatch)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "main-key")
+    agent = FakeCodeAgent({})
+    app = _build(_cfg(tmp_path / "equal", code_agent={"backend": "claude_sdk"}), code_agent=agent)
+    try:
+        inv, spec, build = _agents(app)
+        assert inv is agent and spec is agent and build is agent
+    finally:
+        app.close()
+
+    monkeypatch.setenv("FL_TEST_FIX_KEY", "fix-key")
+    cfg = _cfg(
+        tmp_path / "own",
+        code_agent={"backend": "claude_sdk"},
+        fix={"api_key": "env:FL_TEST_FIX_KEY"},
+    )
+    app = _build(cfg, code_agent=agent)
+    try:
+        inv, spec, build = _agents(app)
+        assert inv is agent
+        assert isinstance(spec, ClaudeSdkAgent) and spec is build
+        assert spec._api_key == "fix-key"
+    finally:
+        app.close()
+    assert calls == []  # the SDK backend never builds a tool provider
+
+
 def test_local_backend_needs_its_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _fake_registry(monkeypatch)
     monkeypatch.delenv("FL_TEST_AGENT_KEY", raising=False)
@@ -210,7 +242,7 @@ def test_local_backend_needs_its_key(tmp_path: Path, monkeypatch: pytest.MonkeyP
 def test_local_backend_missing_extra_is_config_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    real = registry.importlib.import_module
+    real = registry.import_module
 
     def without_google(name: str, package: str | None = None) -> Any:
         if name == "firstline.llm.providers.gemini":
@@ -218,7 +250,7 @@ def test_local_backend_missing_extra_is_config_error(
         return real(name, package)
 
     monkeypatch.setenv("GEMINI_API_KEY", "gem-key")
-    monkeypatch.setattr(registry.importlib, "import_module", without_google)
+    monkeypatch.setattr(registry, "import_module", without_google)
     cfg = _cfg(
         tmp_path,
         llm={

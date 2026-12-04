@@ -68,6 +68,7 @@ source_modules =
     firstline.agents.common
 forbidden_modules =
     firstline.llm.providers
+    firstline.llm.registry
     firstline.agents.claude_sdk
     firstline.connectors
     firstline.actions.writeback

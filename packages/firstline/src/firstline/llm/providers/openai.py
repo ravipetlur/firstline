@@ -36,10 +36,11 @@ Tool calling (`converse`) is `responses.create` with:
 
 Input items: a `UserTurn` is `{"role": "user", "content": text}`. An `AssistantTurn` goes back as
 the response's output items, each as `item.to_dict(mode="json", warnings=False)` (the fields the
-API sent, under their API names; reasoning items carry their `encrypted_content`). A turn made
-elsewhere is rebuilt from its text and calls. A `ToolResultsTurn` is one `function_call_output`
-item (`call_id`, `output`) per result in call order, an error result's output prefixed
-"Error: " (the item has no error flag), then the note as a user message.
+API sent, under their API names; reasoning items carry their `encrypted_content`). A turn with
+no state is rebuilt from its text and calls; one holding another adapter's state raises
+`ValueError` (only the adapter that made a state reads it). A `ToolResultsTurn` is one
+`function_call_output` item (`call_id`, `output`) per result in call order, an error result's
+output prefixed "Error: " (the item has no error flag), then the note as a user message.
 
 Response: `function_call` items (`call_id`, `name`, `arguments` as a JSON string) are the calls;
 arguments that are not a JSON object give a `ToolCall` with an error and no arguments, and so does
@@ -72,7 +73,6 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, cast
 
-import httpx2
 import openai
 from openai.lib._pydantic import (
     _ensure_strict_json_schema,  # pyright: ignore[reportPrivateUsage]
@@ -89,6 +89,14 @@ from firstline.llm.converse import (
     ToolSpec,
     Turn,
     UserTurn,
+)
+from firstline.llm.providers._shared import (
+    CUT_OFF,
+    FOREIGN_STATE,
+    NOT_OBJECT,
+    REFUSED,
+    connection_error,
+    status_error,
 )
 from firstline.llm.types import (
     LLMOutputInvalid,
@@ -110,9 +118,19 @@ _RETRYABLE = (
     openai.APIConnectionError,  # includes APITimeoutError
 )
 _Stop = Literal["tool_use", "end_turn", "max_tokens", "other"]
-# A compat server that rejects one of these fields loses it for good (see `_post`). `include` is
-# first: its error text can quote `reasoning.encrypted_content`.
+# A compat server that rejects one of these fields loses it for good (see `_post`).
 _DROPPABLE = ("include", "store", "reasoning")
+# What a rejection can quote for each field: its name, with a dotted or indexed part counting as
+# the field (`reasoning.effort` is `reasoning`). The value Firstline sends in `include` names
+# `include`, never `reasoning`, although it starts with "reasoning.".
+_INCLUDE_VALUE = "reasoning.encrypted_content"
+_QUOTE = r"""['"`]"""
+_REST = r"""(?:[.\[][^'"`]*)?"""
+_QUOTED_NAME = {
+    "include": rf"(?:include{_REST}|{re.escape(_INCLUDE_VALUE)})",
+    "store": rf"store{_REST}",
+    "reasoning": rf"reasoning(?!\.encrypted_content{_QUOTE}){_REST}",
+}
 _NOT_KEPT = re.compile(r"persist|stored", re.I)  # the stateless-mode complaint, not a rejection
 _PHRASE = (
     r"(?:unsupported|unknown|unrecognized|unexpected|extra)\s+(?:parameter|argument|field|name|key)"
@@ -145,7 +163,8 @@ def _rejected_field(exc: openai.APIStatusError, sent: Sequence[str]) -> str | No
     """The droppable field this 400 rejects, or None.
 
     The structured `param` decides when the server gives one (a prefix match, so
-    `reasoning.effort` is `reasoning`). Otherwise the message must put a rejection phrase
+    `reasoning.effort` is `reasoning`; `include`'s value `reasoning.encrypted_content` is
+    `include`, in the param or the message). Otherwise the message must put a rejection phrase
     directly beside the quoted field ("Unsupported parameter: 'store'", "'store' is not
     supported"); a bare word or a field quoted elsewhere in the message never counts. A message
     about items not being persisted or stored (the stateless-mode complaint) is checked first and
@@ -156,13 +175,12 @@ def _rejected_field(exc: openai.APIStatusError, sent: Sequence[str]) -> str | No
         return None
     param: Any = exc.param or _error_object(exc).get("param")
     if isinstance(param, str) and param:
-        return next(
-            (f for f in _DROPPABLE if f in sent and re.split(r"[.\[]", param)[0] == f), None
-        )
+        field = "include" if param == _INCLUDE_VALUE else re.split(r"[.\[]", param)[0]
+        return field if field in _DROPPABLE and field in sent else None
     for field in _DROPPABLE:
         if field not in sent:
             continue
-        token = rf"""['"`]{field}(?:[.\[][^'"`]*)?['"`]"""
+        token = rf"{_QUOTE}{_QUOTED_NAME[field]}{_QUOTE}"
         before = rf"\b{_PHRASE}s?\s*(?::\s*)?{token}"  # no two whitespace runs side by side
         after = rf"{token}\s+{_SUFFIX}\b"
         if re.search(before, text, re.I) or re.search(after, text, re.I):
@@ -188,9 +206,6 @@ _UNSUPPORTED = (
     "minItems",
     "maxItems",
 )
-_CUT_OFF = "the call was cut off at the output token limit"
-_NOT_OBJECT = "the call's arguments are not a JSON object"
-_REFUSED = "the model refused the request"
 
 
 def _usage(raw: Any) -> Usage | None:
@@ -294,7 +309,9 @@ def _tool_param(spec: ToolSpec) -> dict[str, Any]:
 def _assistant_items(turn: AssistantTurn) -> list[Any]:
     if isinstance(turn.state, _Replay):
         return json.loads(turn.state.items_json)
-    # A turn this adapter did not make: rebuild it from the neutral fields.
+    if turn.state is not None:  # another adapter's state: never guessed at
+        raise ValueError(FOREIGN_STATE)
+    # A turn with no state: rebuild it from the neutral fields.
     items: list[Any] = [{"role": "assistant", "content": turn.text}] if turn.text else []
     for call in turn.tool_calls:
         args = dict(call.arguments) if call.arguments is not None else {}
@@ -345,9 +362,9 @@ def _tool_calls(output: Sequence[Any], cut: bool) -> tuple[ToolCall, ...]:
         except (ValueError, TypeError):  # TypeError: `"arguments": null`
             args = None
         if cut and i == len(output) - 1:
-            calls.append(ToolCall(item.call_id, item.name, None, error=_CUT_OFF))
+            calls.append(ToolCall(item.call_id, item.name, None, error=CUT_OFF))
         elif not isinstance(args, dict):
-            calls.append(ToolCall(item.call_id, item.name, None, error=_NOT_OBJECT))
+            calls.append(ToolCall(item.call_id, item.name, None, error=NOT_OBJECT))
         else:
             calls.append(ToolCall(item.call_id, item.name, dict(args)))  # pyright: ignore[reportUnknownArgumentType]
     return tuple(calls)
@@ -463,28 +480,24 @@ class OpenAIProvider:
             "tools": [_tool_param(spec) for spec in req.tools],
             "max_output_tokens": req.max_tokens,
             "store": False,
-            "include": ["reasoning.encrypted_content"],
+            "include": [_INCLUDE_VALUE],
             "reasoning": {"effort": _EFFORT[req.effort]},
         }
         try:
             response = self._post(kwargs, timeout=req.timeout_s)
         except openai.APIConnectionError as exc:  # includes APITimeoutError
-            # A connection that was never made (refused, or the connect timed out) sent nothing.
-            unsent = isinstance(exc.__cause__, httpx2.ConnectError | httpx2.ConnectTimeout)
-            raise LLMRetryable(type(exc).__name__, maybe_billed=not unsent) from None
+            raise connection_error(exc) from None
         except openai.APIStatusError as exc:
-            status = exc.status_code
-            if status == 429 or status >= 500:
-                raise LLMRetryable(type(exc).__name__, maybe_billed=False) from None
-            if status >= 400:
-                raise LLMRejected(status) from None
-            raise
+            mapped = status_error(exc, exc.status_code)
+            if mapped is None:
+                raise
+            raise mapped from None
 
         raw = _usage(response.usage)
         usage = (ModelUsage(req.model, raw or Usage(input_tokens=0, output_tokens=0)),)
         if _refusal_text(response) is not None:
             raise LLMRefusal(
-                _REFUSED, usage=usage[0].usage if raw else None, model_usage=usage if raw else ()
+                REFUSED, usage=usage[0].usage if raw else None, model_usage=usage if raw else ()
             )
 
         output: list[Any] = list(response.output)

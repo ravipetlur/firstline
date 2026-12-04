@@ -1,3 +1,4 @@
+import dataclasses
 import json
 from typing import Any
 
@@ -20,12 +21,14 @@ from contract.tool_provider_contract import (
 )
 from google import genai
 from google.genai import types
+from pydantic import BaseModel, ConfigDict, Field
 
 from firstline.llm.converse import (
     AssistantTurn,
     ToolCall,
     ToolResult,
     ToolResultsTurn,
+    ToolSpec,
     UserTurn,
 )
 from firstline.llm.providers.gemini import GeminiProvider
@@ -205,6 +208,40 @@ def test_answer_schema_inlines_refs_and_closes_objects(
     assert schema["properties"]["evidence"]["items"]["additionalProperties"] is False
 
 
+class _Where(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    path: str
+
+
+class _Lookup(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    default: str = Field(description="A field named like a keyword.")
+    where: _Where = Field(description="Where to look.")
+    limit: int = 5
+
+
+def test_inlining_keeps_field_names_and_ref_siblings(
+    gemini_mock: GeminiConverseMock, provider: GeminiProvider
+) -> None:
+    """A field named `default` is a field, not the keyword; a `$ref`'s description is kept."""
+    gemini_mock.respond_text("ok", "end_turn")
+    lookup = ToolSpec("lookup", "Look something up.", input_model=_Lookup)
+    provider.converse(make_converse_request(tools=(lookup,)))
+    [declaration] = gemini_mock.bodies()[0]["tools"][0]["functionDeclarations"]
+    schema = declaration["parameters_json_schema"]
+    props = schema["properties"]
+    assert set(props) == {"default", "where", "limit"}
+    assert props["default"]["description"] == "A field named like a keyword."
+    assert props["where"]["description"] == "Where to look."
+    assert props["where"]["properties"] == {"path": {"title": "Path", "type": "string"}}
+    assert props["where"]["additionalProperties"] is False
+    assert "default" not in props["limit"]  # the keyword is still dropped
+    text = json.dumps(schema)
+    assert "$ref" not in text and "$defs" not in text
+
+
 def test_missing_call_ids_generated_not_sent_back(
     gemini_mock: GeminiConverseMock, provider: GeminiProvider
 ) -> None:
@@ -267,8 +304,6 @@ def test_thought_signature_parts_replayed(
 def test_effort_mapping(
     gemini_mock: GeminiConverseMock, provider: GeminiProvider, effort: Any, sent: str
 ) -> None:
-    import dataclasses
-
     gemini_mock.router.post(f"{MODELS}/gemini-3-pro:generateContent").respond(
         200, json=_response([{"text": "ok"}])
     )
@@ -276,6 +311,13 @@ def test_effort_mapping(
     provider.converse(req)
     body = json.loads(gemini_mock.router.calls.last.request.content)
     assert body["generationConfig"]["thinkingConfig"] == {"thinking_level": sent}
+
+
+def test_model_available_transport_error_is_none(
+    gemini_mock: GeminiConverseMock, provider: GeminiProvider
+) -> None:
+    gemini_mock.model_route.mock(side_effect=httpx.ConnectError("down"))
+    assert provider.model_available(MODEL) is None
 
 
 def test_effort_ignored_off_gemini_3(
@@ -332,7 +374,7 @@ def test_usage_is_under_the_requested_model_not_the_version(
     assert [u.model for u in resp.usage] == [MODEL]
 
 
-def test_stop_decided_by_calls_and_foreign_turn_rebuilt(
+def test_stop_decided_by_calls_and_stateless_turn_rebuilt(
     gemini_mock: GeminiConverseMock, provider: GeminiProvider
 ) -> None:
     turn = AssistantTurn(
@@ -387,7 +429,7 @@ def test_empty_model_turn_skipped_and_user_turns_merged(
     ]
 
 
-def test_empty_foreign_turn_skipped(
+def test_empty_stateless_turn_skipped(
     gemini_mock: GeminiConverseMock, provider: GeminiProvider
 ) -> None:
     gemini_mock.respond_text("done", "end_turn")

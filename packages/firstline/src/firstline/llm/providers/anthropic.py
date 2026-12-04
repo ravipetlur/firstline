@@ -29,7 +29,9 @@ Messages: a `UserTurn` is `{"role": "user", "content": text}`. An `AssistantTurn
 `{"role": "assistant", "content": blocks}`, where `blocks` are the response's content blocks as
 `block.to_dict(mode="json", warnings=False)`: the fields the API sent, under their API names,
 which is what `BetaMessage.to_param()` sends back. Thinking, `redacted_thinking` and `fallback`
-blocks go back unchanged and in place. A non-streaming response leaves out a declined partial
+blocks go back unchanged and in place. A turn with no state is rebuilt from its text and calls;
+one holding another adapter's state raises `ValueError` (only the adapter that made a state
+reads it). A non-streaming response leaves out a declined partial
 entirely, so its content needs none of the omissions the echo rule asks for after a streamed
 mid-output fallback. A turn with no content is not sent (the API rejects an empty assistant
 message, and two user messages in a row are one turn). A `ToolResultsTurn` is one user message
@@ -46,8 +48,9 @@ Usage: when a fallback served the response (a `fallback_message` entry in `usage
 top-level `usage` covers only the serving attempt, so the iterations are summed per `model` (an
 entry without a model ran on the requested model). Usage is reported under the requested model
 (`req.model`, which is what pricing keys on), whatever snapshot id the vendor reports; only a
-fallback attempt is reported under its own model. Otherwise the top-level `usage` is reported
-under the requested model.
+fallback attempt is reported under its own model. Every iteration counts, a declined attempt
+included, though the vendor may not bill one: the usage can overstate the charge, never
+understate it. Otherwise the top-level `usage` is reported under the requested model.
 
 Errors: an `APIStatusError` with status 429 or 5xx (`RateLimitError`, `InternalServerError`, 529
 overloaded) raises `LLMRetryable(maybe_billed=False)`, and any other 4xx raises
@@ -71,7 +74,6 @@ from dataclasses import dataclass
 from typing import Any, Literal, cast
 
 import anthropic
-import httpx2
 
 from firstline.llm.converse import (
     AssistantTurn,
@@ -83,6 +85,13 @@ from firstline.llm.converse import (
     ToolSpec,
     Turn,
     UserTurn,
+)
+from firstline.llm.providers._shared import (
+    CUT_OFF,
+    FOREIGN_STATE,
+    NOT_OBJECT,
+    connection_error,
+    status_error,
 )
 from firstline.llm.types import (
     LLMOutputInvalid,
@@ -110,8 +119,6 @@ _STOPS: dict[str, _Stop] = {
     "max_tokens": "max_tokens",
     "model_context_window_exceeded": "max_tokens",
 }
-_CUT_OFF = "the call was cut off at the output token limit"
-_NOT_OBJECT = "the call's arguments are not an object"
 
 
 def _usage(raw: Any) -> Usage:
@@ -149,7 +156,9 @@ def _tool_param(spec: ToolSpec) -> dict[str, Any]:
 def _assistant_content(turn: AssistantTurn) -> list[Any]:
     if isinstance(turn.state, _Replay):
         return json.loads(turn.state.content_json)
-    # A turn this adapter did not make: rebuild it from the neutral fields.
+    if turn.state is not None:  # another adapter's state: never guessed at
+        raise ValueError(FOREIGN_STATE)
+    # A turn with no state: rebuild it from the neutral fields.
     blocks: list[Any] = [{"type": "text", "text": turn.text}] if turn.text else []
     for call in turn.tool_calls:
         args = dict(call.arguments) if call.arguments is not None else {}
@@ -193,9 +202,9 @@ def _tool_calls(content: Sequence[Any], cut: bool) -> tuple[ToolCall, ...]:
             continue
         args: object = block.input
         if cut and i == len(content) - 1:
-            calls.append(ToolCall(block.id, block.name, None, error=_CUT_OFF))
+            calls.append(ToolCall(block.id, block.name, None, error=CUT_OFF))
         elif not isinstance(args, dict):
-            calls.append(ToolCall(block.id, block.name, None, error=_NOT_OBJECT))
+            calls.append(ToolCall(block.id, block.name, None, error=NOT_OBJECT))
         else:
             calls.append(ToolCall(block.id, block.name, dict(cast("dict[str, object]", args))))
     return tuple(calls)
@@ -312,16 +321,12 @@ class AnthropicProvider:
                 timeout=req.timeout_s,
             )
         except anthropic.APIConnectionError as exc:  # includes APITimeoutError
-            # A connection that was never made (refused, or the connect timed out) sent nothing.
-            unsent = isinstance(exc.__cause__, httpx2.ConnectError | httpx2.ConnectTimeout)
-            raise LLMRetryable(type(exc).__name__, maybe_billed=not unsent) from None
+            raise connection_error(exc) from None
         except anthropic.APIStatusError as exc:
-            status = exc.status_code
-            if status == 429 or status >= 500:
-                raise LLMRetryable(type(exc).__name__, maybe_billed=False) from None
-            if status >= 400:
-                raise LLMRejected(status) from None
-            raise
+            mapped = status_error(exc, exc.status_code)
+            if mapped is None:
+                raise
+            raise mapped from None
 
         usage = _model_usages(message, req.model)
         if message.stop_reason == "refusal":

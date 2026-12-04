@@ -1,5 +1,5 @@
 """What both agent backends share: first messages, tool definitions and runners, and the
-cap-and-redact rule.
+cap-and-redact rule (`cap_and_redact`, the guard's own, re-exported from `agents.guard`).
 
 The Claude SDK adapter (`agents/claude_sdk.py`) wraps these as in-process MCP tools, and
 Firstline's own loop offers them by their bare names. This module imports no vendor SDK, and
@@ -27,7 +27,7 @@ from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import Any, cast
 
-from firstline.agents.guard import TRUNCATED_MARKER
+from firstline.agents.guard import cap_and_redact
 from firstline.llm.converse import ToolSpec
 from firstline.ports.agent import (
     AgentTools,
@@ -37,7 +37,6 @@ from firstline.ports.agent import (
     SpecRequest,
     ToolError,
 )
-from firstline.safety.redact import MAX_INPUT, Redactor
 
 __all__ = [
     "PROMPT_TAGS",
@@ -311,24 +310,3 @@ def str_dict(value: object) -> dict[str, str]:
         return {}
     mapping = cast(Mapping[object, object], value)
     return {str(k): str(v) for k, v in mapping.items()}
-
-
-# --- cap and redact --------------------------------------------------------------------------
-
-
-def cap_and_redact(text: str, redactor: Redactor, cap: int) -> str:
-    """The guard's rule: cut at a line break within the cap, redact, cut again if longer.
-
-    No redaction detector matches across a line break, so the cut never leaves an
-    undetectable prefix of a secret; a single line longer than the cap is dropped whole.
-    TRUNCATED_MARKER follows anything cut. A redaction failure raises, and the caller
-    withholds the text.
-    """
-    cap = max(0, min(cap, MAX_INPUT))
-    truncated = len(text) > cap
-    if truncated:
-        text = text[: max(text.rfind("\n", 0, cap + 1), 0)]
-    out = redactor.redact(text)
-    if len(out) > cap:
-        out, truncated = out[:cap], True
-    return out + TRUNCATED_MARKER if truncated else out
