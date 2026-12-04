@@ -163,7 +163,7 @@ def _rejected_field(exc: openai.APIStatusError, sent: Sequence[str]) -> str | No
         if field not in sent:
             continue
         token = rf"""['"`]{field}(?:[.\[][^'"`]*)?['"`]"""
-        before = rf"\b{_PHRASE}s?\s*:?\s*{token}"
+        before = rf"\b{_PHRASE}s?\s*(?::\s*)?{token}"  # no two whitespace runs side by side
         after = rf"{token}\s+{_SUFFIX}\b"
         if re.search(before, text, re.I) or re.search(after, text, re.I):
             return field

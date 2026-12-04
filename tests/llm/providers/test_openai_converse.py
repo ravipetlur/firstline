@@ -1,4 +1,5 @@
 import json
+import time
 from typing import Any
 
 import httpx
@@ -688,6 +689,21 @@ def test_compat_rejection_must_sit_beside_the_field(message: str) -> None:
 
     exc = _status_error(message, {"error": {"message": message}})
     assert _rejected_field(exc, ["store", "include", "reasoning"]) is None
+
+
+def test_compat_rejection_match_is_linear_in_the_message() -> None:
+    """A long run of whitespace after a rejection phrase, with no field after it, is matched
+    in linear time (no two unbounded whitespace runs side by side)."""
+    from firstline.llm.providers.openai import _rejected_field  # pyright: ignore
+
+    message = "Unsupported parameter" + " " * 30_000 + "!"
+    exc = _status_error(message, {"error": {"message": message}})
+    start = time.perf_counter()
+    assert _rejected_field(exc, ["store", "include", "reasoning"]) is None
+    assert time.perf_counter() - start < 0.5
+    for spaced in ("Unsupported parameter : 'store'", "Unsupported parameter:   'store'"):
+        exc = _status_error(spaced, {"error": {"message": spaced}})
+        assert _rejected_field(exc, ["store"]) == "store", spaced
 
 
 def test_compat_not_persisted_beats_a_structured_param() -> None:
