@@ -8,8 +8,9 @@ hex or base64 dump. `withhold_dumps` replaces each dump-shaped run with `WITHHEL
   prints `bytea`, included) or as groups separated by spaces, colons or commas, or by dashes:
   byte pairs (`bytes.hex("-")`, .NET's `BitConverter`), or three or more groups of one wider
   even width with a hex letter among them (`bytes.hex("-", 2)`; a date or a dashed number
-  is not one), including `xxd`, `hexdump -C` and `od` lines. A UUID never counts: it names
-  something;
+  is not one), including `xxd`, `hexdump -C` and `od` lines. Three or more byte pairs that
+  share a colon with a space beside it (`89: 50: 4e`, `89 : 50 : 4e`) are one too; a single
+  `: ` after a label's number never joins it. A UUID never counts: it names something;
 - base64, standard or URL-safe, encoding more than 32 bytes. The run must look random (both
   cases, short word pieces, few separators), so identifiers, paths and long test names pass,
   and a run of hex digits alone is judged as hex (a lone SHA-256 passes);
@@ -96,6 +97,8 @@ _HEX = regex.compile(
     r"(?![0-9A-Za-z_])"
 )
 _HEX_SEP = regex.compile(r"[ \t]{1,2}|[ \t]?,[ \t]?|:")
+# A colon with a space or tab beside it joins byte pairs only in a chain (`_colon_chains`).
+_COLON_SEP = regex.compile(r"[ \t]?:[ \t]?")
 _HEX_ONLY = regex.compile(r"[0-9A-Fa-f-]++")
 _HEX_LETTER = regex.compile(r"[A-Fa-f]")
 _HEX_WORD = regex.compile(r"[ \t]*+[0-9A-Fa-f]{8}+[ \t]*+")
@@ -275,9 +278,10 @@ def _hex_runs(line: str) -> Iterator[tuple[int, int, int]]:
     """(start, end, hex digits) of each run of hex groups. Groups join a run only when both
     have an even number of digits and a space, a comma or a colon separates them, or a dash
     separates two byte pairs (`38-b4`, never a date's `2026-12`) or groups of a dash chain
-    (`_dash_chains`). A UUID ends a run."""
+    (`_dash_chains`), or they are byte pairs of a colon chain (`_colon_chains`). A UUID ends
+    a run."""
     groups = [(m.start(), m.end(), m.group("hex")) for m in _HEX.finditer(line)]
-    chained = _dash_chains(line, groups)
+    chained = _dash_chains(line, groups) | _colon_chains(line, groups)
     start = end = digits = last = 0  # last: the run's last group's digits (0: no run)
     for k, (s, e, group) in enumerate(groups):
         if group is None:  # a UUID
@@ -320,6 +324,32 @@ def _dash_chains(line: str, groups: list[tuple[int, int, str | None]]) -> set[in
         ):
             chained.update(range(k + 1, m))
         k = m
+    return chained
+
+
+def _colon_chains(line: str, groups: list[tuple[int, int, str | None]]) -> set[int]:
+    """Which groups join the one before them as part of a chain of three or more byte pairs
+    that share one colon separator with a space or tab beside it (`89: 50: 4e`,
+    `89 : 50 : 4e`). A label's number before one `: ` (`row 12: <hex>`) is never one, so
+    labels stay whole. Each group is looked at at most twice."""
+    chained: set[int] = set()
+    k = 0
+    while k < len(groups):
+        m = k + 1
+        if len(groups[k][2] or "") == 2:
+            sep: str | None = None
+            while m < len(groups) and len(groups[m][2] or "") == 2:
+                gap = line[groups[m - 1][1] : groups[m][0]]
+                if sep is None:
+                    if _COLON_SEP.fullmatch(gap) is None:
+                        break
+                    sep = gap
+                elif gap != sep:
+                    break
+                m += 1
+        if m - k >= 3:
+            chained.update(range(k + 1, m))
+        k = max(m - 1, k + 1)  # the chain's last pair may start the next one
     return chained
 
 

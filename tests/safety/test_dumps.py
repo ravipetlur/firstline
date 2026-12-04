@@ -368,6 +368,40 @@ def test_dash_groups_of_one_width_withheld(form: Callable[[bytes], str]) -> None
     assert rebuilt(BIG, held) == 0
 
 
+def test_colon_and_space_pairs_withheld() -> None:
+    # The probe: `07: 08: 09: ...`, over 100 bytes, passed whole.
+    probe = ": ".join(f"{b:02x}" for b in range(7, 120))
+    held, count = withhold_dumps(wrap(probe))
+    assert count >= 1 and probe[:24] not in held
+    assert held.startswith(PRE + "\n") and held.endswith("\n" + POST)
+
+
+@pytest.mark.parametrize("sep", [": ", " : ", " :", ":\t"], ids=repr)
+def test_spaced_colon_separators_withheld(sep: str) -> None:
+    for data in (PNG, BIG):  # `89: 50: 4e: 47...`
+        dump = sep.join(f"{b:02x}" for b in data)
+        held, count = withhold_dumps(wrap(dump))
+        assert count >= 1, sep
+        assert rebuilt(data, held) == 0, sep
+        assert not leftovers(dump, held, 16), sep
+
+
+def test_a_label_number_before_one_colon_stays_with_its_label() -> None:
+    # One `: ` after a label's number never joins it to the dump: labels stay whole.
+    for label in ("row 3: ", "row 12: ", "chunk 0a: "):
+        assert withhold_dumps(label + BIG.hex()) == (label + WITHHELD, 1), label
+        spaced = label + " ".join(f"{b:02x}" for b in BIG)
+        assert withhold_dumps(spaced) == (label + WITHHELD, 1), label
+    rows = [f"row {i}: {KB[i : i + 16].hex()}" for i in range(0, 1024, 16)]
+    held, count = withhold_dumps("\n".join(rows))
+    assert (held, count) == ("\n".join(f"row {i}: {WITHHELD}" for i in range(0, 1024, 16)), 1)
+
+
+def test_two_colon_separated_values_pass() -> None:
+    for text in ("ratio 16: 9", "at 10: 30 and 11: 45", "build 12 : 34 done", "a: 1, b: 2"):
+        assert withhold_dumps(text) == (text, 0)
+
+
 def test_dates_times_and_dashed_numbers_pass() -> None:
     r = random.Random(4)
     dates = [f"2026-{r.randint(1, 12):02d}-{r.randint(1, 28):02d}" for _ in range(20)]
@@ -661,6 +695,10 @@ ADVERSARIAL = [
     "\u200b".join(["ab"] * 6_000) + "\u200bAKIAABCDEFGHIJKLMNOP",
     "ab12-" * 4_000,
     "abcd-ef01-" * 2_000,
+    "ab: " * 5_000,
+    "ab : " * 4_000,
+    "ab: ab :" * 2_500,
+    ("row 12: " + "ab: " * 8 + "\n") * 480,
 ]
 
 
