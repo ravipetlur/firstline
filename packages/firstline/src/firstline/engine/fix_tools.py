@@ -3,7 +3,9 @@
 `BuildTools` implements `FixTools`. The adapter calls it on a worker thread (a test run takes
 minutes and the event loop must keep serving the watchdog), so it never touches the database
 and never uses the request's Redactor, which is not thread-safe: `run_tests` answers with the
-runner's raw text and the adapter redacts it on the event loop before the model sees it.
+runner's text with byte dumps held back (`withhold_dumps` is pure, and keeps the format
+characters the redactor reads), and the adapter redacts it on the event loop before the model
+sees it.
 
 The adapter already runs one call at a time; a lock here is a second layer around every
 workspace change and the copy of the scratch tree for a test run. Each run copies the scratch
@@ -24,6 +26,7 @@ from firstline.engine.fix_workspace import Workspace
 from firstline.ports.agent import ToolError
 from firstline.ports.code import CodeReaderError, RealCodeReader
 from firstline.ports.tests import TestRun, TestRunner
+from firstline.safety.dumps import withheld_note, withhold_dumps
 
 __all__ = ["BuildTools"]
 
@@ -32,7 +35,11 @@ COPY_FAILED = "could not prepare a copy of the change for testing; try again lat
 
 
 def _answer(run: TestRun, max_chars: int) -> str:
-    """`exit=<code> duration=<s>s`, what stopped the run if anything, then the output's end."""
+    """`exit=<code> duration=<s>s`, what stopped the run if anything, then the output's end.
+
+    Byte dumps are held back on the whole output before it is cut to `max_chars`, so the cut
+    never leaves a dump's piece large enough to pass; a note at the end says how many.
+    """
     code = "none" if run.exit_code is None else str(run.exit_code)
     head = f"exit={code} duration={run.duration_s:.1f}s"
     notes = [name for name, on in (("timed out", run.timed_out), ("stopped", run.stopped)) if on]
@@ -40,8 +47,10 @@ def _answer(run: TestRun, max_chars: int) -> str:
         notes.append(f"error: {run.error}")
     if notes:
         head += f" ({'; '.join(notes)})"
-    tail = run.output_tail[-max_chars:] if max_chars > 0 else ""
-    return f"{head}\n{tail}" if tail else head
+    output, withheld = withhold_dumps(run.output_tail)
+    tail = output[-max_chars:] if max_chars > 0 else ""
+    answer = f"{head}\n{tail}" if tail else head
+    return f"{answer}\n{withheld_note(withheld)}" if withheld else answer
 
 
 class BuildTools:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import random
 import threading
 import time
 from collections.abc import Iterator
@@ -19,6 +20,7 @@ from firstline.engine.fix_tools import BuildTools
 from firstline.engine.fix_workspace import CleanMap, Workspace
 from firstline.ports.agent import FixTools, ToolError
 from firstline.ports.tests import TestRun, TestRunner
+from firstline.safety.dumps import WITHHELD, withheld_note
 
 LOGO = b"\x89PNG\r\n\x1a\n\0\0logo"
 RULES = PathRules(paths=("webhooks/**", "tests/**"), allow_manifests=False)
@@ -137,6 +139,70 @@ def test_run_tests_tail_is_cut_to_the_last_max_output_chars(tmp_path: Path) -> N
     run = TestRun(exit_code=0, duration_s=1.0, output_tail="0123456789")
     env = Env(tmp_path, FakeTestRunner({REPO: [run]}), max_output_chars=4)
     assert env.tools.run_tests() == "exit=0 duration=1.0s\n6789"
+
+
+DUMPED = random.Random(7).randbytes(64)
+
+
+def test_run_tests_answer_withholds_dumps(tmp_path: Path) -> None:
+    # A test printed a binary file from the test tree, 16 bytes per line.
+    dump = "\n".join(DUMPED[i : i + 16].hex() for i in range(0, len(DUMPED), 16))
+    tail = f"tests/test_logo.py F\n{dump}\n1 failed in 0.12s"
+    run = TestRun(exit_code=1, duration_s=0.5, output_tail=tail)
+    env = Env(tmp_path, FakeTestRunner({REPO: [run]}))
+    assert env.tools.run_tests() == (
+        f"exit=1 duration=0.5s\ntests/test_logo.py F\n{WITHHELD}\n1 failed in 0.12s\n"
+        f"{withheld_note(1)}"
+    )
+    assert env.tools.runs == [run]  # the recorded run is the runner's own
+
+
+def test_run_tests_answer_holds_back_dumps_hidden_by_format_characters(tmp_path: Path) -> None:
+    # The adapter's redaction drops format characters: held back on the redactor's normal
+    # form, a dump split by zero-width spaces cannot come back together after it.
+    hidden = "\u200b".join(f"{b:02x}" for b in DUMPED)
+    run = TestRun(exit_code=1, duration_s=0.5, output_tail=f"1 failed\n{hidden}")
+    env = Env(tmp_path, FakeTestRunner({REPO: [run]}))
+    assert env.tools.run_tests() == (
+        f"exit=1 duration=0.5s\n1 failed\n{WITHHELD}\n{withheld_note(1)}"
+    )
+
+
+def test_run_tests_answer_holds_back_labelled_and_dashed_dumps(tmp_path: Path) -> None:
+    labelled = "\n".join(f"row {i}: {DUMPED[i : i + 16].hex()}" for i in range(0, 64, 16))
+    tail = f"{labelled}\nok\nActual: {DUMPED.hex('-').upper()}\n1 failed"
+    run = TestRun(exit_code=1, duration_s=0.5, output_tail=tail)
+    env = Env(tmp_path, FakeTestRunner({REPO: [run]}))
+    rows = "\n".join(f"row {i}: {WITHHELD}" for i in range(0, 64, 16))  # labels kept
+    assert env.tools.run_tests() == (
+        f"exit=1 duration=0.5s\n{rows}\nok\nActual: {WITHHELD}\n1 failed\n{withheld_note(2)}"
+    )
+
+
+def test_run_tests_answer_keeps_format_characters_for_the_redactor(tmp_path: Path) -> None:
+    # The adapter's redactor reads a format character as a space (its view B): that is what
+    # separates a key glued to a letter. The answer keeps it; only the dump goes.
+    glued = "env: AKIAABCDEFGHIJKLMNOP\u200bX"
+    hidden = "\u200b".join(f"{b:02x}" for b in DUMPED)
+    runs = [
+        TestRun(exit_code=1, duration_s=0.5, output_tail=glued),
+        TestRun(exit_code=1, duration_s=0.5, output_tail=f"{glued}\n{hidden}"),
+    ]
+    env = Env(tmp_path, FakeTestRunner({REPO: runs}))
+    assert env.tools.run_tests() == f"exit=1 duration=0.5s\n{glued}"
+    assert env.tools.run_tests() == (
+        f"exit=1 duration=0.5s\n{glued}\n{WITHHELD}\n{withheld_note(1)}"
+    )
+
+
+def test_dump_held_back_before_cut(tmp_path: Path) -> None:
+    # Cut first, the last 40 characters of the dump (20 bytes) would pass as a fragment.
+    dump = DUMPED.hex()
+    run = TestRun(exit_code=1, duration_s=0.5, output_tail=f"1 failed\n{dump}")
+    env = Env(tmp_path, FakeTestRunner({REPO: [run]}), max_output_chars=40)
+    answer = env.tools.run_tests()
+    assert not [dump[i : i + 16] for i in range(len(dump) - 15) if dump[i : i + 16] in answer]
+    assert answer == f"exit=1 duration=0.5s\n1 failed\n{WITHHELD}\n{withheld_note(1)}"
 
 
 @pytest.mark.parametrize(

@@ -53,6 +53,9 @@ class _ScriptedBuildModel(BaseModel):
 class FakeCodeAgent:
     """Returns the scripted result for ``req.case_key`` and records every request."""
 
+    backend = "fake"
+    provider: str | None = None
+
     def __init__(
         self,
         script: Mapping[str, AgentResult],
@@ -120,6 +123,6 @@ class FakeCodeAgent:
 
 
 if TYPE_CHECKING:
-    # Pyright checks these: the fake satisfies both ports.
+    # Pyright checks these: the fake satisfies the port (and the fix half of it).
     _code_agent: CodeAgent = FakeCodeAgent({})
     _fix_agent: FixAgent = FakeCodeAgent({})

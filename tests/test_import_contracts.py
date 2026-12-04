@@ -61,6 +61,41 @@ def test_ui_contracts_present(capsys: pytest.CaptureFixture[str]) -> None:
     assert f"{web['name']} KEPT" in flat
 
 
+AGENT_LOOP_FORBIDDEN = {
+    "firstline.llm.providers",
+    "firstline.agents.claude_sdk",
+    "firstline.connectors",
+    "firstline.actions.writeback",
+    "firstline.engine",
+    "firstline.store",
+}
+
+
+def test_agent_loop_contract_present(capsys: pytest.CaptureFixture[str]) -> None:
+    """The local loop gets its provider and every tool injected: it imports none of them."""
+    parser = configparser.ConfigParser()
+    parser.read(CONFIG, encoding="utf-8")
+    loop = parser["importlinter:contract:agent-loop"]
+    assert loop["type"] == "forbidden"
+    assert _lines(loop["source_modules"]) == {"firstline.agents.local", "firstline.agents.common"}
+    assert _lines(loop["forbidden_modules"]) == AGENT_LOOP_FORBIDDEN
+    assert "allow_indirect_imports" not in loop  # indirect imports are forbidden too
+    assert "ignore_imports" not in loop
+    boundary = parser["importlinter:contract:agent-adapter-boundary"]
+    assert _lines(boundary["source_modules"]) == {"firstline.lanes", "firstline.tools"}
+    assert _lines(boundary["forbidden_modules"]) == {
+        "firstline.agents.claude_sdk",
+        "firstline.agents.local",
+    }
+
+    status = lint_imports(config_filename=str(CONFIG), no_cache=True, no_logo=True)
+    out = capsys.readouterr().out
+    assert status == 0, out
+    flat = " ".join(out.split())
+    assert f"{loop['name']} KEPT" in flat
+    assert f"{boundary['name']} KEPT" in flat
+
+
 def test_stdlib_modules_import_without_the_web_framework() -> None:
     """`firstline ui` must validate its arguments and explain a missing extra without it."""
     code = (

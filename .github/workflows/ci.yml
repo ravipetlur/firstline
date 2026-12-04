@@ -32,6 +32,8 @@ jobs:
         run: uv run firstline replay evals/fixtures/tickets --config evals/fixtures/replay-investigate.yaml --script evals/fixtures/fake_responses.yaml
       - name: Replay (fix lane)
         run: uv run firstline replay evals/fixtures/tickets --config evals/fixtures/replay-fix.yaml --script evals/fixtures/fake_responses.yaml
+      - name: Replay (local agent loop)
+        run: uv run firstline replay evals/fixtures/tickets --config evals/fixtures/replay-local.yaml --script evals/fixtures/fake_responses.yaml
 
   gitleaks:
     runs-on: ubuntu-latest

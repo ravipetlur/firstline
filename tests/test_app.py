@@ -128,8 +128,12 @@ def test_unparsable_model_text_never_reaches_db_or_logs(
         assert record.exc_info is None
 
 
-def _investigate_cfg(tmp_path: Path, *, enabled: bool, repo_url: str | None = None):  # type: ignore[no-untyped-def]
+def _investigate_cfg(  # type: ignore[no-untyped-def]
+    tmp_path: Path, *, enabled: bool, repo_url: str | None = None, backend: str | None = None
+):
     import shutil
+
+    from firstline.config import CodeAgentConfig
 
     pack = tmp_path / "pack"
     shutil.copytree(ROOT / "context-packs" / "example-saas", pack)
@@ -139,12 +143,14 @@ def _investigate_cfg(tmp_path: Path, *, enabled: bool, repo_url: str | None = No
         )
     cfg = resolve_paths(load_config(EXAMPLE), EXAMPLE.parent)
     inv = cfg.lanes.investigate.model_copy(update={"enabled": enabled})
+    agent = CodeAgentConfig.model_validate({"backend": backend}) if backend else cfg.code_agent
     return cfg.model_copy(
         update={
             "store_path": tmp_path / "f.db",
             "notify": [],
             "context_pack": pack,
             "lanes": cfg.lanes.model_copy(update={"investigate": inv}),
+            "code_agent": agent,
         }
     )
 
@@ -276,7 +282,7 @@ def test_app_investigate_needs_a_key_when_no_agent_injected(
     src.mkdir()
     with pytest.raises(ConfigError, match="ANTHROPIC_API_KEY"):
         build_app(
-            _investigate_cfg(tmp_path, enabled=True, repo_url=src.as_uri()),
+            _investigate_cfg(tmp_path, enabled=True, repo_url=src.as_uri(), backend="claude_sdk"),
             provider=FakeProvider({}),
             sources={},
             redaction_secret=b"k",
@@ -293,10 +299,10 @@ def test_app_investigate_needs_a_key_when_no_agent_injected(
         ("openai", None, "env:INVESTIGATE_KEY", "env:INVESTIGATE_KEY"),
     ],
 )
-def test_investigate_api_key_ref_prefers_the_lane_key(
+def test_sdk_key_ref_prefers_the_investigate_lane_key(
     provider: str, llm_key: str | None, inv_key: str | None, expected: str
 ) -> None:
-    from firstline.app import investigate_api_key_ref
+    from firstline.app import sdk_key_ref
     from firstline.config import FirstlineConfig
 
     raw: dict[str, object] = {
@@ -304,5 +310,6 @@ def test_investigate_api_key_ref_prefers_the_lane_key(
         "sources": [],
         "context_pack": "pack",
         "lanes": {"investigate": {"api_key": inv_key} if inv_key else {}},
+        "code_agent": {"backend": "claude_sdk"},
     }
-    assert investigate_api_key_ref(FirstlineConfig.model_validate(raw)) == expected
+    assert sdk_key_ref(FirstlineConfig.model_validate(raw), "investigate") == expected

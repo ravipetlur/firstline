@@ -289,6 +289,24 @@ class LanesConfig(_Model):
     fix: FixConfig = FixConfig()
 
 
+AgentProvider = Literal["anthropic", "openai", "gemini"]
+
+
+class CodeAgentConfig(_Model):
+    """The agent behind every agent lane (investigate and fix): one backend for all of them.
+
+    `local` runs Firstline's own loop on `provider`; `claude_sdk` runs the Claude Agent SDK on
+    each lane's own Anthropic key (`lanes.*.api_key`). The other fields are the local backend's.
+    `provider` defaults to `llm.provider`. The key and the base URL travel together, so a key
+    only ever goes to the endpoint it was set for: see `code_agent_key_ref`.
+    """
+
+    backend: Literal["local", "claude_sdk"] = "local"
+    provider: AgentProvider | None = None  # None: llm.provider
+    api_key: SecretRef | None = None  # None: see code_agent_key_ref
+    base_url: HttpUrl | None = None  # openai only; None: see code_agent_key_ref
+
+
 class SafetyConfig(_Model):
     kill_switch: bool = False
     internal_only: Literal[True] = True
@@ -548,6 +566,7 @@ class FirstlineConfig(_Model):
     sources: list[SourceConfig]
     notify: list[SlackConfig] = []
     lanes: LanesConfig = LanesConfig()
+    code_agent: CodeAgentConfig = CodeAgentConfig()
     autonomy: dict[ActionKind, Mode] = _all_shadow()
     safety: SafetyConfig = SafetyConfig()
     code: CodeConfig = CodeConfig()
@@ -579,10 +598,99 @@ class FirstlineConfig(_Model):
                 raise ValueError(f"lanes.fix approver {name!r} is not a key of ui.users")
         return self
 
+    @model_validator(mode="after")
+    def _code_agent_rules(self) -> Self:
+        agent, lanes = self.code_agent, self.lanes
+        if agent.backend == "claude_sdk":
+            for name in ("provider", "api_key", "base_url"):
+                if getattr(agent, name) is not None:
+                    raise ValueError(
+                        f"code_agent.{name} only applies to code_agent.backend local"
+                        " (claude_sdk uses the lanes' own Anthropic keys)"
+                    )
+            return self
+        provider = code_agent_provider(self)
+        # An Anthropic key moved to code_agent.api_key must not go to another vendor.
+        keep_claude = "" if provider == "anthropic" else " with code_agent.provider: anthropic"
+        agent_lanes = (("investigate", lanes.investigate), ("fix", lanes.fix))
+        for name, lane in agent_lanes:
+            if lane.api_key is not None:
+                raise ValueError(
+                    f"lanes.{name}.api_key is the claude_sdk backend's Anthropic key: move it"
+                    f" to code_agent.api_key{keep_claude}, or set code_agent.backend: claude_sdk"
+                )
+        if provider != "anthropic":
+            for name, lane in agent_lanes:
+                if lane.enabled and "model" not in lane.model_fields_set:
+                    raise ValueError(
+                        f"lanes.{name}.model must be set for code_agent provider {provider}"
+                        " (the default is a Claude model; to keep Claude, set"
+                        " code_agent.provider: anthropic)"
+                    )
+        if agent.base_url is not None and provider != "openai":
+            raise ValueError("code_agent.base_url is only supported for provider 'openai'")
+        try:
+            _code_agent_endpoint(self)
+        except ConfigError as exc:
+            raise ValueError(str(exc)) from None
+        return self
+
     @field_validator("autonomy")
     @classmethod
     def _fill_missing_kinds(cls, value: dict[ActionKind, Mode]) -> dict[ActionKind, Mode]:
         return {**_all_shadow(), **value}
+
+
+def code_agent_provider(cfg: FirstlineConfig) -> str:
+    """The local backend's provider: `code_agent.provider`, else `llm.provider`."""
+    return cfg.code_agent.provider or cfg.llm.provider
+
+
+def code_agent_key_ref(cfg: FirstlineConfig) -> SecretRef:
+    """The local backend's key. It travels with the base URL (`code_agent_base_url`), so a key
+    only ever goes to the endpoint it was set for:
+
+    - `code_agent` sets neither: the llm block's key and base URL when it names the same
+      provider; else the provider's own env var (env:OPENAI_API_KEY, ...) and its own API.
+    - `code_agent` sets both: its own.
+    - only `api_key`: the vendor's own API; a ConfigError when the llm block sets a base URL for
+      the same provider (which endpoint the key is for is then ambiguous).
+    - only `base_url`: the llm block's key when it names the same provider and the same base
+      URL; else a ConfigError (no key, env-var default included, goes to an endpoint it was not
+      set for).
+    """
+    return _code_agent_endpoint(cfg)[0]
+
+
+def code_agent_base_url(cfg: FirstlineConfig) -> str | None:
+    """The local backend's OpenAI-compatible server (None: the vendor's own API), by the rule
+    in `code_agent_key_ref`."""
+    return _code_agent_endpoint(cfg)[1]
+
+
+def _code_agent_endpoint(cfg: FirstlineConfig) -> tuple[SecretRef, str | None]:
+    agent, llm = cfg.code_agent, cfg.llm
+    provider = code_agent_provider(cfg)
+    same = provider == llm.provider
+    llm_key = llm.api_key if same and llm.api_key is not None else None
+    llm_url = str(llm.base_url) if same and llm.base_url is not None else None
+    own_url = str(agent.base_url) if agent.base_url is not None else None
+    if agent.api_key is not None:
+        if own_url is None and llm_url is not None:
+            raise ConfigError(
+                "code_agent.api_key needs code_agent.base_url too: llm.base_url is set for the"
+                " same provider, so name the endpoint this key is for"
+            )
+        return agent.api_key, own_url
+    default = SecretRef(f"env:{_DEFAULT_KEY_ENV[provider]}")
+    if own_url is None:
+        return (llm_key or default), llm_url
+    if same and own_url == llm_url:
+        return (llm_key or default), own_url
+    raise ConfigError(
+        "code_agent.base_url needs code_agent.api_key too: a key only goes to the endpoint it"
+        " was set for (llm.api_key goes with llm.base_url)"
+    )
 
 
 def _format_errors(exc: ValidationError) -> str:

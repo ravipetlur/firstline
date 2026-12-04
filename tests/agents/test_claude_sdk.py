@@ -53,6 +53,7 @@ from firstline.agents.claude_sdk import (
 from firstline.agents.guard import (
     ALLOWED_MCP,
     BUILD_PROFILE,
+    FAILED_REASON,
     SPEC_PROFILE,
     WITHHELD_MARKER,
     ToolGuard,
@@ -665,6 +666,23 @@ def test_post_hook_redacts_mcp_output(tmp_path: Path) -> None:
     _pre(options, "mcp__firstline__similar_tickets", {})
     text = _post(options, "mcp__firstline__similar_tickets", {}, f"see {_EMAIL}")
     assert isinstance(text, str) and _EMAIL not in text
+
+
+def test_post_hook_records_an_mcp_error_result_as_failed(tmp_path: Path) -> None:
+    """An MCP tool's error result (a refusal) is audited with the fixed failure reason; the
+    model still gets the refusal, capped and redacted, with its error flag."""
+    options, guard, _ = _options(tmp_path)
+    _pre(options, "mcp__firstline__kb_search", {"query": "retries"})
+    refused = {"content": [{"type": "text", "text": f"refused {_EMAIL}"}], "isError": True}
+    updated = _post(options, "mcp__firstline__kb_search", {"query": "retries"}, refused)
+    assert cast(dict[str, Any], updated)["isError"] is True
+    assert _EMAIL not in json.dumps(updated)
+    assert (guard.records[-1].allowed, guard.records[-1].reason) == (True, FAILED_REASON)
+
+    _pre(options, "mcp__firstline__kb_search", {"query": "retries"})
+    ok = {"content": [{"type": "text", "text": "answer"}], "isError": False}
+    _post(options, "mcp__firstline__kb_search", {"query": "retries"}, ok)
+    assert guard.records[-1].reason is None
 
 
 def test_post_hook_fails_closed(tmp_path: Path) -> None:

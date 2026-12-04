@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -20,12 +22,14 @@ from investigate_support import (
     InvEnv,
     completed,
     finding,
+    seed_runs,
     spend,
 )
 
 from firstline.agents.fake import FakeCodeAgent
 from firstline.config import BudgetConfig, InvestigateConfig
 from firstline.connectors.base import PermanentError, RetryableError
+from firstline.engine.agent_spend import PROVIDER_DEFERRAL_LIMIT, PROVIDER_DEFERRED
 from firstline.lanes.investigate import RepoEntry, RepoMatch
 from firstline.ports.agent import (
     AgentResult,
@@ -1016,3 +1020,208 @@ def test_recent_changes_answers_for_a_repo_of_this_run(tmp_path: Path) -> None:
     env = InvEnv(tmp_path, agent=CallbackAgent(run), tools=tools)
     _triage_then_investigate(env)
     assert tools.calls == [("changes", REPO)]
+
+
+# -- CodeAgent identity, spend cap and retryable not-started runs -------------------------
+
+
+def test_investigate_records_backend_and_provider(tmp_path: Path) -> None:
+    env = InvEnv(tmp_path, agent=FakeCodeAgent({KEY: completed()}))
+    _triage_then_investigate(env)
+    _, _, out = env.inv_run()
+    assert (out["backend"], out["provider"]) == ("fake", None)
+
+
+def test_investigate_passes_max_spend_usd(tmp_path: Path) -> None:
+    agent = FakeCodeAgent({KEY: completed()})
+    env = InvEnv(tmp_path, agent=agent)
+    _triage_then_investigate(env)
+    limits = agent.requests[0].limits
+    assert (limits.max_spend_usd, limits.max_budget_usd) == (D("2"), D("1.6"))
+
+
+def test_investigate_retryable_not_started_releases_and_retries(tmp_path: Path) -> None:
+    result = AgentResult(terminal="error", started=False, retryable=True, error="429")
+    env = InvEnv(tmp_path, agent=FakeCodeAgent({KEY: result}))
+    _triage_then_investigate(env)
+    run_id, status, out = env.inv_run()
+    # A retryable error (not the permanent one an agent that ran gets): the job is deferred.
+    assert status == "skipped"
+    assert out["reason"] == "deferred: agent_provider_unavailable"
+    assert out["error"].endswith("agent provider unavailable; retrying later")
+    assert out["agent"] == {"output": {"finding": None, "error": "429"}}
+    assert [r["status"] for r in env.ledger_rows(run_id)] == ["released"]
+    assert env.ledger.spent("run", run_id) == D(0)
+    assert "settled_usd" not in out
+    [job] = env.jobs("investigate")
+    not_before = env.conn.execute(
+        "SELECT not_before FROM jobs WHERE id=?", (job["id"],)
+    ).fetchone()["not_before"]
+    # Deferred five minutes, no attempt used.
+    assert (job["state"], job["attempts"]) == ("queued", 0)
+    assert not_before == iso(env.clock.now + timedelta(minutes=5))
+
+
+# -- the daily cap and provider deferrals -----------------------------------------------
+
+
+class _Flaky:
+    """An agent whose provider is unavailable for the first `down` runs, then answers."""
+
+    backend = "fake"
+    provider: str | None = None
+
+    def __init__(self, down: int) -> None:
+        self.down = down
+        self.calls = 0
+
+    def investigate(self, req: Any) -> AgentResult:
+        self.calls += 1
+        if self.calls <= self.down:
+            return AgentResult(terminal="error", started=False, retryable=True, error="429")
+        return completed()
+
+    def draft_spec(self, req: Any) -> Any:
+        raise AssertionError("never")
+
+    def build_fix(self, req: Any) -> Any:
+        raise AssertionError("never")
+
+
+def test_provider_deferrals_do_not_use_the_daily_cap(tmp_path: Path) -> None:
+    agent = _Flaky(down=4)
+    env = InvEnv(tmp_path, agent=agent, cfg=InvestigateConfig(enabled=True, max_per_day=3))
+    env.worker.run_once()  # triage, which queues the investigate job
+    for _ in range(5):
+        env.worker.run_once()
+        env.clock.advance(5 * 60)
+    runs = env.runs_of("investigate")
+    assert [(s, o.get("reason")) for _, s, o in runs] == [
+        ("skipped", "deferred: agent_provider_unavailable")
+    ] * 4 + [("done", None)]
+    assert agent.calls == 5
+    assert [r["state"] for r in env.jobs("investigate")] == ["done"]
+
+    # Past the deferral bound: the runs that gave up waiting (an attempt each, nothing spent)
+    # use no slot either, so once the provider is back the investigation runs.
+    gave_up = 3  # as many as the cap, which they would fill if they counted
+    agent = _Flaky(down=PROVIDER_DEFERRAL_LIMIT + gave_up)
+    env = InvEnv(tmp_path, agent=agent, cfg=InvestigateConfig(enabled=True, max_per_day=gave_up))
+    env.worker.run_once()  # triage
+    for _ in range(PROVIDER_DEFERRAL_LIMIT + gave_up + 1):
+        env.worker.run_once()
+        env.clock.advance(5 * 60)
+    runs = env.runs_of("investigate")
+    assert [(s, o.get("reason")) for _, s, o in runs] == (
+        [("skipped", PROVIDER_DEFERRED)] * PROVIDER_DEFERRAL_LIMIT
+        + [("failed", "agent_provider_unavailable")] * gave_up
+        + [("done", None)]
+    )
+    assert [(r["state"], r["attempts"]) for r in env.jobs("investigate")] == [("done", gave_up + 1)]
+    # Only the run that spent counts toward the cap.
+    assert (
+        env.ledger.runs_reserved(
+            lane="investigate", except_run_reasons=(PROVIDER_DEFERRED, "agent_provider_unavailable")
+        )
+        == 1
+    )
+
+
+_SPEND_LOG = "firstline.engine.agent_spend"
+_DEFERRED_LOG = f"investigate job for case {KEY}: agent provider unavailable; deferred 5 minutes"
+_GAVE_UP_LOG = (
+    f"investigate job for case {KEY}: agent provider unavailable"
+    f" after {PROVIDER_DEFERRAL_LIMIT} deferrals in a row; not deferred again"
+)
+
+
+def _provider_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == _SPEND_LOG and r.levelno == logging.WARNING
+    ]
+
+
+def test_provider_deferral_logs_one_fixed_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    vendor = "upstream: organization acme-prod has no credit left"
+    result = AgentResult(terminal="error", started=False, retryable=True, error=vendor)
+    env = InvEnv(tmp_path, agent=FakeCodeAgent({KEY: result}))
+    env.worker.run_once()  # triage
+    with caplog.at_level(logging.WARNING):
+        env.worker.run_once()
+    assert _provider_warnings(caplog) == [_DEFERRED_LOG]
+    assert vendor not in caplog.text
+
+
+def test_provider_deferrals_stop_after_the_limit_and_use_attempts(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """About an hour of five-minute deferrals (no attempt used), then the job stops waiting:
+    each run uses an attempt (a run that gave up does not restart the count) until the job is
+    dead-lettered."""
+    agent = _Flaky(down=10_000)
+    env = InvEnv(tmp_path, agent=agent)
+    env.worker.run_once()  # triage
+    with caplog.at_level(logging.WARNING):
+        for _ in range(PROVIDER_DEFERRAL_LIMIT):
+            env.worker.run_once()
+            [job] = env.jobs("investigate")
+            assert (job["state"], job["attempts"]) == ("queued", 0)
+            env.clock.advance(5 * 60)
+        env.worker.run_once()
+        [job] = env.jobs("investigate")
+        assert (job["state"], job["attempts"]) == ("queued", 1)
+        not_before = env.conn.execute(
+            "SELECT not_before FROM jobs WHERE id=?", (job["id"],)
+        ).fetchone()["not_before"]
+        assert not_before is None  # not deferred: claimable again at once
+        env.drain()
+    [job] = env.jobs("investigate")
+    assert job["state"] == "dead"
+    runs = env.runs_of("investigate")
+    gave_up = [("failed", "agent_provider_unavailable")] * 5  # the queue's five attempts
+    assert [(s, o.get("reason")) for _, s, o in runs] == [
+        ("skipped", PROVIDER_DEFERRED)
+    ] * PROVIDER_DEFERRAL_LIMIT + gave_up
+    assert agent.calls == PROVIDER_DEFERRAL_LIMIT + 5
+    assert (
+        _provider_warnings(caplog) == [_DEFERRED_LOG] * PROVIDER_DEFERRAL_LIMIT + [_GAVE_UP_LOG] * 5
+    )
+
+
+def test_a_run_that_was_not_a_provider_deferral_restarts_the_count(tmp_path: Path) -> None:
+    env = InvEnv(tmp_path, agent=_Flaky(down=10_000))
+    env.worker.run_once()  # triage
+    [job] = env.jobs("investigate")
+    deferred = ("skipped", {"reason": PROVIDER_DEFERRED})
+    other = ("failed", {"error": "RetryableError: investigate lease lost"})
+    limit = PROVIDER_DEFERRAL_LIMIT
+    seed_runs(env.conn, job["id"], "investigate", [deferred] * limit + [other])
+    seed_runs(env.conn, job["id"], "investigate", [deferred] * (limit - 1))
+    # Another lane's runs of the same job are not this stage's deferrals.
+    seed_runs(env.conn, job["id"], "triage", [deferred] * 3)
+    env.worker.run_once()  # the limit-th deferral since the other run: still deferred
+    [job] = env.jobs("investigate")
+    assert (job["state"], job["attempts"]) == ("queued", 0)
+    env.clock.advance(5 * 60)
+    env.worker.run_once()  # one more would pass the limit: an attempt is used
+    [job] = env.jobs("investigate")
+    assert (job["state"], job["attempts"]) == ("queued", 1)
+
+
+def test_cap_reached_by_real_runs_still_skips(tmp_path: Path) -> None:
+    env = InvEnv(
+        tmp_path,
+        agent=FakeCodeAgent({"SUP-1": completed(), "SUP-2": completed()}),
+        keys=("SUP-1", "SUP-2"),
+        cfg=InvestigateConfig(enabled=True, max_per_day=1),
+    )
+    env.drain()
+    runs = env.runs_of("investigate")
+    assert [(s, o.get("reason")) for _, s, o in runs] == [
+        ("done", None),
+        ("skipped", "max_per_day"),
+    ]

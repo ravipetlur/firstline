@@ -33,8 +33,10 @@ the agent was called is never retried. `fix_pr` jobs (an approver's "Open draft 
    wall-clock deadline `max_wall_seconds` from now. The checkpoint wrapper sets the tools'
    `stop` event when the checkpoint says stop (lost lease, kill switch), which kills a running
    test container; `stop` is also set when the agent returns or raises. The SDK gets 0.8x the
-   reservation. The spend is settled; `started=False` (nothing booked) is released, puts the
-   spec back to `approved` and defers the job a few minutes.
+   reservation. The spend is settled; `started=False` (nothing booked; also
+   `retryable`, the provider being unavailable) is released, puts the spec back to `approved`
+   and defers the job a few minutes without using an attempt (a provider outage logs a
+   warning each time, and an approved build keeps waiting however long it lasts).
 8. A terminal other than `completed` fails the spec (`terminal:<state>`), as does no report
    (`no_output`). The change is the snapshot against the scratch tree: none fails the spec
    (`no_change`); `check_change` on the whole change fails it with its reasons.
@@ -95,7 +97,12 @@ from firstline.config import FixConfig
 from firstline.connectors.base import PermanentError, RetryableError
 from firstline.connectors.code.catalog import FixRepoSpec, RepoSpec
 from firstline.connectors.code.guarded import DEFAULT_LIMITS
-from firstline.engine.agent_spend import SDK_BUDGET_SHARE
+from firstline.engine.agent_spend import (
+    NOT_STARTED_RETRY,
+    PROVIDER_UNAVAILABLE,
+    SDK_BUDGET_SHARE,
+    provider_unavailable,
+)
 from firstline.engine.agent_stage import (
     AgentStage,
     Progress,
@@ -121,12 +128,13 @@ from firstline.ports.agent import (
     BuildReport,
     BuildRequest,
     BuildResult,
-    FixAgent,
+    CodeAgent,
     FixSpec,
 )
 from firstline.ports.code import RealCodeReader, RepoUnavailableError, SnapshotExporter
 from firstline.ports.codehost import Change, PullRequestDraft
 from firstline.ports.tests import TestRun, TestRunner
+from firstline.safety.dumps import withhold_dumps
 from firstline.safety.redact import Redactor
 from firstline.store import Job, JobQueue, RunStatus, RunStore, SettingsStore
 from firstline.store.db import iso
@@ -156,8 +164,6 @@ WITHHELD_REASONS = "the change fails the final checks (reasons withheld by the s
 PR_TEXT_WITHHELD = "draft PR text fails the scrub"
 NOT_SENT = "draft PR not sent"
 INTERRUPTED = "interrupted"
-# How long a refusal waits before the job is tried again (it is deferred, never spun).
-NOT_STARTED_RETRY = timedelta(minutes=5)
 PR_RETRY = timedelta(minutes=2)  # a draft PR refused for a passing reason (fence, host)
 # The draft_pr outcomes after which a fix_pr job opens the PR later instead.
 _PR_LATER = frozenset({WriteOutcome.REFUSED_CAP, WriteOutcome.REFUSED_STALE_FENCE})
@@ -193,7 +199,7 @@ class FixBuildJob:
         runs: RunStore,
         ledger: Ledger,
         pricing: Pricing,
-        agent: FixAgent,
+        agent: CodeAgent,
         exporter: SnapshotExporter,
         real: RealCodeReader,
         runner: TestRunner,
@@ -374,6 +380,7 @@ class FixBuildJob:
             )
         rid, reserved = admitted, cfg.max_usd_per_build
         out["reserved_usd"] = str(reserved)
+        out.update(backend=self._agent.backend, provider=self._agent.provider)
 
         try:
             # Files a container user left in a test tree may resist removal (Linux): never fail
@@ -478,6 +485,7 @@ class FixBuildJob:
             max_turns=cfg.max_turns,
             max_tool_calls=cfg.max_tool_calls,
             max_budget_usd=reserved * SDK_BUDGET_SHARE,
+            max_spend_usd=reserved,
             max_tool_result_chars=max(
                 default_cap, cfg.max_test_output_chars + TEST_ANSWER_HEADROOM
             ),
@@ -555,11 +563,19 @@ class FixBuildJob:
         out["test_runs"] = hooks.stored([self._stored_run(r, redactor) for r in runs], redactor)
         if not result.started:
             # The agent proved no model request was made: nothing was booked, so the spec goes
-            # back to approved and the job is tried again a little later.
-            out.update(reason="agent_not_started", terminal=result.terminal)
+            # back to approved and the job is tried again a little later (no attempt used).
+            # `retryable`: the provider was unavailable, a cause kept apart in the reason.
+            reason = PROVIDER_UNAVAILABLE if result.retryable else "agent_not_started"
+            out.update(reason=reason, terminal=result.terminal)
+            out["agent"] = hooks.stored({"report": None, "error": result.error}, redactor)
             if self._fixes.transition(row.id, FixStatus.APPROVED, expect={FixStatus.BUILDING}):
                 out["spec_status"] = FixStatus.APPROVED.value
             progress.spent = False
+            if result.retryable:
+                # An outage never uses up an approved build's attempts: no limit here.
+                raise provider_unavailable(
+                    self._runs, job, run_id, LANE, self._clock(), stop_after=None
+                )
             raise RetryableError(
                 f"{LANE}: agent_not_started", retry_at=self._clock() + NOT_STARTED_RETRY
             )
@@ -569,9 +585,11 @@ class FixBuildJob:
 
     def _stored_run(self, run: TestRun, redactor: Redactor) -> dict[str, Any]:
         """A test run for the run output, its tail redacted here (after the agent ended, on
-        the job's own thread: the Redactor is not thread-safe)."""
+        the job's own thread: the Redactor is not thread-safe). Byte dumps are held back on
+        the whole tail first, then it is cut, then redacted."""
         try:
-            tail: str | None = redactor.redact(run.output_tail[-self._cfg.max_test_output_chars :])
+            output, _ = withhold_dumps(run.output_tail)
+            tail: str | None = redactor.redact(output[-self._cfg.max_test_output_chars :])
         except Exception:
             tail = None  # cannot be redacted safely: never stored raw
         return {

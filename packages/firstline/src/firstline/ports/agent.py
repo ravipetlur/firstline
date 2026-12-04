@@ -51,6 +51,9 @@ class ModelSpend(_Model):
     output_tokens: int
     cache_read_tokens: int = 0
     cache_write_tokens: int = 0
+    # True when the figures are the agent's own estimate (a count made before the provider
+    # reported usage), not the provider's report.
+    estimated: bool = False
 
 
 class AgentRunInfo(_Model):
@@ -67,6 +70,12 @@ class AgentRunInfo(_Model):
     # False only when the agent can prove no model request was made (it never launched, or
     # never handed over the prompt): the run is then not charged.
     started: bool = True
+    # True when `spend` is the whole run's usage (every model request is in it): the ledger
+    # then settles at its priced sum, zero included, with no full-reservation fallback.
+    spend_complete: bool = False
+    # With `started=False`: the provider was unavailable, so the job retries later instead of
+    # skipping the run.
+    retryable: bool = False
 
 
 class AgentResult(AgentRunInfo):
@@ -82,6 +91,9 @@ class AgentLimits(_Model):
     max_tool_result_chars: int = 20000
     # Hard wall-clock cap on one run, kept under the 900 s investigate lease.
     max_wall_seconds: int = 840
+    # Hard cap on the run's own priced spend, for agents that price their own usage (None: the
+    # agent has no spend cap of its own beyond max_budget_usd).
+    max_spend_usd: Decimal | None = None
 
 
 class ToolError(Exception):
@@ -128,10 +140,6 @@ class InvestigationRequest:
     limits: AgentLimits
     # Returns False when the run must stop (lease lost or kill switch on).
     checkpoint: Callable[[], bool]
-
-
-class CodeAgent(Protocol):
-    def investigate(self, req: InvestigationRequest) -> AgentResult: ...
 
 
 class PlannedChange(_Model):
@@ -212,3 +220,13 @@ class FixAgent(Protocol):
     def draft_spec(self, req: SpecRequest) -> SpecResult: ...
 
     def build_fix(self, req: BuildRequest) -> BuildResult: ...
+
+
+class CodeAgent(FixAgent, Protocol):
+    """One agent for investigate, fix-spec drafting and fix building. `backend` and `provider`
+    are recorded in the run output (`provider` is None when the backend has no provider)."""
+
+    backend: str
+    provider: str | None
+
+    def investigate(self, req: InvestigationRequest) -> AgentResult: ...

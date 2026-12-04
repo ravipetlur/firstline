@@ -92,12 +92,16 @@ def test_import_contracts(capsys: pytest.CaptureFixture[str]) -> None:
     assert "Only actions.writeback may reach connectors and write paths KEPT" in flat
     assert "Only llm.providers may import vendor SDKs KEPT" in flat
     assert "Only agents.claude_sdk may import claude_agent_sdk KEPT" in flat
-    assert "Lanes and tools never import the Claude SDK adapter KEPT" in flat
+    assert (
+        "Lanes and tools never import an agent backend (the SDK adapter or the local loop) KEPT"
+        in flat
+    )
 
 
 def test_agent_contracts_cover_the_agents_package() -> None:
     """The agents package is a writeback-boundary source (it never reaches connectors or
-    Writeback), and lanes and tools never import the SDK adapter (a plan Global Constraint)."""
+    Writeback), and lanes and tools never import an agent backend: the SDK adapter or the
+    local loop (a plan Global Constraint)."""
     import configparser
 
     parser = configparser.ConfigParser()
@@ -111,7 +115,10 @@ def test_agent_contracts_cover_the_agents_package() -> None:
     adapter = "importlinter:contract:agent-adapter-boundary"
     assert parser[adapter]["type"] == "forbidden"
     assert lines(adapter, "source_modules") == {"firstline.lanes", "firstline.tools"}
-    assert lines(adapter, "forbidden_modules") == {"firstline.agents.claude_sdk"}
+    assert lines(adapter, "forbidden_modules") == {
+        "firstline.agents.claude_sdk",
+        "firstline.agents.local",
+    }
     assert "allow_indirect_imports" not in parser[adapter]  # indirect imports count too
 
 

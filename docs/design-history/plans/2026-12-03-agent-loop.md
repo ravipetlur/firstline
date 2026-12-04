@@ -17,6 +17,8 @@
 
 ## Global Constraints
 
+**Order:** Tasks 1 to 13, then Task 15 (F13, an owner-approved addition), then Task 14.
+
 **Starting point:** the fix lane plan (`docs/design-history/plans/2026-12-03-fix-lane.md`) is fully built and merged before Task 1. This plan modifies its `engine/agent_spend.py` (`settle_agent_run`), `engine/fix_spec_job.py`, `engine/fix_build_job.py`, `engine/fix_tools.py` and its replay `evals/fixtures/replay-fix.yaml`. Read the module you touch before changing it.
 
 **Defaults and safety:**
@@ -642,6 +644,43 @@
 - [ ] **Step 4: Run the full gate and all five replays.** Expect PASS.
 - [ ] **Step 5: Commit** `test(replay): local agent backend replay in CI`.
 
+### Task 15: Byte dumps held back from test output (F13)
+
+Owner-approved addition (PLAN.md F13), built after Task 13 and before Task 14. Spec: "Byte dumps in test output".
+
+**Files:**
+- Create: `safety/dumps.py`
+- Modify: `engine/fix_tools.py` (`_answer`), `engine/fix_build_job.py` (the stored output tail)
+- Test: `tests/safety/test_dumps.py`, `tests/engine/test_fix_tools.py`, `tests/engine/test_fix_build_job.py`, `tests/agents/local/test_local_fix.py`
+
+**Interfaces:**
+- Produces, in `safety/dumps.py` (pure; standard library and `regex` only):
+  - `WITHHELD = "[withheld: byte dump]"`.
+  - `DUMP_MIN_BYTES = 33` (more than 32 bytes: hex and base64), `ESCAPE_MIN = 16`, `BYTE_LIST_MIN = 16`, `RAW_MIN = 8`.
+  - `withhold_dumps(text: str) -> tuple[str, int]`: the text with each dump-shaped run replaced by `WITHHELD`, and the number of runs replaced.
+  - `withheld_note(count: int) -> str`: `f"[{count} byte dump{'s' if count != 1 else ''} withheld: Firstline does not show binary file content to the model]"`.
+- Produces, in `engine/fix_tools.py`: `_answer` holds dumps back on the whole `output_tail`, then cuts to `max_chars`, then appends `"\n" + withheld_note(k)` when `k > 0`. The head line is unchanged.
+- Produces, in `engine/fix_build_job.py`: the stored `output_tail` holds dumps back before the cut and the redaction it already does.
+
+- [ ] **Step 1: Write failing tests**
+  - In `tests/safety/test_dumps.py` (data: 64 bytes from `random.Random(7).randbytes(64)`, plus a PNG-like blob starting `b"\x89PNG\r\n\x1a\n"`):
+    - `test_hex_dump_withheld`, parametrized: `data.hex()`; `" ".join(f"{b:02x}" for b in data)`; colon-separated; four `xxd` lines (`00000000: 8950 4e47 ...  .PNG....`); four `hexdump -C` lines (`00000000  89 50 4e 47 ... |.PNG....|`). Each: count ≥ 1 and no 16-hex-digit slice of `data.hex()` left in the result.
+    - `test_base64_dump_withheld`: `base64.b64encode(data)`, `base64.urlsafe_b64encode(data)`, and `base64.encodebytes(bytes(range(256)) * 2)` (wrapped at 76).
+    - `test_byte_escape_repr_withheld`: `repr(data)` and a pytest assertion diff line holding it.
+    - `test_byte_list_withheld`: `str(list(data))` and `repr(bytearray(data))` when it prints as a list.
+    - `test_raw_bytes_withheld`: `data.decode("utf-8", "replace")` with NUL replaced by U+FFFD (as the container runner decodes).
+    - `test_multiline_dump_withheld_as_one_run`: a 512-byte hex dump printed 16 bytes per line counts as one run.
+    - `test_normal_output_unchanged`: a realistic failing pytest run (header, `FAILED tests/test_app.py::test_run_tests_output_secret_never_reaches_provider - AssertionError: ...`, a traceback, a dict repr), a 40-hex git hash, a 64-hex SHA-256 alone on a line, a UUID, a URL, a long path: result equals the input and the count is 0.
+    - `test_hold_back_property` (hypothesis): random bytes of length 48 to 1024 in each of the shapes above; count ≥ 1 and no 64-character slice of the encoded form is left.
+    - `test_withheld_note_wording` (singular and plural).
+  - In `tests/engine/test_fix_tools.py`: `test_run_tests_answer_withholds_dumps` (a fake runner's `output_tail` holds a hex dump between normal lines: the answer keeps the normal lines, holds `WITHHELD` and ends with the note) and `test_dump_held_back_before_cut` (a dump longer than `max_output_chars` at the tail's end: no 16-hex-digit slice of it survives).
+  - In `tests/engine/test_fix_build_job.py`: `test_stored_output_tail_withholds_dumps`.
+  - In `tests/agents/local/test_local_fix.py`: `test_run_tests_dump_never_reaches_provider` (real `BuildTools` over a fake runner that prints a hex and a base64 dump; no recorded `ConverseRequest` holds a 16-hex-digit slice of the data or its base64).
+- [ ] **Step 2: Run, expect failures.**
+- [ ] **Step 3: Implement.** Precompiled patterns, linear time on a 20,000-character tail (no nested unbounded repeats); `regex` with a timeout is acceptable. Line-based merging for multi-line runs. No new dependency.
+- [ ] **Step 4: Run the full gate and all five replays.** Expect PASS, replay outputs unchanged.
+- [ ] **Step 5: Commit** `feat(fix-lane): hold byte dumps back from test output (F13)`.
+
 ### Task 14: Docs
 
 **Files:**
@@ -664,6 +703,7 @@
   - **CONTRIBUTING:** the PR checklist names `code_agent` and the local loop's tools among the safety-model areas; the replay list has five commands.
   - **PLAN.md** section 10: a short "Agent loop (3 Dec 2026)" table of the owner decisions, with a link to the spec.
   - **design-history README:** the spec and plan rows.
+  - **F13:** README "Known limits" (Fix lane section) narrows the binary-files line to what is left: a disguised dump, or a fragment of 32 bytes or less, can still reach the model, and plain text inside a binary is redacted like any other text. PLAN.md F13 says it was closed with the agent loop. CHANGELOG lists it.
 - [ ] **Step 1: Write the docs.** No local paths, no agent-process notes, no employer or partner named.
 - [ ] **Step 2: Run the full gate and all five replays.** Expect PASS.
 - [ ] **Step 3: Commit** `docs: Firstline's own agent loop`.

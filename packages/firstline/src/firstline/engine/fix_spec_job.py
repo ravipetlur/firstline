@@ -27,7 +27,10 @@ agent was called is never retried.
    notes), the stored triage verdict, the finding, the one repo (and only it for the tools),
    the configured log queries; the SDK gets 0.8x the reservation.
 7. Calls the agent and settles the ledger (`agent_spend.settle_agent_run`). `started=False`
-   is released and SKIPPED (`agent_not_started`).
+   is released and SKIPPED (`agent_not_started`); with `retryable` (the provider was
+   unavailable) the job is deferred a few minutes, no attempt used, with a warning logged;
+   after PROVIDER_DEFERRAL_LIMIT such deferrals in a row (about an hour) it is no longer
+   deferred and uses its attempts.
 8. A terminal other than `completed`, or no spec, stores an `invalid` spec row (reason
    `terminal:<state>` or `no_output`); the run is FAILED and proposes nothing.
 9. Re-checks the revision: a newer one stores a `superseded` spec row (run SUPERSEDED).
@@ -61,7 +64,11 @@ from firstline.config import FixConfig
 from firstline.connectors.base import RetryableError
 from firstline.connectors.code.catalog import RepoSpec
 from firstline.engine import investigate_job as investigate
-from firstline.engine.agent_spend import SDK_BUDGET_SHARE
+from firstline.engine.agent_spend import (
+    PROVIDER_UNAVAILABLE,
+    SDK_BUDGET_SHARE,
+    provider_unavailable,
+)
 from firstline.engine.agent_stage import AgentStage, Progress, Refusal
 from firstline.engine.fix_rules import PathRules, validate_spec
 from firstline.engine.investigate_job import (
@@ -77,7 +84,7 @@ from firstline.lanes.fix import fix_candidate, render_finding, spec_ready_messag
 from firstline.lanes.investigate import CheckedFinding
 from firstline.llm.ledger import Ledger
 from firstline.llm.pricing import Pricing
-from firstline.ports.agent import AgentLimits, AgentTools, FixAgent, SpecRequest, SpecResult
+from firstline.ports.agent import AgentLimits, AgentTools, CodeAgent, SpecRequest, SpecResult
 from firstline.ports.code import RealCodeReader, SnapshotExporter, SnapshotInfo
 from firstline.safety.redact import Redactor
 from firstline.store import Job, JobQueue, RunStatus, RunStore, SettingsStore
@@ -143,7 +150,7 @@ class FixSpecJob:
         runs: RunStore,
         ledger: Ledger,
         pricing: Pricing,
-        agent: FixAgent,
+        agent: CodeAgent,
         exporter: SnapshotExporter,
         real: RealCodeReader,
         tools_factory: Callable[[Case, Redactor], AgentTools],
@@ -178,6 +185,7 @@ class FixSpecJob:
         self._cfg = cfg
         self._fixes = fixes
         self._settings = SettingsStore(settings_conn, clock=clock)
+        self._clock = clock
         self._draft_pr_mode = draft_pr_mode
         self._log_queries = list(log_query_names)
         self._allowed_hosts = allowed_hosts
@@ -296,6 +304,7 @@ class FixSpecJob:
             )
         rid, reserved = admitted, cfg.max_usd_per_spec
         out.update(reserved_usd=str(reserved), repo=repo)
+        out.update(backend=self._agent.backend, provider=self._agent.provider)
 
         try:
             redacted = redactor.redact_case(case)  # the worker already proved this succeeds
@@ -334,6 +343,7 @@ class FixSpecJob:
                         max_turns=cfg.max_turns,
                         max_tool_calls=cfg.max_tool_calls,
                         max_budget_usd=reserved * SDK_BUDGET_SHARE,
+                        max_spend_usd=reserved,
                     ),
                     checkpoint=lambda: self._stage.checkpoint(job),
                 )
@@ -351,6 +361,14 @@ class FixSpecJob:
             )
             out["sandbox_active"] = result.sandbox_active
             if not result.started:
+                if result.retryable:
+                    # The provider was unavailable: nothing was billed, so the job waits a
+                    # few minutes (no attempt used) and tries again, up to
+                    # PROVIDER_DEFERRAL_LIMIT times in a row; then it uses its attempts.
+                    out.update(reason=PROVIDER_UNAVAILABLE, terminal=result.terminal)
+                    out["agent"] = hooks.stored({"spec": None, "error": result.error}, redactor)
+                    progress.spent = False
+                    raise provider_unavailable(self._runs, job, run_id, LANE, self._clock())
                 # The agent proved no model request was made: nothing was booked.
                 out.update(reason="agent_not_started", terminal=result.terminal)
                 out["agent"] = hooks.stored({"spec": None, "error": result.error}, redactor)

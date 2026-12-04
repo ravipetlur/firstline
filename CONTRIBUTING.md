@@ -23,7 +23,13 @@ uv run pyright
 uv run lint-imports
 uv run firstline replay evals/fixtures/tickets --config firstline.example.yaml \
     --script evals/fixtures/fake_responses.yaml
+uv run firstline replay evals/fixtures/github --config firstline.example.yaml \
+    --script evals/fixtures/github_responses.yaml
+uv run firstline replay evals/fixtures/tickets --config evals/fixtures/replay-investigate.yaml \
+    --script evals/fixtures/fake_responses.yaml
 uv run firstline replay evals/fixtures/tickets --config evals/fixtures/replay-fix.yaml \
+    --script evals/fixtures/fake_responses.yaml
+uv run firstline replay evals/fixtures/tickets --config evals/fixtures/replay-local.yaml \
     --script evals/fixtures/fake_responses.yaml
 ```
 
@@ -70,7 +76,7 @@ need one, go behind an optional extra in `packages/firstline/pyproject.toml`.
 
 - Keep each pull request to one change, with tests written first.
 - Say in the description whether it touches the safety model (writes, redaction, autonomy,
-  budget, the investigate agent's tools) and how you tested that.
+  budget, `code_agent`, the agent's tools, including the local loop's) and how you tested that.
 - For a larger change, open an issue first so we can agree on the approach. The specs and
   plans in [docs/design-history](docs/design-history/) show the level of detail that helps.
 

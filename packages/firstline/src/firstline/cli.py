@@ -18,15 +18,15 @@ from urllib.parse import urlsplit
 import typer
 
 from firstline import prompts
+from firstline.agents.local.selftest import live_probe, self_test
 from firstline.app import (
     build_app,
-    fix_api_key_ref,
     fix_repo_specs,
     fix_test_runner,
-    investigate_api_key_ref,
     load_redaction_secret,
     polls_intake,
     resolve_paths,
+    sdk_key_ref,
 )
 from firstline.autonomy import ActionKind, Mode, effective_mode
 from firstline.config import (
@@ -34,6 +34,9 @@ from firstline.config import (
     FirstlineConfig,
     GitHubSourceConfig,
     SecretRef,
+    code_agent_base_url,
+    code_agent_key_ref,
+    code_agent_provider,
     load_config,
 )
 from firstline.connectors.base import SOURCES_WITHOUT_INTERNAL_NOTES
@@ -41,8 +44,10 @@ from firstline.engine.worker import FIX_STAGES, STAGES
 from firstline.eval.agreement import Evidence, bar_for, bar_mode, gather_evidence, pct, pct1_floor
 from firstline.lanes.base import ContextPack
 from firstline.lanes.rules import RuleSet
+from firstline.llm.converse import ConverseEffort, ToolProvider
 from firstline.llm.pricing import Pricing
-from firstline.llm.types import UnknownModelError
+from firstline.llm.registry import build_tool_provider
+from firstline.llm.types import LLMRejected, UnknownModelError
 from firstline.store import JobQueue, SettingsStore, open_db
 
 if TYPE_CHECKING:
@@ -132,8 +137,13 @@ def _open_ro(path: Path) -> sqlite3.Connection:
 def doctor(
     config: Annotated[Path, typer.Option("--config", "-c")] = Path("firstline.yaml"),
     offline: Annotated[bool, typer.Option(help="Skip network capability checks.")] = False,
+    live: Annotated[
+        bool, typer.Option(help="Make one small paid tool call per agent lane model.")
+    ] = False,
 ) -> None:
     """Check the config, database, autonomy, LLM provider, pricing and sources."""
+    if live and offline:
+        raise typer.BadParameter("--live makes network calls: it cannot be combined with --offline")
     errors: list[str] = []
     warnings: list[str] = []
 
@@ -262,8 +272,15 @@ def doctor(
         except ConfigError as exc:
             errors.append(str(exc))
 
-    _doctor_investigate(cfg, offline, errors, warnings)
-    _doctor_fix(cfg, offline, effective[ActionKind.DRAFT_PR], errors, warnings)
+    _doctor_code_agent(cfg, offline, live, errors, warnings)
+    _doctor_fix(
+        cfg,
+        offline,
+        effective[ActionKind.DRAFT_PR],
+        errors,
+        warnings,
+        sdk=cfg.code_agent.backend == "claude_sdk",
+    )
 
     refs = [("llm.api_key", llm.api_key)]
     refs += [(f"code.credentials.{c.host}.token", c.token) for c in cfg.code.credentials]
@@ -367,14 +384,136 @@ _MANAGED_ABORT_NOTE = (
 )
 
 
+def _doctor_code_agent(
+    cfg: FirstlineConfig,
+    offline: bool,
+    live: bool,
+    errors: list[str],
+    warnings: list[str],
+) -> None:
+    """The code agent's section: the backend, the provider and each enabled lane's model, then
+    the backend's own checks. `claude_sdk` runs the investigate lane's SDK checks (today's);
+    `local` runs the key, the provider extra, pricing, the offline self-test, the model lookup
+    and, with `--live`, the paid probe. The investigate lane's own lines follow either way."""
+    sdk = cfg.code_agent.backend == "claude_sdk"
+    provider = "anthropic" if sdk else code_agent_provider(cfg)
+    lanes: list[tuple[str, str, ConverseEffort]] = [
+        (name, lane.model, lane.effort)
+        for name, lane in (("investigate", cfg.lanes.investigate), ("fix", cfg.lanes.fix))
+        if lane.enabled
+    ]
+    models = ", ".join(f"{name}={model}" for name, model, _ in lanes) or "none"
+    typer.echo(f"code agent: backend={cfg.code_agent.backend} provider={provider} models: {models}")
+    if not sdk:
+        if lanes:
+            _doctor_local_agent(cfg, offline, live, lanes, errors, warnings)
+        else:
+            typer.echo("code agent: no agent lane is enabled; checks skipped")
+    elif live:
+        typer.echo("code agent: --live probes the local backend only; skipped for claude_sdk")
+    _doctor_investigate(cfg, offline, errors, warnings, sdk=sdk)
+
+
+def _doctor_local_agent(
+    cfg: FirstlineConfig,
+    offline: bool,
+    live: bool,
+    lanes: list[tuple[str, str, ConverseEffort]],
+    errors: list[str],
+    warnings: list[str],
+) -> None:
+    """The local backend's checks, in order: key, provider extra, pricing, self-test (always),
+    model lookup (not offline), then `--live`. Every message is fixed text or config values:
+    never a vendor's error text."""
+    name = code_agent_provider(cfg)
+    tool_provider: ToolProvider | None = None
+    try:
+        ref = code_agent_key_ref(cfg)
+        base_url = code_agent_base_url(cfg)
+    except ConfigError as exc:
+        errors.append(f"code agent: {exc}")
+    else:
+        try:
+            key = ref.resolve("code_agent")
+        except ConfigError:
+            errors.append(f"code agent: key not set ({ref.env_name})")
+        else:
+            typer.echo(f"code agent: key set ({ref.env_name})")
+            try:
+                tool_provider = build_tool_provider(name, key, base_url)
+                typer.echo(f"code agent: provider {name} installed")
+            except ConfigError as exc:
+                errors.append(f"code agent: {exc}")
+    pricing = Pricing.load(cfg.llm.pricing)
+    models = list(dict.fromkeys(model for _, model, _ in lanes))
+    priced: list[str] = []
+    for model in models:
+        try:
+            pricing.rates(model)
+            priced.append(model)
+            typer.echo(f"code agent: pricing present for {model}")
+        except UnknownModelError as exc:
+            errors.append(f"code agent: pricing: {exc}")
+    problems = self_test()
+    if problems:
+        errors.extend(f"code agent: self-test: {p}" for p in problems)
+    else:
+        typer.echo("code agent: self-test passed (the loop redacts and denies escapes)")
+    if tool_provider is None:
+        return
+    if offline:
+        typer.echo("code agent: model lookup skipped (--offline)")
+    else:
+        for model in models:
+            try:
+                found = tool_provider.model_available(model)
+            except LLMRejected:
+                errors.append(f"code agent: the provider rejected the key for {model}")
+                continue
+            except Exception as exc:
+                found = None
+                warnings.append(
+                    f"code agent: could not look up model {model} ({type(exc).__name__})"
+                )
+                continue
+            if found is True:
+                typer.echo(f"code agent: model lookup: {model} available")
+            elif found is False:
+                errors.append(f"code agent: model {model} is not available from {name}")
+            else:
+                warnings.append(
+                    f"code agent: model {model} could not be confirmed (the server could not say)"
+                )
+    if not live:
+        return
+    typer.echo("code agent: --live makes paid calls; they are not in the spend ledger")
+    efforts: dict[str, ConverseEffort] = {
+        model: lane_effort for _, model, lane_effort in reversed(lanes)
+    }
+    for model in priced:
+        probe = live_probe(tool_provider, pricing, model, effort=efforts[model])
+        if probe.ok:
+            typer.echo(
+                f"code agent: live probe {model}: {probe.detail}"
+                f" ({probe.input_tokens} input, {probe.output_tokens} output tokens,"
+                f" ${probe.cost_usd:.4f})"
+            )
+        else:
+            errors.append(f"code agent: live probe {model} failed: {probe.detail}")
+
+
 def _doctor_investigate(
     cfg: FirstlineConfig,
     offline: bool,
     errors: list[str],
     warnings: list[str],
+    *,
+    sdk: bool = True,
 ) -> None:
     """The investigate lane's checks. All are hard errors (the lane refuses to run) except the
-    standing server-managed settings warning, which no check here can rule out.
+    standing server-managed settings warning, which no check here can rule out. `sdk=False` (the
+    local backend) leaves out the Claude SDK's own checks: the key, the SDK, managed settings and
+    the canary.
 
     Repos and log queries are only counted and named here: the code and logs checks report
     the catalog, mirrors and backends themselves."""
@@ -383,12 +522,14 @@ def _doctor_investigate(
         typer.echo("investigate: off")
         return
     before = len(errors)
+    reach = "an Anthropic model" if sdk else "the code agent's model provider"
     typer.echo(
         f"investigate: on (model={inv.model} effort={inv.effort}"
-        f" max_usd_per_run=${inv.max_usd_per_run}; code and logs reach an Anthropic model)"
+        f" max_usd_per_run=${inv.max_usd_per_run}; code and logs reach {reach})"
     )
-    warnings.append(_SERVER_MANAGED_WARNING)
-    typer.echo(_MANAGED_ABORT_NOTE)
+    if sdk:
+        warnings.append(_SERVER_MANAGED_WARNING)
+        typer.echo(_MANAGED_ABORT_NOTE)
     slack_path = bool(cfg.notify) and inv.slack_when != "never"
     for kind in sorted({s.type for s in cfg.sources} & SOURCES_WITHOUT_INTERNAL_NOTES):
         # Its comments are public, so Writeback refuses the investigation note in every mode.
@@ -403,32 +544,37 @@ def _doctor_investigate(
                 " is refused and there is no Slack path: notify is empty or slack_when is"
                 " never)"
             )
-    _doctor_key_and_pricing("investigate", investigate_api_key_ref(cfg), inv.model, cfg, errors)
+    if sdk:
+        _doctor_key_and_pricing(
+            "investigate", sdk_key_ref(cfg, "investigate"), inv.model, cfg, errors
+        )
     typer.echo(f"investigate: {_investigate_repos(cfg)}")
     queries = ", ".join(cfg.logs.queries) if cfg.logs is not None else ""
     typer.echo(
         f"investigate: named log queries: {queries or 'none'}"
         + (" (logs: not configured)" if cfg.logs is None else "")
     )
-    try:
-        sdk = cast(_SdkModule, importlib.import_module("firstline.agents.claude_sdk"))
-    except ImportError:
-        errors.append("investigate: claude-agent-sdk not installed (uv sync --extra investigate)")
+    if not sdk:
         return
     try:
-        managed = sdk.managed_settings_sources()
+        sdk_module = cast(_SdkModule, importlib.import_module("firstline.agents.claude_sdk"))
+    except ImportError:
+        errors.append("investigate: claude-agent-sdk not installed (uv sync --extra claude-sdk)")
+        return
+    try:
+        managed = sdk_module.managed_settings_sources()
         if managed:
             paths = ", ".join(str(p) for p in managed)
             errors.append(
                 f"investigate: managed Claude Code settings present ({paths});"
                 " the investigate lane refuses to run"
             )
-        if not sdk.self_test_output_rewrite():
+        if not sdk_module.self_test_output_rewrite():
             errors.append("investigate: SDK cannot rewrite tool output; lane disabled")
         elif offline:
             typer.echo("investigate: canary self-test skipped (--offline)")
         elif len(errors) == before:  # the canary spawns the real CLI (slow): only if all else is OK
-            if sdk.canary_self_test():
+            if sdk_module.canary_self_test():
                 typer.echo("investigate: canary self-test passed")
             else:
                 errors.append("investigate: canary self-test failed (lane disabled)")
@@ -469,9 +615,12 @@ def _doctor_fix(
     draft_pr: Mode,
     errors: list[str],
     warnings: list[str],
+    *,
+    sdk: bool = True,
 ) -> None:
-    """The fix lane's checks: the agent's key and pricing (as investigate's; the SDK checks
-    are investigate's, which the lane needs), the `draft_pr` mode, every approver's login
+    """The fix lane's checks: with the SDK backend the agent's key and pricing (as investigate's;
+    the SDK checks are investigate's, which the lane needs; the local backend's are the code
+    agent section's), the `draft_pr` mode, every approver's login
     token, the fix repos, the container runtime (before any image: an image check against a
     runtime that is down says nothing) and each fix repo's test image, then the GitHub tokens
     and, online, each fix repo's fork and upstream. GitHub tokens are needed only once
@@ -483,11 +632,12 @@ def _doctor_fix(
     typer.echo(
         f"fix: on (model={fix.model} effort={fix.effort}"
         f" max_usd_per_spec=${fix.max_usd_per_spec} max_usd_per_build=${fix.max_usd_per_build};"
-        " code and the approved spec reach an Anthropic model)"
+        f" code and the approved spec reach {'an Anthropic model' if sdk else 'the code agent'})"
     )
-    key_ref = fix_api_key_ref(cfg)
-    _doctor_key_and_pricing("fix", key_ref, fix.model, cfg, errors)
-    if cfg.lanes.investigate.api_key is not None and fix.api_key is None:
+    key_ref = sdk_key_ref(cfg, "fix") if sdk else None
+    if key_ref is not None:
+        _doctor_key_and_pricing("fix", key_ref, fix.model, cfg, errors)
+    if key_ref is not None and cfg.lanes.investigate.api_key is not None and fix.api_key is None:
         warnings.append(
             "fix: lanes.investigate.api_key is set but lanes.fix.api_key is not: the fix lane"
             f" uses {key_ref.env_name}, which may belong to another organization"

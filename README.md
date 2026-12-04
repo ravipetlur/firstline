@@ -142,7 +142,7 @@ contributions; see [CONTRIBUTING.md](CONTRIBUTING.md).
 Firstline isn't on PyPI yet, so install from a clone, either with uv as above or with pip:
 
 ```sh
-pip install './packages/firstline[anthropic,ui]'   # add investigate, openai or gemini as needed
+pip install './packages/firstline[anthropic,ui]'   # add openai or gemini (or claude-sdk) as needed
 ```
 
 Then:
@@ -176,21 +176,25 @@ Operator controls (both act on the config's database):
 ## Investigate lane
 
 Optional and off by default, because it costs real money per ticket. After triage routes a
-ticket to one of `lanes.investigate.on_routes` (default `bug`), a read-only agent built on the
-[Claude Agent SDK](https://github.com/anthropics/claude-agent-sdk-python) reads redacted snapshots
-of your code, runs your named log queries and writes up the likely cause as an internal note,
-with a Slack message when it thinks engineering is needed. Both start in `shadow`.
+ticket to one of `lanes.investigate.on_routes` (default `bug`), a read-only agent reads
+redacted snapshots of your code, runs your named log queries and writes up the likely cause as
+an internal note, with a Slack message when it thinks engineering is needed. Both start in
+`shadow`. The agent runs on Claude, OpenAI or Gemini with Firstline's own agent loop (see
+[Agent backends](#agent-backends)), or on the
+[Claude Agent SDK](https://github.com/anthropics/claude-agent-sdk-python).
 
 To turn it on:
 
-1. Install the `investigate` extra (the clone's `uv sync --all-packages --all-extras` already
-   includes it).
+1. Install the extra for your provider (`anthropic`, `openai` or `gemini`). The clone's
+   `uv sync --all-packages --all-extras` already includes them all. The `claude-sdk` extra is
+   needed only for `code_agent.backend: claude_sdk`.
 2. List your repos in the context pack's `repos.yaml`, then mirror them read-only with
    `firstline code sync --config firstline.yaml`. Without `repos.yaml` it investigates with
    logs only.
 3. Set `lanes.investigate.enabled: true` and run `firstline doctor --config firstline.yaml`.
-   Doctor checks the key, pricing, the SDK and the repo catalog, and runs a canary of the real
-   Claude Code CLI against a local stand-in for the API (no spend).
+   Doctor checks the key, pricing, the provider extra, the repo catalog and a free self-test
+   of the agent's guards. With `claude_sdk` it checks the SDK instead and runs a canary of the
+   real Claude Code CLI against a local stand-in for the API (no spend).
 
 Cost: each run reserves `max_usd_per_run` (default $2) as its own cap, and the day and month
 caps still apply. At most `max_per_day` runs (default 50) start each day, one at a time. A
@@ -199,11 +203,14 @@ run that provably never reached the model is not charged.
 Requirements and limits:
 
 - POSIX hosts only (Linux, macOS).
-- It needs an Anthropic API key even when `llm.provider` is another one: `llm.api_key` (with
-  provider `anthropic`), `ANTHROPIC_API_KEY`, or its own key via `lanes.investigate.api_key`.
-- The key's organization must not use server-managed Claude Code settings: they would apply
-  to investigate runs and cannot be reliably detected. Local managed settings on the host make
-  every run refuse to start (doctor reports them).
+- With the default `local` backend it needs the API key of `code_agent.provider` (by default
+  `llm.provider`), and nothing from Anthropic unless that is the provider.
+- With `claude_sdk` it needs an Anthropic API key and the Claude Code CLI, even when
+  `llm.provider` is another one: `llm.api_key` (with provider `anthropic`),
+  `ANTHROPIC_API_KEY`, or its own key via `lanes.investigate.api_key`.
+- With `claude_sdk`, the key's organization must not use server-managed Claude Code settings:
+  they would apply to investigate runs and cannot be reliably detected. Local managed settings
+  on the host make every run refuse to start (doctor reports them).
 - GitHub issues get no investigation note (their comments are public), so they are
   investigated only when Slack is configured and `slack_when` is not `never`.
 
@@ -255,9 +262,11 @@ files, Firstline picks it up. No label or button is needed. It goes in three ste
    `podman`. Access to the Docker daemon is root-equivalent on the host, so giving Firstline
    that access trusts it with the machine. Rootless Podman avoids that, and is the better
    choice where you can use it.
-5. **Check the fix key.** `lanes.fix.api_key`, else `llm.api_key` when the provider is
-   `anthropic`, else `ANTHROPIC_API_KEY`. It does not fall back to
-   `lanes.investigate.api_key`; `firstline doctor` warns if that is the only key it finds.
+5. **Check the agent key.** Under the default `local` backend it is the `code_agent` key
+   (see [Agent backends](#agent-backends)). With `claude_sdk` it is `lanes.fix.api_key`,
+   else `llm.api_key` when the provider is `anthropic`, else `ANTHROPIC_API_KEY`; it does not
+   fall back to `lanes.investigate.api_key`, and `firstline doctor` warns if that is the only
+   key it finds.
 6. Set `lanes.fix.enabled: true` and run `firstline doctor --config firstline.yaml`.
 
 `draft_pr` starts in `shadow`: the spec and the built change are stored and shown, and no PR
@@ -292,10 +301,16 @@ Known limits:
   cannot change those lines, and new text cannot contain one. Many auth and networking fixes
   are out of reach for now.
 - Tests the agent writes can read the real binary files copied into the test tree and print
-  them into test output, which goes back to the model. Redaction cannot catch a hex or base64
-  dump of a binary. `paths` does not help here: it only limits which files the agent may edit,
-  while the test tree holds every file the code catalog takes for the repo. Keep binary files
-  out of repos you enable, or leave them out of the catalog with the repo's `include` and
+  them into test output. Before that output reaches the model or is stored, Firstline replaces
+  runs shaped like a byte dump (hex, base64 that looks random, lists of byte values, raw
+  unreadable bytes) with `[withheld: byte dump]`, and the model's answer ends with a note of
+  how many were held back. UUIDs, a lone hash, paths, URLs and test names pass. A dump in a
+  disguised form (a custom encoding, odd separators, hex glued to a word, scattered short
+  pieces), a fragment of 32 bytes or less, digits-only hex at under 8 bytes per line, and
+  signed byte lists (as some JVM tools print) can still reach the model. Plain text stored
+  inside a binary prints as text and is redacted like any other text. Consecutive lines of bare
+  hashes, and repeated dashed hex words, are held back by mistake. To be safe, keep binary
+  files out of repos you enable, or leave them out of the catalog with the repo's `include` and
   `exclude` in `repos.yaml`.
 - Docker: a `proxies` entry in the Docker client config is refused, because it would put
   environment variables into the container. Podman's `containers.conf` settings for `env`,
@@ -313,7 +328,79 @@ Known limits:
 - Anything that has to wait (the kill switch, a spend cap or daily limit, a missing GitHub
   token or a token GitHub refuses, a source or mirror outage) is retried later, and a wait
   costs nothing toward the daily limits. It never gives up on its own.
-- The server-managed Claude Code settings limit from the investigate lane applies here too.
+- With `claude_sdk`, the server-managed Claude Code settings limit from the investigate lane
+  applies here too.
+
+## Agent backends
+
+The investigate lane and the fix lane run on one agent backend, set by `code_agent.backend`:
+
+- **`local`** (the default): Firstline's own agent loop. It works on Claude, OpenAI or Gemini
+  and needs only that provider's extra and key. Every tool call goes through the same guards
+  as the other backend: tool allowlists, path confinement, redaction of every result and the
+  spend and kill-switch checks. Firstline applies every edit itself.
+- **`claude_sdk`**: the Claude Agent SDK, which runs the Claude Code CLI. It needs the
+  `claude-sdk` extra and an Anthropic key per lane (`lanes.*.api_key`).
+
+```yaml
+code_agent:
+  backend: local          # local (default) | claude_sdk
+  provider: openai        # anthropic | openai | gemini; default: llm.provider
+  api_key: env:OPENAI_API_KEY
+  base_url: https://llm.example.com/v1   # openai only: an OpenAI-compatible server
+```
+
+With `local`:
+
+- `provider` defaults to `llm.provider`. When it is not `anthropic`, set the `model` of each
+  enabled agent lane, because the defaults are Claude models.
+- `api_key` and `base_url` come from the `llm` block as a pair, and only when you set
+  neither here and the provider is the same. Set only `api_key` while `llm.base_url` is set
+  for the same provider, and the config is refused ("needs code_agent.base_url too"). Set only
+  `base_url` and it is refused unless it equals `llm.base_url` ("needs code_agent.api_key
+  too"). A different provider uses its own environment variable (`ANTHROPIC_API_KEY`,
+  `OPENAI_API_KEY` or `GEMINI_API_KEY`) and no base URL. Firstline cannot tell which vendor a
+  key belongs to, so the key must be one for `code_agent.provider`.
+- `lanes.*.api_key` is refused, with a hint to move it to `code_agent.api_key`. If
+  `llm.provider` is not `anthropic` and you want to keep Claude for the agents, also set
+  `code_agent.provider: anthropic`.
+
+With `claude_sdk`, setting `code_agent.provider`, `api_key` or `base_url` is an error, and the
+per-lane keys apply.
+
+If the agent's provider is down before anything was billed, the investigate, spec and build
+jobs wait 5 minutes and try again. A wait costs no attempt and does not count toward
+`max_per_day`. The loop prices every call under the lane's model, so each model needs an entry
+in `llm.pricing`. An Anthropic refusal fallback is priced under the fallback model's own id,
+which needs a price too, or the run ends "unpriced".
+
+On OpenAI, every call (triage, assist and the agent loop) sends `store: false`, so the vendor
+does not keep the conversation. On an OpenAI-compatible server, Firstline drops a field only
+when a 400 plainly rejects that exact parameter, and logs a warning when that field is `store`.
+
+`firstline doctor` checks the backend you chose. With `local` it checks the key, the provider
+extra and a price for each lane model. It runs a free self-test that plants a secret and
+confirms it never reaches the model and that path escapes are denied, and it looks up each
+lane model (skipped with `--offline`). `firstline doctor --live` also makes one small paid
+tool call per distinct model and reports its tokens and cost. `--live` cannot be combined with
+`--offline`.
+
+Known limits of the local backend:
+
+- The prompts were written and tested with Claude. How well OpenAI and Gemini follow them is
+  not measured yet.
+- OpenAI-compatible servers differ in tool-calling support. `doctor --live` is the check.
+- A model call abandoned at the kill switch or the wall clock still finishes and is billed
+  by the vendor. Firstline charges its own estimate.
+- A refusal fallback to a model with no price ends the run. A pricier fallback can pass the
+  hard ceiling by the price difference.
+- There is no context compaction: a long build can fill the model's context and end in
+  `error`.
+- It has no OS sandbox. Confinement is the guard plus each tool's own checks.
+- Grep is slower than ripgrep, and a very large snapshot gets partial results at the deadline.
+- While a provider is down, agent jobs retry every 5 minutes and each retry holds the worker
+  for up to about 90 s. Investigations and spec drafts give up after about an hour; approved
+  builds keep waiting. Each retry logs a warning.
 
 ## Development
 
@@ -334,12 +421,11 @@ CI runs the same checks plus a [gitleaks](https://github.com/gitleaks/gitleaks) 
   Jira, Slack and three model providers.
 - **Phase 1, investigate (done):** the investigate lane, log summaries, the code reader,
   GitHub Issues and the admin UI.
-- **v0.5, fix lane (built):** spec, named approval, tested build in a container and a draft PR
-  from the bot's fork. Still to do for v0.5: Zendesk, Postgres, a first cut of the data
-  gateway, and connector contracts published as JSON Schema.
-- **Next, Firstline's own agent loop (planned, approved):** a `CodeAgent` interface with
-  Firstline's own agent loop as the default and an external coding agent (sandboxed) as the
-  option.
+- **v0.5, fix lane and agent loop (built):** spec, named approval, tested build in a container
+  and a draft PR from the bot's fork, and Firstline's own agent loop (`code_agent.backend:
+  local`, the default) with the Claude Agent SDK kept as `claude_sdk`. Still to do for v0.5:
+  Zendesk, Postgres, a first cut of the data gateway, and connector contracts published as
+  JSON Schema.
 - **v1.0:** a stable connector SDK and config, a TypeScript connector SDK, the full data
   gateway, and a security review.
 

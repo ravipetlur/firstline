@@ -358,8 +358,30 @@ The owner decided these for the fix lane. Spec: [design-history/specs/2026-12-03
 | F10 | Tests run on the redacted copy, even though some suites will fail or not start |
 | F11 | A built change that is never sent expires after `spec_ttl_days` (7), and an approver can Withdraw a fix (optional reason, audited) so its ticket is never blocked for good |
 | F12 | A configured `draft_pr: auto` acts as `suggest` until reviews clear the agreement bar; `firstline doctor` says so |
-| F13 | Tests the agent writes can print real binary files from the test copy into output the model reads. This stays a documented limit (README, "Known limits") and is closed with Firstline's own agent loop |
+| F13 | Tests the agent writes can print real binary files from the test copy into output the model reads. Closed with Firstline's own agent loop (3 Dec 2026): test output shaped like a byte dump is withheld before it reaches the model or storage. A disguised or short dump is a documented limit (README, "Known limits") |
 | F14 | **Open, checked at the end of v0.5:** whether the bot is also refused `Pipfile`, `bun.lockb`, `npm-shrinkwrap.json`, `requirements/*.txt`, `bitbucket-pipelines.yml`, `.drone.yml`, `appveyor.yml` and `.gitlab/**`. `Makefile`, `tox.ini`, `Dockerfile` and `conftest.py` stay editable |
+
+### Agent loop (3 Dec 2026)
+
+The owner decided these for Firstline's own agent loop. Spec: [design-history/specs/2026-12-03-agent-loop-design.md](design-history/specs/2026-12-03-agent-loop-design.md).
+
+| # | Decision |
+| --- | --- |
+| L1 | Both backends behind one interface (D4): `local` (default) and `claude_sdk`, picked by `code_agent.backend`. Firstline owns the tool allowlists and every guard around either |
+| L2 | Three providers (D5): Claude, OpenAI (with `base_url` for compatible servers) and Gemini; vendor SDKs only under `llm/providers/` |
+| L3 | One neutral tool-calling method on the provider interface, and one loop that is the same for every provider |
+| L4 | One backend for all agent stages. No per-lane override in v0.5; each lane keeps its own `model` |
+| L5 | `firstline doctor --live`: an opt-in check that makes one small paid tool call per lane model. Without the flag, doctor never spends money |
+| L6 | `store: false` on every OpenAI call, triage and assist included, not just the loop |
+| L7 | F13 is closed with this project: byte dumps are held back from test output, for both backends |
+
+Defaults chosen during the build (the owner can change these):
+
+- `code_agent.api_key` and `base_url` default together from the `llm` block, and only when `code_agent` sets neither and the provider is the same.
+- Under `local`, per-lane keys (`lanes.*.api_key`) are refused, with a hint to move the key to `code_agent.api_key`.
+- When the agent's provider is unavailable before anything was billed, the agent jobs wait 5 minutes without using an attempt, and `investigate` does not count the wait toward `max_per_day`.
+- The loop prices every call under the configured lane model.
+- The released prompts (`investigate@1`, `fix_spec@1`, `fix_build@1`) are reused unchanged.
 
 ### Decided by constraint or review
 

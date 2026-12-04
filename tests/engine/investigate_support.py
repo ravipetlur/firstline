@@ -38,11 +38,15 @@ from firstline.llm.pricing import Pricing
 from firstline.llm.types import LLMRequest, LLMResponse, Usage
 from firstline.ports.agent import (
     AgentResult,
+    BuildRequest,
+    BuildResult,
     CodeAgent,
     Evidence,
     Finding,
     InvestigationRequest,
     ModelSpend,
+    SpecRequest,
+    SpecResult,
     ToolError,
 )
 from firstline.ports.code import InvalidRequestError, RepoUnavailableError, SnapshotInfo
@@ -71,6 +75,26 @@ class FakeClock:
 
     def advance(self, seconds: float) -> None:
         self.now += timedelta(seconds=seconds)
+
+
+def seed_runs(
+    conn: sqlite3.Connection, job_id: int, lane: str, runs: Sequence[tuple[str, dict[str, Any]]]
+) -> None:
+    """Store finished runs (status, output) of a job, oldest first, as earlier runs left them."""
+    for status, output in runs:
+        conn.execute(
+            "INSERT INTO runs (run_id, job_id, lane, status, output_json, started_at, finished_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                f"seed{conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0]:04d}",
+                job_id,
+                lane,
+                status,
+                json.dumps(output),
+                iso(T0),
+                iso(T0),
+            ),
+        )
 
 
 class SeqRunStore(RunStore):
@@ -259,6 +283,9 @@ class FakeTools:
 class CallbackAgent:
     """A CodeAgent whose behaviour is a test function (it may call tools or the checkpoint)."""
 
+    backend = "fake"
+    provider: str | None = None
+
     def __init__(self, fn: Callable[[InvestigationRequest], AgentResult]) -> None:
         self.fn = fn
         self.requests: list[InvestigationRequest] = []
@@ -266,6 +293,12 @@ class CallbackAgent:
     def investigate(self, req: InvestigationRequest) -> AgentResult:
         self.requests.append(req)
         return self.fn(req)
+
+    def draft_spec(self, req: SpecRequest) -> SpecResult:
+        raise AssertionError("the investigate stage never drafts a spec")
+
+    def build_fix(self, req: BuildRequest) -> BuildResult:
+        raise AssertionError("the investigate stage never builds")
 
 
 def finding(**over: Any) -> Finding:

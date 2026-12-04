@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import logging
+import random
 import re
 import sqlite3
 import tempfile
@@ -35,6 +38,7 @@ from firstline.config import BudgetConfig, FixConfig
 from firstline.connectors.base import PermanentError, RetryableError
 from firstline.connectors.container_fake import FakeTestRunner
 from firstline.engine import fix_build_job
+from firstline.engine.agent_spend import PROVIDER_DEFERRAL_LIMIT, PROVIDER_DEFERRED
 from firstline.engine.fix_build_job import (
     BUILD_STAGE,
     LANE,
@@ -47,6 +51,7 @@ from firstline.lanes.fix import WORD_JOINER
 from firstline.ports.agent import BuildRequest, BuildResult, Evidence, ToolError
 from firstline.ports.codehost import NotSentError
 from firstline.ports.tests import TestRun
+from firstline.safety.dumps import WITHHELD
 from firstline.store.db import iso
 from firstline.store.fixes import FixStatus
 
@@ -1001,6 +1006,51 @@ def test_build_test_runs_are_redacted_when_stored() -> None:
     assert EMAIL not in pr.body
 
 
+def test_stored_output_tail_withholds_dumps() -> None:
+    # Held back on the whole tail, then cut to max_test_output_chars, then redacted. Cut
+    # first, the dump's last 43 characters (30 bytes and padding) would pass as a fragment.
+    dump = base64.b64encode(random.Random(7).randbytes(64)).decode()
+    tail = f"{EMAIL}\n{dump}"
+    assert len(f"{EMAIL}\n{WITHHELD}") == 43
+    loud = FakeTestRunner({REPO: [TestRun(exit_code=1, duration_s=2.0, output_tail=tail)]})
+    env = BuildEnv(runner=loud, cfg=FixConfig(enabled=True, max_test_output_chars=43))
+    env.run_build()
+    _, _, out = env.build_run()
+    stored = out["test_runs"]["output"][0]["output_tail"]
+    assert stored.startswith("<EMAIL_") and stored.endswith(f"\n{WITHHELD}")
+    assert not [dump[i : i + 16] for i in range(len(dump) - 15) if dump[i : i + 16] in stored]
+
+
+def test_stored_output_tail_holds_back_hidden_labelled_and_dashed_dumps() -> None:
+    data = random.Random(7).randbytes(64)
+    hidden = "\u200b".join(f"{b:02x}" for b in data)
+    labelled = "\n".join(
+        f"chunk {n}: {data[i : i + 16].hex()}" for n, i in enumerate(range(0, 64, 16))
+    )
+    tail = f"{hidden}\nok\n{labelled}\nok\n{data.hex('-')}\n1 failed"
+    loud = FakeTestRunner({REPO: [TestRun(exit_code=1, duration_s=2.0, output_tail=tail)]})
+    env = BuildEnv(runner=loud)
+    env.run_build()
+    _, _, out = env.build_run()
+    stored = out["test_runs"]["output"][0]["output_tail"]
+    rows = "\n".join(f"chunk {n}: {WITHHELD}" for n in range(4))  # labels kept
+    assert stored == f"{WITHHELD}\nok\n{rows}\nok\n{WITHHELD}\n1 failed"
+
+
+def test_stored_output_tail_keeps_format_characters_for_the_redactor() -> None:
+    # A key glued to a letter by a zero-width space: the redactor's view B reads that as a
+    # space and catches the key, so holding the dump back must keep the format character.
+    hidden = "\u200b".join(f"{b:02x}" for b in random.Random(7).randbytes(64))
+    tail = f"env: AKIAABCDEFGHIJKLMNOP\u200bX\n{hidden}\n1 failed"
+    loud = FakeTestRunner({REPO: [TestRun(exit_code=1, duration_s=2.0, output_tail=tail)]})
+    env = BuildEnv(runner=loud)
+    env.run_build()
+    _, _, out = env.build_run()
+    stored = out["test_runs"]["output"][0]["output_tail"]
+    assert "ABCDEFGHIJKLMNOP" not in stored
+    assert stored.startswith("env: <SECRET_") and stored.endswith(f"X\n{WITHHELD}\n1 failed")
+
+
 def test_auto_moved_to_suggest_before_a_deferred_pr_opens_by_a_click() -> None:
     # Built in auto over the daily cap, so a fix_pr job waits for the next day. The mode
     # moves to suggest first: that job leaves a fresh suggested row, which becomes the spec's
@@ -1239,3 +1289,66 @@ def test_fix_pr_waits_while_draft_pr_is_shadow_or_off(mode: Mode) -> None:
     SettingsStore(env.conn).set_autonomy(ActionKind.DRAFT_PR, Mode.AUTO, actor="test")
     assert env.work("fix_pr") is None
     assert env.spec().status is FixStatus.OPENED
+
+
+# -- CodeAgent identity, spend cap and retryable not-started runs -------------------------
+
+
+def test_build_records_backend_and_provider() -> None:
+    env = BuildEnv()
+    env.run_build()
+    _, _, out = env.build_run()
+    assert (out["backend"], out["provider"]) == ("fake", None)
+
+
+def test_build_passes_max_spend_usd() -> None:
+    env = BuildEnv()
+    env.run_build()
+    [req] = env.build_agent.build_requests
+    assert (req.limits.max_spend_usd, req.limits.max_budget_usd) == (D("5"), D("4.0"))
+
+
+def test_build_provider_deferrals_never_use_attempts(caplog: pytest.LogCaptureFixture) -> None:
+    """An approved build keeps waiting out a provider outage, past the limit the other agent
+    stages stop at, without using an attempt; each deferral logs one fixed warning."""
+    result = build_result(started=False, retryable=True, terminal="error", spend=[])
+    env = BuildEnv(builds={KEY: ScriptedBuild(edits=[], test_runs=0, result=result)})
+    rounds = PROVIDER_DEFERRAL_LIMIT + 3
+    with caplog.at_level(logging.WARNING):
+        for _ in range(rounds):
+            exc = env.work("fix_build")
+            assert isinstance(exc, RetryableError) and exc.retry_at is not None
+            row = env.job_row("fix_build")
+            assert (row["state"], row["attempts"]) == ("queued", 0)
+            env.clock.now = exc.retry_at
+    runs = env.lane_runs("fix_build")
+    assert [(s, o.get("reason")) for _, s, o in runs] == [("skipped", PROVIDER_DEFERRED)] * rounds
+    warnings = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "firstline.engine.agent_spend" and r.levelno == logging.WARNING
+    ]
+    assert (
+        warnings
+        == [f"fix_build job for case {KEY}: agent provider unavailable; deferred 5 minutes"]
+        * rounds
+    )
+    assert env.spec().status is FixStatus.APPROVED
+
+
+def test_build_retryable_not_started_releases_and_retries() -> None:
+    result = build_result(started=False, retryable=True, terminal="error", spend=[])
+    env = BuildEnv(builds={KEY: ScriptedBuild(edits=[], test_runs=0, result=result)})
+    exc = env.work("fix_build")
+    assert isinstance(exc, RetryableError) and not isinstance(exc, PermanentError)
+    assert str(exc) == "agent provider unavailable; retrying later"
+    run_id, status, out = env.build_run()
+    assert (status, out["reason"]) == ("skipped", "deferred: agent_provider_unavailable")
+    assert out["error"].endswith("retrying later")
+    assert out["agent"] == {"output": {"report": None, "error": None}}
+    assert [r["status"] for r in env.ledger_rows(run_id)] == ["released"]
+    assert env.ledger.spent("run", run_id) == D(0)
+    assert env.spec().status is FixStatus.APPROVED
+    row = env.job_row("fix_build")
+    assert (row["state"], row["attempts"]) == ("queued", 0)  # deferred, no attempt used
+    assert row["not_before"] == iso(T0 + timedelta(minutes=5))

@@ -128,6 +128,12 @@ def test_request_shape(openai_mock: OpenAIMock) -> None:
     assert body["text"]["format"]["schema"]["properties"]["label"]
 
 
+def test_complete_sends_store_false(openai_mock: OpenAIMock) -> None:
+    openai_mock.respond_parsed(Verdict(label="x", confidence=1.0))
+    OpenAIProvider(api_key="test-key", client=openai_mock.client).complete(make_request())
+    assert openai_mock.last_body()["store"] is False
+
+
 def test_usage_cached_tokens_split_from_input(openai_mock: OpenAIMock) -> None:
     openai_mock.respond_parsed(
         Verdict(label="x", confidence=1.0),

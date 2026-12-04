@@ -49,6 +49,8 @@ autonomy:
 ui:
   users:
     maya: env:{maya}
+code_agent:
+  backend: claude_sdk  # the key and SDK checks below are the SDK backend's
 """
 
 REPOS_YAML = """repos:
@@ -480,3 +482,17 @@ def test_doctor_fix_draft_pr_auto_below_the_bar_is_an_error(
     ) in out
     assert "fix: draft_pr is suggest (an approver opens each draft pull request" in out
     assert "  draft_pr            auto        -         suggest" in out
+
+
+def test_doctor_fix_local_backend_has_no_sdk_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _patch_runner(monkeypatch, StubRunner())
+    cfg = _config(tmp_path)
+    cfg.write_text(cfg.read_text().replace("backend: claude_sdk", "backend: local"))
+    code, out = _invoke("doctor", "--config", str(cfg), "--offline")
+    assert code == 0, out
+    assert "code agent: backend=local provider=anthropic models: investigate=" in out
+    assert ", fix=" in out
+    assert "fix: Anthropic key set" not in out and "fix: pricing present" not in out
+    assert "code agent: pricing present for" in out
