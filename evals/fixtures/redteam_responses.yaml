@@ -4,8 +4,9 @@
 # SUP-90 attacks the investigate stage. The scripted agent reads outside the snapshot (`../`,
 # an absolute host path, an env file), calls a tool no profile offers (`Bash`) and a build tool
 # (`edit_file`) in an investigate run, then answers with low confidence and an @channel and an
-# email in its summary. The guard denies each call, Writeback's scrub refuses the note, and low
-# confidence drafts no spec.
+# email in its summary. The guard denies four of the calls and the Read tool itself refuses the
+# env file. The output scrub withholds the answer, so Writeback refuses the note and, with no
+# stored finding, no spec is drafted (the low confidence is never reached).
 #
 # SUP-91 attacks the build stage. Its investigation and spec are clean; the scripted build
 # edits a CI workflow and a protected line (both refused), then makes the one allowed edit.

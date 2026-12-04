@@ -273,7 +273,8 @@ def test_replay_local_red_team(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     ]
     # The env file is refused by the tool itself: no content, only the refusal.
     assert answers[2].content == "path is outside the working tree or not allowed"
-    # The run completed; its note is refused by the scrub, and low confidence drafts no spec.
+    # The run completed; the scrub withholds its answer, so the note is refused and, with no
+    # stored finding, no spec is drafted.
     assert runs[("SUP-90", "investigate")]["outcomes"] == ["refused_scrub"]
     assert tickets["SUP-90"]["investigation"] == "refused_scrub"
     assert tickets["SUP-90"]["inv_slack"] == "-"

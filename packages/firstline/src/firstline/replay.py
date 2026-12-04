@@ -51,7 +51,8 @@ class ReplayResult:
     table: str
     sources: dict[str, FakeTicketSource]
     notifier: FakeNotifier
-    # (tool, path, message) for every scripted build edit a tool refused (fix replay only).
+    # (tool, path, message) for every scripted build edit a tool refused. Only the scripted
+    # agent (FakeCodeAgent, the fix replay) fills it: empty under LocalAgent.
     fix_tool_errors: list[tuple[str, str, str]] = field(default_factory=lambda: [])
 
     @property
