@@ -12,11 +12,21 @@ import httpx2
 
 from firstline.llm.types import LLMRejected, LLMRetryable
 
-__all__ = ["CUT_OFF", "NOT_OBJECT", "REFUSED", "connection_error", "status_error"]
+__all__ = [
+    "CUT_OFF",
+    "FOREIGN_STATE",
+    "NOT_OBJECT",
+    "REFUSED",
+    "connection_error",
+    "status_error",
+]
 
 CUT_OFF = "the call was cut off at the output token limit"
 NOT_OBJECT = "the call's arguments are not a JSON object"
 REFUSED = "the model refused the request"
+# Only the adapter that made an assistant turn's state reads it (a turn with no state is rebuilt
+# from its text and calls).
+FOREIGN_STATE = "an assistant turn holds another provider's state"
 
 
 def connection_error(exc: Exception) -> LLMRetryable:

@@ -297,7 +297,7 @@ def test_nudge_shape(openai_mock: OpenAIConverseMock, provider: OpenAIProvider) 
     assert items[-2]["type"] == "message" and items[-2]["role"] == "assistant"
 
 
-def test_foreign_assistant_turn_rebuilt_from_neutral_fields(
+def test_stateless_assistant_turn_rebuilt_from_neutral_fields(
     openai_mock: OpenAIConverseMock, provider: OpenAIProvider
 ) -> None:
     turn = AssistantTurn(

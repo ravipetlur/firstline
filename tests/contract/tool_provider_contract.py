@@ -47,6 +47,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from contract.httpx2_bridge import forward
 from firstline.llm.converse import (
+    AssistantTurn,
     ConverseEffort,
     ConverseRequest,
     ModelUsage,
@@ -328,6 +329,19 @@ class ToolProviderContract:
         mock.respond_text("done", "end_turn")
         provider.converse(make_converse_request(turns=(UserTurn(PROMPT), first.turn, results)))
         assert raw and contains_run(mock.bodies()[1], raw)
+
+    def test_another_adapters_state_is_refused(self, provider: ToolProvider, mock: Any) -> None:
+        """Only the adapter that made a turn's state reads it: another's raises before any
+        request is sent (a turn with no state is rebuilt, see each adapter's own test)."""
+        mock.respond_text("done", "end_turn")
+        turns = (
+            UserTurn(PROMPT),
+            AssistantTurn("Calling.", (), state=("fake", 0)),
+            UserTurn(NUDGE),
+        )
+        with pytest.raises(ValueError, match="another provider's state"):
+            provider.converse(make_converse_request(turns=turns))
+        assert mock.bodies() == []
 
     @pytest.mark.parametrize("stop", ["end_turn", "max_tokens", "other"])
     def test_stop_mapping(self, provider: ToolProvider, mock: Any, stop: str) -> None:

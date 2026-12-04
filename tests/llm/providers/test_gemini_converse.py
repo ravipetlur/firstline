@@ -338,7 +338,7 @@ def test_usage_is_under_the_requested_model_not_the_version(
     assert [u.model for u in resp.usage] == [MODEL]
 
 
-def test_stop_decided_by_calls_and_foreign_turn_rebuilt(
+def test_stop_decided_by_calls_and_stateless_turn_rebuilt(
     gemini_mock: GeminiConverseMock, provider: GeminiProvider
 ) -> None:
     turn = AssistantTurn(
@@ -393,7 +393,7 @@ def test_empty_model_turn_skipped_and_user_turns_merged(
     ]
 
 
-def test_empty_foreign_turn_skipped(
+def test_empty_stateless_turn_skipped(
     gemini_mock: GeminiConverseMock, provider: GeminiProvider
 ) -> None:
     gemini_mock.respond_text("done", "end_turn")

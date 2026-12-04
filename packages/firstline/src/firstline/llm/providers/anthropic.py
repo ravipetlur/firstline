@@ -29,7 +29,9 @@ Messages: a `UserTurn` is `{"role": "user", "content": text}`. An `AssistantTurn
 `{"role": "assistant", "content": blocks}`, where `blocks` are the response's content blocks as
 `block.to_dict(mode="json", warnings=False)`: the fields the API sent, under their API names,
 which is what `BetaMessage.to_param()` sends back. Thinking, `redacted_thinking` and `fallback`
-blocks go back unchanged and in place. A non-streaming response leaves out a declined partial
+blocks go back unchanged and in place. A turn with no state is rebuilt from its text and calls;
+one holding another adapter's state raises `ValueError` (only the adapter that made a state
+reads it). A non-streaming response leaves out a declined partial
 entirely, so its content needs none of the omissions the echo rule asks for after a streamed
 mid-output fallback. A turn with no content is not sent (the API rejects an empty assistant
 message, and two user messages in a row are one turn). A `ToolResultsTurn` is one user message
@@ -84,7 +86,13 @@ from firstline.llm.converse import (
     Turn,
     UserTurn,
 )
-from firstline.llm.providers._shared import CUT_OFF, NOT_OBJECT, connection_error, status_error
+from firstline.llm.providers._shared import (
+    CUT_OFF,
+    FOREIGN_STATE,
+    NOT_OBJECT,
+    connection_error,
+    status_error,
+)
 from firstline.llm.types import (
     LLMOutputInvalid,
     LLMRefusal,
@@ -148,7 +156,9 @@ def _tool_param(spec: ToolSpec) -> dict[str, Any]:
 def _assistant_content(turn: AssistantTurn) -> list[Any]:
     if isinstance(turn.state, _Replay):
         return json.loads(turn.state.content_json)
-    # A turn this adapter did not make: rebuild it from the neutral fields.
+    if turn.state is not None:  # another adapter's state: never guessed at
+        raise ValueError(FOREIGN_STATE)
+    # A turn with no state: rebuild it from the neutral fields.
     blocks: list[Any] = [{"type": "text", "text": turn.text}] if turn.text else []
     for call in turn.tool_calls:
         args = dict(call.arguments) if call.arguments is not None else {}

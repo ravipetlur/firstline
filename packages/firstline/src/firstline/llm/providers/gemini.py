@@ -31,12 +31,13 @@ Tool calling (`converse`) is `models.generate_content` with `config` (a dict the
 
 `contents`: a `UserTurn` is a user content with one text part. An `AssistantTurn` goes back as the
 candidate's `types.Content` object exactly as received (thought signatures on the parts included;
-`AssistantTurn.state`); a turn made elsewhere is rebuilt from its text and calls. A model turn
-with no parts is left out (the API rejects an empty content). A `ToolResultsTurn` is one user
-content: a `function_response` part per result in call order (`name`, `response={"output":
-text}`, or `{"error": text}` for an error result; `id` only when the call part carried one), then
-the note as a text part. A user content that would follow another (after a left-out model turn)
-is merged into it, as roles must alternate.
+`AssistantTurn.state`); a turn with no state is rebuilt from its text and calls, and one holding
+another adapter's state raises `ValueError` (only the adapter that made a state reads it). A
+model turn with no parts is left out (the API rejects an empty content). A `ToolResultsTurn` is
+one user content: a `function_response` part per result in call order (`name`,
+`response={"output": text}`, or `{"error": text}` for an error result; `id` only when the call
+part carried one), then the note as a text part. A user content that would follow another
+(after a left-out model turn) is merged into it, as roles must alternate.
 
 Response: the first candidate's `content.parts`. A part with `function_call` is a call (`name`,
 `args`); a call without an `id` is named `call-<turn>-<n>`, where `<turn>` counts the assistant
@@ -76,7 +77,7 @@ from firstline.llm.converse import (
     Turn,
     UserTurn,
 )
-from firstline.llm.providers._shared import CUT_OFF, REFUSED
+from firstline.llm.providers._shared import CUT_OFF, FOREIGN_STATE, REFUSED
 from firstline.llm.types import (
     LLMOutputInvalid,
     LLMRefusal,
@@ -220,12 +221,15 @@ def _contents_for(turns: Sequence[Turn]) -> list[dict[str, Any] | types.Content]
         if isinstance(turn, UserTurn):
             _add_user(out, {"role": "user", "parts": [{"text": turn.text}]})
         elif isinstance(turn, AssistantTurn):
-            if isinstance(turn.state, types.Content):
-                native = _call_ids(turn.state)
+            state = turn.state
+            if isinstance(state, types.Content):
+                native = _call_ids(state)
                 # The API rejects a content without parts: an empty turn is left out.
-                if turn.state.parts:
-                    out.append(turn.state)
+                if state.parts:
+                    out.append(state)
                 continue
+            if state is not None:  # another adapter's state: never guessed at
+                raise ValueError(FOREIGN_STATE)
             native = set()
             parts: list[dict[str, Any]] = [{"text": turn.text}] if turn.text else []
             for call in turn.tool_calls:

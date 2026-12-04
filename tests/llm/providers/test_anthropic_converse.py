@@ -363,7 +363,7 @@ def test_empty_assistant_content_is_not_sent(
     ]
 
 
-def test_foreign_assistant_turn_rebuilt_from_neutral_fields(
+def test_stateless_assistant_turn_rebuilt_from_neutral_fields(
     anthropic_mock: AnthropicConverseMock, provider: AnthropicProvider
 ) -> None:
     turn = AssistantTurn(

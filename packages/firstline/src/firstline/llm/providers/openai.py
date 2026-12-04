@@ -36,10 +36,11 @@ Tool calling (`converse`) is `responses.create` with:
 
 Input items: a `UserTurn` is `{"role": "user", "content": text}`. An `AssistantTurn` goes back as
 the response's output items, each as `item.to_dict(mode="json", warnings=False)` (the fields the
-API sent, under their API names; reasoning items carry their `encrypted_content`). A turn made
-elsewhere is rebuilt from its text and calls. A `ToolResultsTurn` is one `function_call_output`
-item (`call_id`, `output`) per result in call order, an error result's output prefixed
-"Error: " (the item has no error flag), then the note as a user message.
+API sent, under their API names; reasoning items carry their `encrypted_content`). A turn with
+no state is rebuilt from its text and calls; one holding another adapter's state raises
+`ValueError` (only the adapter that made a state reads it). A `ToolResultsTurn` is one
+`function_call_output` item (`call_id`, `output`) per result in call order, an error result's
+output prefixed "Error: " (the item has no error flag), then the note as a user message.
 
 Response: `function_call` items (`call_id`, `name`, `arguments` as a JSON string) are the calls;
 arguments that are not a JSON object give a `ToolCall` with an error and no arguments, and so does
@@ -91,6 +92,7 @@ from firstline.llm.converse import (
 )
 from firstline.llm.providers._shared import (
     CUT_OFF,
+    FOREIGN_STATE,
     NOT_OBJECT,
     REFUSED,
     connection_error,
@@ -299,7 +301,9 @@ def _tool_param(spec: ToolSpec) -> dict[str, Any]:
 def _assistant_items(turn: AssistantTurn) -> list[Any]:
     if isinstance(turn.state, _Replay):
         return json.loads(turn.state.items_json)
-    # A turn this adapter did not make: rebuild it from the neutral fields.
+    if turn.state is not None:  # another adapter's state: never guessed at
+        raise ValueError(FOREIGN_STATE)
+    # A turn with no state: rebuild it from the neutral fields.
     items: list[Any] = [{"role": "assistant", "content": turn.text}] if turn.text else []
     for call in turn.tool_calls:
         args = dict(call.arguments) if call.arguments is not None else {}
