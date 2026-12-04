@@ -697,6 +697,13 @@ SHAPES: dict[str, Callable[[bytes], str]] = {
     "raw": raw,
 }
 
+# README: no fragment over 32 bytes reaches the model. Each window is at most the fewest
+# characters its shape prints 32 bytes in, so such a fragment always holds a slice that long:
+# 43 for base64 (4 characters for 3 bytes), 32 for a bytes repr or raw text (a printable
+# byte is 1 character). Every other shape needs 64 or more (2 hex digits or 3 list
+# characters a byte, and an xxd or hexdump -C text column holds only 16 bytes a line).
+WINDOW = {"base64": 43, "base64 url-safe": 43, "base64 wrapped": 43, "bytes repr": 32, "raw": 32}
+
 
 @settings(max_examples=300, derandomize=True, deadline=None)
 @given(
@@ -713,7 +720,7 @@ def test_hold_back_property(seed: int, size: int, shape: str, inline: bool) -> N
         dump = f"E       AssertionError: assert {printed} == b''"
     held, count = withhold_dumps(wrap(dump))
     assert count >= 1
-    assert not leftovers(printed, held, 64)
+    assert not leftovers(printed, held, WINDOW.get(shape, 64))
 
 
 # -- the note -----------------------------------------------------------------------------------
