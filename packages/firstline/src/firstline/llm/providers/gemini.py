@@ -152,17 +152,30 @@ def _contents(req: LLMRequest) -> list[dict[str, Any]]:
 
 
 def _inline_refs(node: Any, defs: dict[str, Any], depth: int = 0) -> Any:
+    """`node` with each `$ref` replaced by its definition and the `$defs` and `default` keywords
+    dropped. A `$ref`'s sibling keywords (pydantic puts a field's `description` there) are kept,
+    over the definition's own. The names under `properties` are field names, not keywords: a
+    field called `default` stays."""
     if isinstance(node, list):
         return [_inline_refs(n, defs, depth) for n in node]  # pyright: ignore[reportUnknownVariableType]
     if not isinstance(node, dict):
         return node
     schema: dict[str, Any] = node  # pyright: ignore[reportUnknownVariableType]
+    out: dict[str, Any] = {}
     ref = schema.get("$ref")
-    if isinstance(ref, str) and ref.rsplit("/", 1)[-1] in defs and depth < 16:
-        return _inline_refs(defs[ref.rsplit("/", 1)[-1]], defs, depth + 1)
-    return {
-        k: _inline_refs(v, defs, depth) for k, v in schema.items() if k not in ("$defs", "default")
-    }
+    name = ref.rsplit("/", 1)[-1] if isinstance(ref, str) else ""
+    inlined = name in defs and depth < 16
+    if inlined:
+        out.update(_inline_refs(defs[name], defs, depth + 1))
+    for key, value in schema.items():
+        if key in ("$defs", "default") or (key == "$ref" and inlined):
+            continue
+        if key == "properties" and isinstance(value, dict):
+            fields: dict[str, Any] = value  # pyright: ignore[reportUnknownVariableType]
+            out[key] = {field: _inline_refs(sub, defs, depth) for field, sub in fields.items()}
+        else:
+            out[key] = _inline_refs(value, defs, depth)
+    return out
 
 
 def _close(node: Any) -> None:
