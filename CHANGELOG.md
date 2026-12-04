@@ -22,7 +22,8 @@ Firstline is pre-1.0: the config format and interfaces may change between releas
 - A fifth replay, `evals/fixtures/replay-local.yaml`, runs the local backend end to end.
 - Test output that looks like a byte dump (hex, random-looking base64, byte lists, raw bytes)
   is withheld from the model and from storage, on both backends. This narrows the fix lane's
-  binary-files limit (known limit F13) to disguised or short dumps.
+  binary-files limit (known limit F13) to disguised or short dumps. Consecutive lines of bare
+  hashes, and repeated dashed hex words, are held back by mistake.
 
 ### v0.5: fix lane
 

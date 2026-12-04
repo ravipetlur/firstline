@@ -382,8 +382,9 @@ when a 400 plainly rejects that exact parameter, and logs a warning when that fi
 extra and a price for each lane model. It runs a free self-test that plants a secret and
 confirms it never reaches the model and that path escapes are denied, and it looks up each
 lane model (skipped with `--offline`). `firstline doctor --live` also makes one small paid
-tool call per distinct model and reports its tokens and cost. `--live` cannot be combined with
-`--offline`.
+tool call per distinct model and reports its tokens and cost; those calls are not recorded in
+the spend ledger. `--live` probes the `local` backend only (with `claude_sdk` it is skipped)
+and cannot be combined with `--offline`.
 
 Known limits of the local backend:
 
