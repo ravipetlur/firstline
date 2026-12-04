@@ -520,7 +520,7 @@ class ToolGuard:
             return WITHHELD_MARKER
         reason = FAILED_REASON if failed else self.records[index].reason
         try:
-            text = self._cap_and_redact(output, redactor)
+            text = cap_and_redact(output, redactor, self._limits.max_tool_result_chars)
         except Exception as exc:  # RedactionError or anything else: never pass raw output
             text = WITHHELD_MARKER
             withheld = f"output withheld ({type(exc).__name__})"
@@ -530,17 +530,23 @@ class ToolGuard:
         )
         return text
 
-    def _cap_and_redact(self, output: str, redactor: Redactor) -> str:
-        cap = max(0, min(self._limits.max_tool_result_chars, MAX_INPUT))
-        truncated = len(output) > cap
-        if truncated:
-            # No redaction detector matches across a line break, so cutting at one never
-            # leaves an undetectable prefix of a secret. No line break: keep nothing.
-            output = output[: max(output.rfind("\n", 0, cap + 1), 0)]
-        text = redactor.redact(output)
-        if len(text) > cap:  # a placeholder can be longer than the value it replaces
-            text, truncated = text[:cap], True
-        return text + TRUNCATED_MARKER if truncated else text
+
+def cap_and_redact(text: str, redactor: Redactor, cap: int) -> str:
+    """The guard's rule: cut at a line break within the cap, redact, cut again if longer.
+
+    No redaction detector matches across a line break, so the cut never leaves an
+    undetectable prefix of a secret; a single line longer than the cap is dropped whole.
+    TRUNCATED_MARKER follows anything cut. A redaction failure raises, and the caller
+    withholds the text.
+    """
+    cap = max(0, min(cap, MAX_INPUT))
+    truncated = len(text) > cap
+    if truncated:
+        text = text[: max(text.rfind("\n", 0, cap + 1), 0)]
+    out = redactor.redact(text)
+    if len(out) > cap:  # a placeholder can be longer than the value it replaces
+        out, truncated = out[:cap], True
+    return out + TRUNCATED_MARKER if truncated else out
 
 
 def _has_escaping_symlink(root: Path) -> bool:

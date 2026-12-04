@@ -1,21 +1,23 @@
 """Shared agent code: first messages, tool definitions and runners, and the cap-and-redact rule.
 
 Both backends use these: the Claude SDK adapter (which wraps them as in-process MCP tools)
-and Firstline's own loop. The tests that compare with the adapter import it; the rest need no
-SDK.
+and Firstline's own loop. This file imports the adapter to compare with it, so it needs
+`claude-agent-sdk`; `test_common_imports_without_the_sdk` checks, in a fresh interpreter,
+that the shared module itself imports without it.
 """
 
 from __future__ import annotations
 
 import subprocess
 import sys
+from collections.abc import Iterator
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
-from firstline.agents import claude_sdk, common
+from firstline.agents import claude_sdk, common, guard
 from firstline.agents.common import (
     PROMPT_TAGS,
     build_user_message,
@@ -174,14 +176,14 @@ def _build(root: Path) -> BuildRequest:
 
 
 def test_messages_identical_to_sdk(tmp_path: Path) -> None:
-    """Each builder gives the same text through the adapter and through the shared module,
-    and that text is today's, word for word."""
+    """The adapter uses the shared builders and prompt tags themselves, and their text is
+    today's, word for word."""
     root = tmp_path.resolve()
     investigation, spec, build = _investigation(tmp_path), _spec(tmp_path), _build(tmp_path)
-    assert claude_sdk.user_message(investigation) == user_message(investigation)
-    assert claude_sdk.spec_user_message(spec) == spec_user_message(spec)
-    assert claude_sdk.build_user_message(build) == build_user_message(build)
-    assert dict(claude_sdk.PROMPT_TAGS) == dict(PROMPT_TAGS)
+    assert claude_sdk.user_message is user_message
+    assert claude_sdk.spec_user_message is spec_user_message
+    assert claude_sdk.build_user_message is build_user_message
+    assert claude_sdk.PROMPT_TAGS is PROMPT_TAGS
 
     ticket = escape(_HOSTILE)
     assert user_message(investigation) == (
@@ -348,6 +350,18 @@ def test_tool_specs_hold_todays_definitions() -> None:
     ]
 
 
+def _containers(node: object) -> Iterator[object]:
+    """Every dict and list in a schema, the schema itself included."""
+    if isinstance(node, dict):
+        yield node
+        for value in cast(dict[object, object], node).values():
+            yield from _containers(value)
+    elif isinstance(node, list):
+        yield node
+        for value in cast(list[object], node):
+            yield from _containers(value)
+
+
 def test_tool_specs_are_fresh_per_call() -> None:
     """A provider may transform a schema; one run's specs never reach another's."""
     first, second = (
@@ -355,7 +369,10 @@ def test_tool_specs_are_fresh_per_call() -> None:
         investigate_tool_specs(["acme-api"], []),
     )
     assert first == second
-    assert all(a.input_schema is not b.input_schema for a, b in zip(first, second, strict=True))
+    shared = {id(n) for s in first for n in _containers(s.input_schema)} & {
+        id(n) for s in second for n in _containers(s.input_schema)
+    }
+    assert not shared  # no dict or list, at any depth, is in both
 
 
 @pytest.mark.parametrize(
@@ -518,6 +535,7 @@ def test_argument_helpers() -> None:
 
 
 def test_cap_and_redact() -> None:
+    assert cap_and_redact is guard.cap_and_redact  # one rule: the guard's, re-exported
     redactor = Redactor("case-1", b"test-secret")
     assert cap_and_redact(f"owner {_EMAIL}\n", redactor, 1000) == redactor.redact(
         f"owner {_EMAIL}\n"
