@@ -456,6 +456,7 @@ def test_doctor_investigate_sdk_not_installed(
     code, out = _invoke_with_key("doctor", "--config", str(cfg), "--offline")
     assert code == 1, out
     assert "investigate: claude-agent-sdk not installed (uv sync --extra claude-sdk)" in out
+    assert "--extra investigate" not in out  # the hint names the claude-sdk extra, not the alias
 
 
 def test_doctor_investigate_unpriced_model_is_an_error(

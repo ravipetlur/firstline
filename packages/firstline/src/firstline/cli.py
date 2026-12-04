@@ -471,7 +471,6 @@ def _doctor_local_agent(
                 errors.append(f"code agent: the provider rejected the key for {model}")
                 continue
             except Exception as exc:
-                found = None
                 warnings.append(
                     f"code agent: could not look up model {model} ({type(exc).__name__})"
                 )
@@ -487,19 +486,23 @@ def _doctor_local_agent(
     if not live:
         return
     typer.echo("code agent: --live makes paid calls; they are not in the spend ledger")
+    # One probe per distinct model, at the effort of the first enabled lane that uses it
+    # (investigate before fix): built in reverse, so the earlier lane's entry is the one kept.
     efforts: dict[str, ConverseEffort] = {
         model: lane_effort for _, model, lane_effort in reversed(lanes)
     }
     for model in priced:
         probe = live_probe(tool_provider, pricing, model, effort=efforts[model])
+        paid = (
+            f"{probe.input_tokens} input, {probe.output_tokens} output tokens,"
+            f" ${probe.cost_usd:.4f}"
+        )
         if probe.ok:
-            typer.echo(
-                f"code agent: live probe {model}: {probe.detail}"
-                f" ({probe.input_tokens} input, {probe.output_tokens} output tokens,"
-                f" ${probe.cost_usd:.4f})"
-            )
+            typer.echo(f"code agent: live probe {model}: {probe.detail} ({paid})")
         else:
-            errors.append(f"code agent: live probe {model} failed: {probe.detail}")
+            # A failed probe can still have been paid for: say what it cost, when known.
+            spent = f"; paid {paid}" if probe.input_tokens or probe.output_tokens else ""
+            errors.append(f"code agent: live probe {model} failed: {probe.detail}{spent}")
 
 
 def _doctor_investigate(
@@ -629,10 +632,11 @@ def _doctor_fix(
     if not fix.enabled:
         typer.echo("fix: off")
         return
+    reach = "an Anthropic model" if sdk else "the code agent's model provider"
     typer.echo(
         f"fix: on (model={fix.model} effort={fix.effort}"
         f" max_usd_per_spec=${fix.max_usd_per_spec} max_usd_per_build=${fix.max_usd_per_build};"
-        f" code and the approved spec reach {'an Anthropic model' if sdk else 'the code agent'})"
+        f" code and the approved spec reach {reach})"
     )
     key_ref = sdk_key_ref(cfg, "fix") if sdk else None
     if key_ref is not None:

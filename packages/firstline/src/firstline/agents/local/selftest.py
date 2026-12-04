@@ -172,11 +172,13 @@ _PING = ToolSpec(
 
 
 def live_probe(
-    provider: ToolProvider, pricing: Pricing, model: str, *, effort: ConverseEffort = "low"
+    provider: ToolProvider, pricing: Pricing, model: str, *, effort: ConverseEffort
 ) -> LiveProbe:
-    """One small paid `converse` call that must come back with a valid `ping` call.
+    """One small paid `converse` call, at the lane's `effort`, that must come back with a valid
+    `ping` call.
 
-    The detail is fixed text or an exception type: never the vendor's own error text."""
+    The detail is fixed text, an exception type or the call's stop kind: never the vendor's own
+    error text."""
     req = ConverseRequest(
         model=model,
         system="You are a connectivity probe. Answer only by calling the tool.",
@@ -217,5 +219,6 @@ def live_probe(
         and calls[0].arguments is not None
         and isinstance(calls[0].arguments.get("text"), str)
     )
-    detail = "valid tool call" if valid else "no valid ping call came back"
+    # The stop kind tells a cut-off call (max_tokens) from a model that did not call the tool.
+    detail = "valid tool call" if valid else f"no valid ping call came back (stop: {resp.stop})"
     return LiveProbe(valid, detail, input_tokens, output_tokens, cost)

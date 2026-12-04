@@ -34,6 +34,7 @@ class _Provider(FakeProvider):
         self.available = available
         self.looked_up: list[str] = []
         self.probes = 0
+        self.probe_requests: list[ConverseRequest] = []
 
     def model_available(self, model: str) -> bool | None:
         self.looked_up.append(model)
@@ -41,11 +42,20 @@ class _Provider(FakeProvider):
 
     def converse(self, req: ConverseRequest) -> ConverseResponse:
         self.probes += 1
+        self.probe_requests.append(req)
         return ConverseResponse(
-            turn=AssistantTurn("", (ToolCall("c1", "ping", {"text": "ok"}),)),
+            turn=AssistantTurn("", self.calls()),
             usage=(ModelUsage(req.model, Usage(1000, 100)),),
             stop="tool_use",
         )
+
+    def calls(self) -> tuple[ToolCall, ...]:
+        return (ToolCall("c1", "ping", {"text": "ok"}),)
+
+
+class _NoPing(_Provider):
+    def calls(self) -> tuple[ToolCall, ...]:
+        return ()
 
 
 def _config(tmp_path: Path, extra: str = "") -> Path:
@@ -160,6 +170,30 @@ def test_doctor_live_prints_cost(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     assert "not in the spend ledger" in section
 
 
+def test_doctor_live_probes_at_the_lane_effort(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _config(tmp_path)
+    text = cfg.read_text().replace(
+        "    enabled: true\n", "    enabled: true\n    effort: medium\n", 1
+    )
+    cfg.write_text(text)
+    _, out, provider = _run(monkeypatch, cfg, "--live")
+    [req] = provider.probe_requests
+    assert req.effort == "medium", out
+
+
+def test_doctor_live_failure_says_what_the_probe_cost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    code, out, _ = _run(monkeypatch, _config(tmp_path), "--live", provider=_NoPing())
+    assert code == 1
+    assert (
+        "code agent: live probe claude-opus-5-5 failed: no valid ping call came back"
+        " (stop: tool_use); paid 1000 input, 100 output tokens, $0.0060"
+    ) in out
+
+
 def test_live_with_offline_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     code, out, provider = _run(monkeypatch, _config(tmp_path), "--live", "--offline")
     assert code == 2, out
@@ -186,13 +220,3 @@ def test_doctor_sdk_backend_unchanged(tmp_path: Path, monkeypatch: pytest.Monkey
     assert "investigate: Anthropic key set (ANTHROPIC_API_KEY)" in out
     assert "investigate: canary self-test skipped (--offline)" in out
     assert "self-test passed" not in out and provider.looked_up == []
-
-
-def test_sdk_install_hint_names_claude_sdk_extra(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setitem(__import__("sys").modules, "firstline.agents.claude_sdk", None)
-    cfg = _config(tmp_path, "\ncode_agent:\n  backend: claude_sdk\n")
-    code, out, _ = _run(monkeypatch, cfg, "--offline")
-    assert code == 1
-    assert "uv sync --extra claude-sdk" in out and "--extra investigate" not in out
