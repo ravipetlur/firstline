@@ -342,7 +342,7 @@ def _tool_calls(output: Sequence[Any], cut: bool) -> tuple[ToolCall, ...]:
             continue
         try:
             args: object = json.loads(item.arguments)
-        except ValueError:
+        except (ValueError, TypeError):  # TypeError: `"arguments": null`
             args = None
         if cut and i == len(output) - 1:
             calls.append(ToolCall(item.call_id, item.name, None, error=_CUT_OFF))

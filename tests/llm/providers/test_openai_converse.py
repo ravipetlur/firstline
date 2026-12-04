@@ -334,6 +334,17 @@ def test_unparsable_arguments_become_a_call_error(
     assert call.error and "PARTIAL" not in call.error and arguments not in call.error
 
 
+def test_null_arguments_become_a_call_error(
+    openai_mock: OpenAIConverseMock, provider: OpenAIProvider
+) -> None:
+    """`"arguments": null` (not the string "null") never crashes the run."""
+    item = {**_function_call("c1", "echo", "{}"), "arguments": None}
+    openai_mock.serve(_response([item]))
+    [call] = provider.converse(make_converse_request()).turn.tool_calls
+    assert (call.id, call.name, call.arguments) == ("c1", "echo", None)
+    assert call.error == "the call's arguments are not a JSON object"
+
+
 def test_only_a_trailing_call_counts_as_cut(
     openai_mock: OpenAIConverseMock, provider: OpenAIProvider
 ) -> None:
