@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 import threading
 from pathlib import Path
 
@@ -7,7 +8,7 @@ import pytest
 
 from firstline.llm.converse import ConverseRequest, ModelUsage, UserTurn
 from firstline.llm.fake import FakeCall, FakeProvider, FakeTurn
-from firstline.llm.types import LLMRefusal, LLMRejected, LLMRetryable, Usage
+from firstline.llm.types import LLMRefusal, LLMRejected, LLMRequest, LLMRetryable, Usage
 
 KEY = ("investigate", "case-1")
 
@@ -157,8 +158,6 @@ agent_turns:
         encoding="utf-8",
     )
     fake = FakeProvider.from_yaml(p)
-    from firstline.llm.types import LLMRequest
-
     resp = fake.complete(LLMRequest("m", "s", [], 10, "low", "triage@1", "sha", "c1"))
     assert resp.text == "hi"
     r0 = fake.converse(_req())
@@ -170,3 +169,53 @@ agent_turns:
         fake.converse(_req())
     assert e.value.maybe_billed is False
     assert fake.converse(_req()).turn.text == "done"
+
+
+@pytest.mark.parametrize(
+    ("turn", "message"),
+    [
+        ("{error: timeout}", "unknown error kind 'timeout'"),
+        ("{text: done, stop: tool_calls}", "unknown stop 'tool_calls'"),
+    ],
+)
+def test_fake_yaml_rejects_unknown_error_and_stop(tmp_path: Path, turn: str, message: str) -> None:
+    """A misspelled scripted `error` or `stop` fails the load instead of reaching a run."""
+    p = tmp_path / "s.yaml"
+    p.write_text(
+        f"agent_turns:\n  - prompt: investigate\n    case: c1\n    turns:\n      - {turn}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match=message):
+        FakeProvider.from_yaml(p)
+
+
+def test_fake_cursor_is_safe_across_threads() -> None:
+    """Calls from many threads (an abandoned call still running beside the next one) each take
+    their own scripted turn: none is served twice or skipped."""
+    n = 4096
+    fake = FakeProvider(
+        {}, turns={("investigate", "case-1"): [FakeTurn(text=str(i)) for i in range(n)]}
+    )
+    texts: list[str] = []
+    lock = threading.Lock()
+    start = threading.Barrier(8)
+
+    def worker() -> None:
+        start.wait()
+        for _ in range(n // 8):
+            text = fake.converse(_req()).turn.text
+            with lock:
+                texts.append(text)
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)  # switch threads as often as possible, to expose a race
+    try:
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+    finally:
+        sys.setswitchinterval(interval)
+    assert sorted(texts, key=int) == [str(i) for i in range(n)]
+    assert len(fake.converse_requests) == n

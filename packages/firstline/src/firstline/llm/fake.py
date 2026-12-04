@@ -7,7 +7,7 @@ import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, cast, get_args
 
 import yaml
 from pydantic import ValidationError
@@ -61,13 +61,11 @@ class FakeTurn:
 
 def _fake_turn_from_yaml(t: dict[str, Any], key: tuple[str, str]) -> FakeTurn:
     error = t.get("error")
-    if error is not None and error not in (
-        "retryable",
-        "retryable_unbilled",
-        "rejected",
-        "refusal",
-    ):
+    if error is not None and error not in get_args(TurnError):
         raise ValueError(f"unknown error kind {error!r} for {key}")
+    stop = t.get("stop")
+    if stop is not None and stop not in get_args(StopKind):
+        raise ValueError(f"unknown stop {stop!r} for {key}")
     usage: tuple[ModelUsage, ...] | None = None
     if t.get("usage") is not None:
         u: dict[str, Any] = t["usage"]
@@ -94,7 +92,7 @@ def _fake_turn_from_yaml(t: dict[str, Any], key: tuple[str, str]) -> FakeTurn:
     return FakeTurn(
         calls=calls,
         text=str(t.get("text", "")),
-        stop=t.get("stop"),
+        stop=stop,
         usage=usage,
         error=error,
     )
@@ -112,6 +110,9 @@ class FakeProvider:
         self._script = script
         self._turns: dict[tuple[str, str], Sequence[FakeTurn]] = dict(turns or {})
         self._cursors: dict[tuple[str, str], int] = {}
+        # A call abandoned by the loop can still be running on its own thread when the next
+        # one starts: the cursor and the request log change under this lock.
+        self._lock = threading.Lock()
         self.converse_requests: list[ConverseRequest] = []
         self._raw_parsed: dict[tuple[str, str], dict[str, Any]] = {}
 
@@ -163,10 +164,11 @@ class FakeProvider:
         return True
 
     def converse(self, req: ConverseRequest) -> ConverseResponse:
-        self.converse_requests.append(req)
         key = (req.prompt_tag.split("@", 1)[0], req.case_key)
-        cursor = self._cursors.get(key, 0)
-        self._cursors[key] = cursor + 1
+        with self._lock:
+            self.converse_requests.append(req)
+            cursor = self._cursors.get(key, 0)
+            self._cursors[key] = cursor + 1
         scripted = self._turns.get(key, ())
         turn = scripted[cursor] if cursor < len(scripted) else FakeTurn()
         if turn.block is not None:
