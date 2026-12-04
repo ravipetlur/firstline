@@ -113,8 +113,13 @@ def test_request_shape(gemini_mock: GeminiMock) -> None:
     assert "thinkingConfig" not in config  # test-model has no known thinking support
 
 
-@pytest.mark.parametrize("effort", ["low", "medium", "high"])
-def test_effort_maps_to_thinking_level_on_gemini_3(gemini_mock: GeminiMock, effort: str) -> None:
+@pytest.mark.parametrize(
+    ("effort", "level"),
+    [("low", "LOW"), ("medium", "MEDIUM"), ("high", "HIGH"), ("xhigh", "HIGH"), ("max", "HIGH")],
+)
+def test_effort_maps_to_thinking_level_on_gemini_3(
+    gemini_mock: GeminiMock, effort: str, level: str
+) -> None:
     mock = gemini_mock
     mock.router.post(f"{MODELS}/gemini-3-pro:generateContent").respond(
         200, json=_body(Verdict(label="x", confidence=1.0).model_dump_json())
@@ -123,7 +128,7 @@ def test_effort_maps_to_thinking_level_on_gemini_3(gemini_mock: GeminiMock, effo
     GeminiProvider(api_key="test-key", client=mock.client).complete(req)
     sent = json.loads(mock.router.calls.last.request.content)["generationConfig"]["thinkingConfig"]
     # the SDK forwards this nested key snake_case; the API accepts it
-    assert sent == {"thinking_level": effort.upper()}
+    assert sent == {"thinking_level": level}
 
 
 def test_effort_ignored_for_other_models(gemini_mock: GeminiMock) -> None:

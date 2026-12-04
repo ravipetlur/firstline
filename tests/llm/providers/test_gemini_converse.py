@@ -1,3 +1,4 @@
+import dataclasses
 import json
 from typing import Any
 
@@ -267,8 +268,6 @@ def test_thought_signature_parts_replayed(
 def test_effort_mapping(
     gemini_mock: GeminiConverseMock, provider: GeminiProvider, effort: Any, sent: str
 ) -> None:
-    import dataclasses
-
     gemini_mock.router.post(f"{MODELS}/gemini-3-pro:generateContent").respond(
         200, json=_response([{"text": "ok"}])
     )
@@ -276,6 +275,13 @@ def test_effort_mapping(
     provider.converse(req)
     body = json.loads(gemini_mock.router.calls.last.request.content)
     assert body["generationConfig"]["thinkingConfig"] == {"thinking_level": sent}
+
+
+def test_model_available_transport_error_is_none(
+    gemini_mock: GeminiConverseMock, provider: GeminiProvider
+) -> None:
+    gemini_mock.model_route.mock(side_effect=httpx.ConnectError("down"))
+    assert provider.model_available(MODEL) is None
 
 
 def test_effort_ignored_off_gemini_3(

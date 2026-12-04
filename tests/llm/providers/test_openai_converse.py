@@ -22,7 +22,7 @@ from contract.tool_provider_contract import (
     ToolProviderContract,
     make_converse_request,
 )
-from pydantic import BaseModel
+from pydantic import BaseModel, create_model
 
 from firstline.llm.converse import (
     AssistantTurn,
@@ -400,8 +400,6 @@ def test_errors_carry_only_the_type_name(
 
 
 def _model(**fields: Any) -> type[BaseModel]:
-    from pydantic import create_model
-
     return create_model("Args", **fields)
 
 
@@ -470,7 +468,7 @@ def test_non_strict_tool_schema_sent_untouched(
     assert entry["parameters"] == dict(OPEN_MAP.input_schema or {})
 
 
-def test_timeout_is_per_request_and_complete_keeps_client_default(
+def test_complete_keeps_the_client_default_timeout(
     openai_mock: OpenAIConverseMock, provider: OpenAIProvider
 ) -> None:
     openai_mock.serve(_response([_message(Verdict(label="x", confidence=1).model_dump_json())]))
@@ -689,6 +687,23 @@ def test_compat_rejection_must_sit_beside_the_field(message: str) -> None:
 
     exc = _status_error(message, {"error": {"message": message}})
     assert _rejected_field(exc, ["store", "include", "reasoning"]) is None
+
+
+@pytest.mark.parametrize(
+    ("message", "field"),
+    [
+        ("'store' is not supported.", "store"),
+        ("Parameter `include` is not allowed for this model.", "include"),
+        ('"reasoning" are not permitted here', "reasoning"),
+        ("'reasoning.effort' unsupported", "reasoning"),
+    ],
+)
+def test_compat_rejection_after_the_field(message: str, field: str) -> None:
+    """The suffix form: the quoted field, then the rejection ("'store' is not supported")."""
+    from firstline.llm.providers.openai import _rejected_field  # pyright: ignore
+
+    exc = _status_error(message, {"error": {"message": message}})
+    assert _rejected_field(exc, ["store", "include", "reasoning"]) == field
 
 
 def test_compat_rejection_match_is_linear_in_the_message() -> None:

@@ -40,12 +40,12 @@ import json
 from collections.abc import Iterator, Mapping
 from typing import Any
 
-import httpx
 import httpx2
 import pytest
 import respx
 from pydantic import BaseModel, ConfigDict, Field
 
+from contract.httpx2_bridge import forward
 from firstline.llm.converse import (
     ConverseEffort,
     ConverseRequest,
@@ -136,14 +136,8 @@ def make_converse_request(
 
 
 class SpyClient:
-    """An `httpx2` client that forwards every request to a respx router and records the read
-    timeout the SDK set on it.
-
-    respx cannot patch `httpx2`; this bridges the way `httpx2_bridge.bridge_client` does, and
-    also turns an `httpx` transport error raised by a route (`ConnectError`, `ConnectTimeout`,
-    `ReadTimeout`, `ReadError`, ...) into the `httpx2` error of the same name, which the SDK
-    expects.
-    """
+    """An `httpx2` client bridged to a respx router (`httpx2_bridge.forward`) that also records
+    the read timeout the SDK set on each request."""
 
     def __init__(self, router: respx.MockRouter) -> None:
         self._router = router
@@ -153,17 +147,7 @@ class SpyClient:
     def _handle(self, request: httpx2.Request) -> httpx2.Response:
         timeout: dict[str, float | None] = request.extensions.get("timeout") or {}
         self.timeouts.append(timeout.get("read"))
-        forwarded = httpx.Request(
-            request.method, str(request.url), headers=request.headers.raw, content=request.read()
-        )
-        try:
-            response = self._router.handler(forwarded)
-        except httpx.TransportError as exc:
-            same: type[httpx2.TransportError] = getattr(httpx2, type(exc).__name__)
-            raise same(str(exc), request=request) from exc
-        return httpx2.Response(
-            response.status_code, headers=response.headers.raw, content=response.content
-        )
+        return forward(self._router, request)
 
 
 def _dicts(node: object) -> Iterator[dict[str, Any]]:
@@ -368,8 +352,11 @@ class ToolProviderContract:
         assert entry.get("strict", True) is True
         assert {"summary", "confidence", "evidence", "area"} <= _keys(entry)
         if entry.get("strict") is True:
-            # Bounds strict mode does not support are not sent as schema keywords.
-            assert not {"minLength", "maximum"} & _keys(entry)
+            # Bounds strict mode does not support are not sent as schema keywords: every bound
+            # of the answer model but `minItems` of 0 or 1, which Anthropic's strict mode keeps.
+            bounds = {"minLength", "maxLength", "minimum", "maximum", "maxItems"}
+            assert not bounds & _keys(entry), bounds & _keys(entry)
+            assert all(d["minItems"] in (0, 1) for d in _dicts(entry) if "minItems" in d)
             closed = [d for d in _dicts(entry) if d.get("type") == "object"]
             assert len(closed) >= 2 and all(d.get("additionalProperties") is False for d in closed)
 
