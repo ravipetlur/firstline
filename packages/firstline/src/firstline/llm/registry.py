@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import importlib
-from importlib import metadata
+from importlib import import_module, metadata
 from types import ModuleType
 from typing import Any
 
@@ -55,7 +54,7 @@ def _builtin_module(name: str) -> ModuleType:
     """The built-in adapter's module; a missing vendor SDK names the extra to install."""
     module_name = f"firstline.llm.providers.{name}"
     try:
-        return importlib.import_module(module_name)
+        return import_module(module_name)
     except ImportError as exc:
         missing = exc.name or ""
         if missing == module_name or missing.split(".")[0] in _VENDOR_SDKS:

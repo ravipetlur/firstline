@@ -20,7 +20,7 @@ def test_missing_provider_extra_is_config_error(
     def boom(module: str) -> None:
         raise ImportError(module, name=gone)
 
-    monkeypatch.setattr(registry.importlib, "import_module", boom)
+    monkeypatch.setattr(registry, "import_module", boom)
     with pytest.raises(
         ConfigError, match=rf"provider '{name}' needs: uv add 'firstline\[{name}\]'"
     ):
@@ -31,7 +31,7 @@ def test_unrelated_import_error_reraises(monkeypatch: pytest.MonkeyPatch) -> Non
     def boom(module: str) -> None:
         raise ImportError("broken", name="some_other_dep")
 
-    monkeypatch.setattr(registry.importlib, "import_module", boom)
+    monkeypatch.setattr(registry, "import_module", boom)
     with pytest.raises(ImportError) as found:
         registry.build_tool_provider("openai", "test-key", None)
     assert not isinstance(found.value, ConfigError)

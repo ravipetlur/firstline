@@ -43,7 +43,7 @@ def test_registry_missing_extra_message(monkeypatch: pytest.MonkeyPatch) -> None
     def boom(name: str) -> None:
         raise ImportError(name, name="openai")
 
-    monkeypatch.setattr(registry.importlib, "import_module", boom)
+    monkeypatch.setattr(registry, "import_module", boom)
     with pytest.raises(ConfigError, match=r"provider 'openai' needs: uv add 'firstline\[openai\]'"):
         registry.build_provider(LLMConfig(provider="openai"))
 
@@ -52,7 +52,7 @@ def test_registry_unrelated_import_error_reraises(monkeypatch: pytest.MonkeyPatc
     def boom(name: str) -> None:
         raise ImportError("broken", name="some_other_dep")
 
-    monkeypatch.setattr(registry.importlib, "import_module", boom)
+    monkeypatch.setattr(registry, "import_module", boom)
     with pytest.raises(ImportError) as ei:
         registry.build_provider(LLMConfig(provider="openai"))
     assert not isinstance(ei.value, ConfigError)
