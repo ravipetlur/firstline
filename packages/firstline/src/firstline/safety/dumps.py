@@ -22,9 +22,14 @@ hex or base64 dump. `withhold_dumps` replaces each dump-shaped run with `WITHHEL
 
 Dumps are looked for on the redactor's view A of each line (NFKC, format characters
 dropped), so zero-width characters or full-width digits cannot hide one that redaction would
-put back together. They are replaced in the NFKC text with its format characters kept,
-through an index map, so the redactor's view B (format characters as spaces) still finds a
-secret glued to one. Text with nothing withheld comes back exactly as it was.
+put back together. When the text has a format character, they are also looked for on its
+view B (format characters as spaces), so one cannot glue a dump to a word either (`data`,
+a zero-width space, then hex). There a run of them reads as one space, and only between
+two characters that are not spaces and not inside a hex group or UUID of view A, so a lone
+hash, a UUID and a hash listing still pass. What either view finds is held back, and a run
+both find counts once. Dumps are replaced in the NFKC text with its format characters kept,
+through an index map, so the redactor's view B still finds a secret glued to one. Text with
+nothing withheld comes back exactly as it was.
 
 A line made of nothing but dump material (give or take an `xxd` or `hexdump` offset and text
 column, quotes, brackets, commas, a `b` prefix or pytest's `E`) joins the lines next to it, so
@@ -44,6 +49,7 @@ lines.
 
 from __future__ import annotations
 
+import itertools
 import unicodedata
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -140,6 +146,15 @@ class _Line:
     spans: tuple[_Span, ...]  # non-overlapping, in order
 
 
+@dataclass(frozen=True, slots=True)
+class _Cut:
+    """A stretch of the NFKC text to replace with `WITHHELD`. Cuts of one run count once."""
+
+    start: int
+    end: int
+    run: int
+
+
 def withhold_dumps(text: str) -> tuple[str, int]:
     """`text` with each dump-shaped run replaced by `WITHHELD`, and how many were replaced.
 
@@ -147,35 +162,21 @@ def withhold_dumps(text: str) -> tuple[str, int]:
     with nothing replaced, exactly as it was.
     """
     source = text if text.isascii() else unicodedata.normalize("NFKC", text)
-    lines = [_View.of(line) for line in source.split("\n")]
-    scans = [_scan(line.text) for line in lines]
-    out: list[str] = []
-    count = 0
-    i = 0
-    while i < len(lines):
-        first = scans[i]
-        j, total = i, _NONE
-        if first.full or first.label is not None:
-            while j < len(lines) and (scans[j].full, scans[j].label) == (first.full, first.label):
-                total += scans[j].score
-                j += 1
-        if total >= _WHOLE:
-            if first.full:
-                out.append(WITHHELD)
-            else:  # labelled lines: each piece goes, each label stays
-                for k in range(i, j):
-                    kept, n = _relabel(lines[k], scans[k].spans)
-                    out.append(kept)
-                    count += n
-            count += 1
-            i = j
-            continue
-        for k in range(i, max(j, i + 1)):
-            kept, n = _in_place(lines[k], scans[k].spans)
-            out.append(kept)
-            count += n
-        i = max(j, i + 1)
-    return ("\n".join(out), count) if count else (text, 0)
+    views = [_View.of(line) for line in source.split("\n")]
+    starts = list(itertools.accumulate((len(v.line) + 1 for v in views[:-1]), initial=0))
+    scans = [_scan(view.text) for view in views]
+    runs = itertools.count()
+    cuts = _cuts(views, scans, starts, runs)
+    if any(view.index is not None for view in views):  # view B: format characters as spaces
+        spaced = [view.spaced() for view in views]
+        scans = [
+            scan if b is a else _scan(b.text)
+            for a, b, scan in zip(views, spaced, scans, strict=True)
+        ]
+        cuts += _cuts(spaced, scans, starts, runs)
+    if not cuts:
+        return text, 0
+    return _apply(source, cuts, next(runs))
 
 
 def withheld_note(count: int) -> str:
@@ -188,8 +189,9 @@ def withheld_note(count: int) -> str:
 
 @dataclass(frozen=True, slots=True)
 class _View:
-    """One line of the NFKC text (`line`) and the redactor's view A of it (`text`: format
-    characters dropped). `index[k]` is where `text[k]` sits in `line` (None: the same)."""
+    """One line of the NFKC text (`line`) and the view of it that is scanned (`text`): the
+    redactor's view A (format characters dropped) or view B (format characters as spaces).
+    `index[k]` is where `text[k]` sits in `line` (None: the same)."""
 
     line: str
     text: str
@@ -197,12 +199,45 @@ class _View:
 
     @classmethod
     def of(cls, line: str) -> _View:
+        """View A of `line`."""
         if line.isascii():
             return cls(line, line, None)
         keep = [k for k, ch in enumerate(line) if unicodedata.category(ch) != "Cf"]
         if len(keep) == len(line):
             return cls(line, line, None)
         return cls(line, "".join([line[k] for k in keep]), tuple(keep))
+
+    def spaced(self) -> _View:
+        """View B of the line, where a run of format characters between two characters that
+        are not spaces reads as one space. Anywhere else it is dropped, as in view A: next to
+        a space or at an end of the line it glues nothing, and inside a hex group or UUID of
+        view A it would split a hash or a UUID into pieces that look like a dump."""
+        if self.index is None:  # no format characters: the same as view A
+            return self
+        line, index = self.line, self.index
+        inside: set[int] = set()  # where in `line` a group's characters are
+        for m in _HEX.finditer(self.text):
+            inside.update(range(index[m.start()], index[m.end() - 1]))
+        keep: list[int] = []
+        chars: list[str] = []
+        k = 0
+        while k < len(line):
+            if unicodedata.category(line[k]) != "Cf":
+                keep.append(k)
+                chars.append(line[k])
+                k += 1
+                continue
+            end = k + 1
+            while end < len(line) and unicodedata.category(line[end]) == "Cf":
+                end += 1
+            if 0 < k and end < len(line) and k not in inside:
+                if not (line[k - 1].isspace() or line[end].isspace()):
+                    keep.append(k)
+                    chars.append(" ")
+            k = end
+        if len(keep) == len(index):  # nothing read as a space
+            return self
+        return _View(line, "".join(chars), None if len(keep) == len(line) else tuple(keep))
 
     def at(self, start: int, end: int) -> tuple[int, int]:
         """The span `[start, end)` of `text` (not empty) as a span of `line`."""
@@ -483,24 +518,74 @@ def _alnum_outside(line: str, spans: tuple[_Span, ...]) -> int:
     return count + sum(map(str.isalnum, line[pos:]))
 
 
-def _in_place(view: _View, spans: tuple[_Span, ...]) -> tuple[str, int]:
-    parts: list[str] = []
-    pos = n = 0
+def _cuts(
+    views: list[_View], scans: list[_Line], starts: list[int], runs: Iterator[int]
+) -> list[_Cut]:
+    """What one view of the text holds back, in order. `starts[k]` is where line `k`
+    starts in the text; each run takes its number from `runs`."""
+    cuts: list[_Cut] = []
+    i = 0
+    while i < len(views):
+        first = scans[i]
+        j, total = i, _NONE
+        if first.full or first.label is not None:
+            while j < len(views) and (scans[j].full, scans[j].label) == (first.full, first.label):
+                total += scans[j].score
+                j += 1
+        if total >= _WHOLE:
+            run = next(runs)
+            if first.full:
+                cuts.append(_Cut(starts[i], starts[j - 1] + len(views[j - 1].line), run))
+            else:  # labelled lines: each piece and what follows it goes, each label stays
+                for k in range(i, j):
+                    view, spans = views[k], scans[k].spans
+                    cuts += _in_place(view, spans[:-1], starts[k], runs)
+                    start, _ = view.at(spans[-1].start, spans[-1].end)
+                    end = len(view.line.removesuffix("\r"))
+                    cuts.append(_Cut(starts[k] + start, starts[k] + end, run))
+            i = j
+            continue
+        for k in range(i, max(j, i + 1)):
+            cuts += _in_place(views[k], scans[k].spans, starts[k], runs)
+        i = max(j, i + 1)
+    return cuts
+
+
+def _in_place(
+    view: _View, spans: tuple[_Span, ...], line_start: int, runs: Iterator[int]
+) -> list[_Cut]:
+    """The runs large enough on their own, each counted on its own."""
+    cuts: list[_Cut] = []
     for s in spans:
         if s.inline >= _WHOLE:
             start, end = view.at(s.start, s.end)
-            parts += (view.line[pos:start], WITHHELD)
-            pos = end
-            n += 1
-    if not n:
-        return view.line, 0
-    parts.append(view.line[pos:])
-    return "".join(parts), n
+            cuts.append(_Cut(line_start + start, line_start + end, next(runs)))
+    return cuts
 
 
-def _relabel(view: _View, spans: tuple[_Span, ...]) -> tuple[str, int]:
-    """A labelled line with its piece and what follows it (a text column) held back, its
-    label kept; runs in the label large enough on their own go in place, and are counted."""
-    start, _ = view.at(spans[-1].start, spans[-1].end)
-    label, n = _in_place(_View(view.line[:start], view.text, view.index), spans[:-1])
-    return label + WITHHELD + ("\r" if view.line.endswith("\r") else ""), n
+def _apply(source: str, cuts: list[_Cut], runs: int) -> tuple[str, int]:
+    """`source` with each cut replaced by `WITHHELD`, and how many runs that held back.
+    Overlapping cuts (one dump found in both views) become one cut, and their runs one run."""
+    parent = list(range(runs))
+
+    def root(run: int) -> int:
+        while parent[run] != run:
+            parent[run] = parent[parent[run]]
+            run = parent[run]
+        return run
+
+    merged: list[_Cut] = []
+    for cut in sorted(cuts, key=lambda c: c.start):  # two sorted lists: a linear sort
+        if merged and cut.start < merged[-1].end:
+            last = merged[-1]
+            parent[root(cut.run)] = root(last.run)
+            merged[-1] = _Cut(last.start, max(last.end, cut.end), last.run)
+        else:
+            merged.append(cut)
+    parts: list[str] = []
+    pos = 0
+    for cut in merged:
+        parts += (source[pos : cut.start], WITHHELD)
+        pos = cut.end
+    parts.append(source[pos:])
+    return "".join(parts), len({root(run) for run in range(runs)})
