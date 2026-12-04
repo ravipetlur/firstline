@@ -118,11 +118,19 @@ _RETRYABLE = (
     openai.APIConnectionError,  # includes APITimeoutError
 )
 _Stop = Literal["tool_use", "end_turn", "max_tokens", "other"]
-# A compat server that rejects one of these fields loses it for good (see `_post`). The first
-# that matches wins, so a message that rejects `include` and also quotes its value
-# `reasoning.encrypted_content` drops `include`. A message that quotes only that value beside a
-# rejection phrase drops `reasoning` (a dotted name counts as its first part).
+# A compat server that rejects one of these fields loses it for good (see `_post`).
 _DROPPABLE = ("include", "store", "reasoning")
+# What a rejection can quote for each field: its name, with a dotted or indexed part counting as
+# the field (`reasoning.effort` is `reasoning`). The value Firstline sends in `include` names
+# `include`, never `reasoning`, although it starts with "reasoning.".
+_INCLUDE_VALUE = "reasoning.encrypted_content"
+_QUOTE = r"""['"`]"""
+_REST = r"""(?:[.\[][^'"`]*)?"""
+_QUOTED_NAME = {
+    "include": rf"(?:include{_REST}|{re.escape(_INCLUDE_VALUE)})",
+    "store": rf"store{_REST}",
+    "reasoning": rf"reasoning(?!\.encrypted_content{_QUOTE}){_REST}",
+}
 _NOT_KEPT = re.compile(r"persist|stored", re.I)  # the stateless-mode complaint, not a rejection
 _PHRASE = (
     r"(?:unsupported|unknown|unrecognized|unexpected|extra)\s+(?:parameter|argument|field|name|key)"
@@ -155,7 +163,8 @@ def _rejected_field(exc: openai.APIStatusError, sent: Sequence[str]) -> str | No
     """The droppable field this 400 rejects, or None.
 
     The structured `param` decides when the server gives one (a prefix match, so
-    `reasoning.effort` is `reasoning`). Otherwise the message must put a rejection phrase
+    `reasoning.effort` is `reasoning`; `include`'s value `reasoning.encrypted_content` is
+    `include`, in the param or the message). Otherwise the message must put a rejection phrase
     directly beside the quoted field ("Unsupported parameter: 'store'", "'store' is not
     supported"); a bare word or a field quoted elsewhere in the message never counts. A message
     about items not being persisted or stored (the stateless-mode complaint) is checked first and
@@ -166,13 +175,12 @@ def _rejected_field(exc: openai.APIStatusError, sent: Sequence[str]) -> str | No
         return None
     param: Any = exc.param or _error_object(exc).get("param")
     if isinstance(param, str) and param:
-        return next(
-            (f for f in _DROPPABLE if f in sent and re.split(r"[.\[]", param)[0] == f), None
-        )
+        field = "include" if param == _INCLUDE_VALUE else re.split(r"[.\[]", param)[0]
+        return field if field in _DROPPABLE and field in sent else None
     for field in _DROPPABLE:
         if field not in sent:
             continue
-        token = rf"""['"`]{field}(?:[.\[][^'"`]*)?['"`]"""
+        token = rf"{_QUOTE}{_QUOTED_NAME[field]}{_QUOTE}"
         before = rf"\b{_PHRASE}s?\s*(?::\s*)?{token}"  # no two whitespace runs side by side
         after = rf"{token}\s+{_SUFFIX}\b"
         if re.search(before, text, re.I) or re.search(after, text, re.I):
@@ -472,7 +480,7 @@ class OpenAIProvider:
             "tools": [_tool_param(spec) for spec in req.tools],
             "max_output_tokens": req.max_tokens,
             "store": False,
-            "include": ["reasoning.encrypted_content"],
+            "include": [_INCLUDE_VALUE],
             "reasoning": {"effort": _EFFORT[req.effort]},
         }
         try:

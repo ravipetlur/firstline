@@ -651,6 +651,9 @@ def test_compat_structured_param_decides(
     assert "store" in second  # a structured param naming something else wins over the prose
 
 
+_ALL = ["store", "include", "reasoning"]
+
+
 def _status_error(message: str, body: Any) -> openai.BadRequestError:
     request = httpx2.Request("POST", INTERNAL_URL)
     response = httpx2.Response(400, request=request)
@@ -704,6 +707,27 @@ def test_compat_rejection_after_the_field(message: str, field: str) -> None:
 
     exc = _status_error(message, {"error": {"message": message}})
     assert _rejected_field(exc, ["store", "include", "reasoning"]) == field
+
+
+@pytest.mark.parametrize(
+    ("message", "param", "sent", "field"),
+    [
+        ("Unknown parameter: 'reasoning.encrypted_content'.", None, _ALL, "include"),
+        ("'reasoning.encrypted_content' is not supported.", None, _ALL, "include"),
+        ("Bad request.", "reasoning.encrypted_content", _ALL, "include"),
+        # Without `include` sent, its value names nothing Firstline sent: nothing is dropped.
+        ("'reasoning.encrypted_content' is not supported.", None, ["store", "reasoning"], None),
+        ("Unsupported parameter: 'reasoning.effort'.", None, _ALL, "reasoning"),
+    ],
+)
+def test_compat_include_value_names_include_not_reasoning(
+    message: str, param: str | None, sent: list[str], field: str | None
+) -> None:
+    from firstline.llm.providers.openai import _rejected_field  # pyright: ignore
+
+    error: dict[str, Any] = {"message": message} | ({"param": param} if param else {})
+    exc = _status_error(message, {"error": error})
+    assert _rejected_field(exc, sent) == field
 
 
 def test_compat_rejection_match_is_linear_in_the_message() -> None:
