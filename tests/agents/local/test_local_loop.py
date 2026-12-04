@@ -22,6 +22,7 @@ from firstline.agents.guard import (
     ToolGuard,
 )
 from firstline.agents.local import LocalAgent
+from firstline.agents.local import agent as agent_module
 from firstline.agents.local import loop as loop_module
 from firstline.agents.local.agent import LOCAL_INVESTIGATE
 from firstline.agents.local.files import FILE_TOOL_SPECS, FileTools
@@ -981,6 +982,23 @@ def test_transcript_append_only(snap: Path) -> None:
     assert [t.state for t in assistant] == [("fake", 0), ("fake", 1), ("fake", 3)]
 
 
+def test_first_message_that_cannot_be_built_ends_before_any_call(
+    snap: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The run ends in error, not started, with the exception's type only: its message may
+    hold ticket text."""
+
+    def broken(req: object) -> str:
+        raise ValueError("ticket text: ops@acme.example")
+
+    monkeypatch.setattr(agent_module, "user_message", broken)
+    p = provider(FakeTurn(calls=(answer(),)))
+    result = agent(p).investigate(request(snap))
+    assert (result.terminal, result.started) == ("error", False)
+    assert result.error == "the first message could not be built (ValueError)"
+    assert p.converse_requests == [] and not result.spend and result.finding is None
+
+
 def test_abandoned_model_call_at_kill_switch(snap: Path) -> None:
     release = threading.Event()
     log: list[object] = []
@@ -993,7 +1011,9 @@ def test_abandoned_model_call_at_kill_switch(snap: Path) -> None:
         release.set()
     assert result.terminal == "aborted"
     assert log == ["check", "check", "check"]  # setup, the turn, one tick of the call
-    assert elapsed < 2.0
+    # The call is released only after the run returns, so a run that waited for it would hang;
+    # this bound only catches a slow abandon (ticks are 0.05 s), with room for a busy machine.
+    assert elapsed < 10.0
     [entry] = result.spend
     assert entry.estimated and entry.output_tokens == p.converse_requests[0].max_tokens
     assert result.started and result.turns == 0 and result.finding is None

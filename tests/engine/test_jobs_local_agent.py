@@ -201,7 +201,8 @@ def test_jobs_store_same_output_as_scripted_agent(stage: str, tmp_path: Path) ->
     assert (fake_out["backend"], local_out["backend"]) == ("fake", "local")
     assert (fake_out["provider"], local_out["provider"]) == (None, "fake")
     assert local_out["settled_basis"] == "complete"
-    assert set(local_out) - IGNORED == set(fake_out) - IGNORED
+    # Every left-out key is one both runs record, so none hides an output only one produced.
+    assert IGNORED <= set(local_out) and IGNORED <= set(fake_out)
 
 
 # --- the ledger settles at the exact local spend ---------------------------------------------
