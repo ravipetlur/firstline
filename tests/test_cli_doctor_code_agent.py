@@ -161,6 +161,45 @@ def test_doctor_missing_extra_is_an_error(tmp_path: Path, monkeypatch: pytest.Mo
     assert "self-test passed" in result.output
 
 
+def test_doctor_says_what_it_skipped_without_a_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def missing(name: str, key: str, url: str | None) -> _Provider:
+        raise ConfigError("provider 'anthropic' needs: uv add 'firstline[anthropic]'")
+
+    monkeypatch.setattr(cli, "build_tool_provider", missing)
+    result = CliRunner().invoke(
+        app, ["doctor", "--config", str(_config(tmp_path)), "--live"], env=ENV
+    )
+    assert result.exit_code == 1
+    assert "code agent: model lookup skipped (no provider to ask)" in result.output
+    assert "code agent: live probe skipped (no provider to call)" in result.output
+
+
+def test_doctor_live_skips_a_model_that_is_not_available(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, out, provider = _run(monkeypatch, _config(tmp_path), "--live", provider=_Provider(False))
+    assert provider.probes == 0  # no paid call that cannot succeed
+    assert "code agent: live probe claude-opus-5-5 skipped (the model is not available)" in out
+
+
+def test_doctor_live_without_usage_is_a_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class NoUsage(_Provider):
+        def converse(self, req: ConverseRequest) -> ConverseResponse:
+            resp = super().converse(req)
+            return ConverseResponse(turn=resp.turn, usage=(), stop="tool_use", usage_missing=True)
+
+    code, out, _ = _run(monkeypatch, _config(tmp_path), "--live", provider=NoUsage())
+    assert (
+        "warning: code agent: live probe claude-opus-5-5: valid tool call; the provider reported"
+        " no usage, so the loop will charge each call at its worst case"
+    ) in out
+    assert "error: code agent: live probe" not in out
+
+
 def test_doctor_live_prints_cost(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _, out, provider = _run(monkeypatch, _config(tmp_path), "--live")
     assert provider.probes == 1  # one lane, one distinct model

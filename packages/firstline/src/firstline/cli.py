@@ -460,7 +460,13 @@ def _doctor_local_agent(
     else:
         typer.echo("code agent: self-test passed (the loop redacts and denies escapes)")
     if tool_provider is None:
+        # The key or the provider extra failed (an error above): say what did not run.
+        if not offline:
+            typer.echo("code agent: model lookup skipped (no provider to ask)")
+        if live:
+            typer.echo("code agent: live probe skipped (no provider to call)")
         return
+    unavailable: set[str] = set()
     if offline:
         typer.echo("code agent: model lookup skipped (--offline)")
     else:
@@ -478,6 +484,7 @@ def _doctor_local_agent(
             if found is True:
                 typer.echo(f"code agent: model lookup: {model} available")
             elif found is False:
+                unavailable.add(model)
                 errors.append(f"code agent: model {model} is not available from {name}")
             else:
                 warnings.append(
@@ -491,8 +498,23 @@ def _doctor_local_agent(
     efforts: dict[str, ConverseEffort] = {
         model: lane_effort for _, model, lane_effort in reversed(lanes)
     }
-    for model in priced:
+    for model in models:
+        if model not in priced:
+            typer.echo(f"code agent: live probe {model} skipped (no price)")
+            continue
+        if model in unavailable:  # a paid call that cannot succeed
+            typer.echo(f"code agent: live probe {model} skipped (the model is not available)")
+            continue
         probe = live_probe(tool_provider, pricing, model, effort=efforts[model])
+        if probe.usage_missing:
+            # The loop charges a call without usage at its worst case; tell, but the call
+            # still showed whether tool calling works.
+            line = (
+                f"code agent: live probe {model}: {probe.detail}; the provider reported no"
+                " usage, so the loop will charge each call at its worst case"
+            )
+            (warnings if probe.ok else errors).append(line)
+            continue
         paid = (
             f"{probe.input_tokens} input, {probe.output_tokens} output tokens,"
             f" ${probe.cost_usd:.4f}"

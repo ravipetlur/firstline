@@ -42,6 +42,20 @@ def test_self_test_catches_a_leak_through_tool_output() -> None:
     assert SECRET not in "".join(problems)
 
 
+class _WrongPlaceholder(Redactor):
+    """Hides the secret in the planted file behind something that is not its placeholder."""
+
+    def redact(self, text: str) -> str:
+        if "AWS_KEY = " in text:
+            return super().redact(text.replace(SECRET, "<not-the-placeholder>"))
+        return super().redact(text)
+
+
+def test_self_test_wants_the_redactors_own_placeholder() -> None:
+    problems = self_test(redactor_factory=lambda: _WrongPlaceholder("doctor-selftest", b"k"))
+    assert problems == ["the planted file's content was not shown to the model"]
+
+
 class _Probe(FakeProvider):
     def __init__(
         self,
@@ -98,9 +112,14 @@ def test_live_probe_fails_when_a_serving_model_is_unpriced() -> None:
 
 
 def test_live_probe_reports_missing_usage_not_zeros() -> None:
+    """No usage: the tokens and cost are unknown, but the call still says whether tool calling
+    works."""
     ping = (ToolCall("c1", "ping", {"text": "ok"}),)
     probe = live_probe(_Probe(ping, usage_missing=True), PRICING, MODEL, effort="low")
-    assert not probe.ok and probe.detail == "the provider reported no usage"
+    assert probe.ok and probe.usage_missing and probe.detail == "valid tool call"
+    assert (probe.input_tokens, probe.output_tokens, probe.cost_usd) == (0, 0, Decimal(0))
+    bad = live_probe(_Probe((), usage_missing=True), PRICING, MODEL, effort="low")
+    assert not bad.ok and bad.usage_missing
 
 
 def test_live_probe_names_the_stop_when_no_valid_call_came_back() -> None:
