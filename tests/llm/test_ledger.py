@@ -287,6 +287,38 @@ def test_runs_reserved_is_per_utc_day() -> None:
     assert led.runs_reserved(lane="investigate") == 0
 
 
+def test_runs_reserved_leaves_out_only_released_runs_with_a_given_reason() -> None:
+    """Investigate's daily cap: a run that released its reservation (nothing spent) and ended
+    for one of `except_run_reasons` uses no slot. The same reason with a spend, another reason
+    or none, still counts."""
+    conn, led = _ledger()
+    conn.execute(
+        "INSERT INTO jobs (id, source, key, revision, created_at) VALUES (1,'s','k','r','t')"
+    )
+    runs = {
+        "deferred": ("released", {"reason": "deferred: agent_provider_unavailable"}),
+        "gave_up": ("released", {"reason": "agent_provider_unavailable"}),
+        "gave_up_spent": ("settled", {"reason": "agent_provider_unavailable"}),
+        "other_reason": ("released", {"reason": "agent_not_started"}),
+        "failed": ("released", {"error": "PermanentError: repo unreachable"}),
+        "open": ("reserved", {"reason": "agent_provider_unavailable"}),
+    }
+    for run_id, (how, output) in runs.items():
+        conn.execute(
+            "INSERT INTO runs (run_id, job_id, lane, output_json) VALUES (?, 1, 'investigate', ?)",
+            (run_id, json.dumps(output)),
+        )
+        rid = led.reserve(run_id, D("1"), essential=False)
+        if how == "released":
+            led.release(rid)
+        elif how == "settled":
+            _settle(led, rid, "0.5")
+    reasons = ("deferred: agent_provider_unavailable", "agent_provider_unavailable")
+    assert led.runs_reserved(lane="investigate") == 6
+    assert led.runs_reserved(lane="investigate", except_run_reasons=reasons) == 4
+    assert led.runs_reserved(lane="investigate", except_run_reasons=reasons[:1]) == 5
+
+
 def test_runs_reserved_without_released_counts_only_spent_or_open_runs() -> None:
     """The fix lanes' daily caps: a run whose reservation was released (a deferral, nothing
     spent) does not use a slot; investigate keeps counting every run that reserved."""

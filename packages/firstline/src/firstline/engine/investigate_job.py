@@ -15,7 +15,8 @@ second investigation of the same revision).
    no longer in `on_routes`, or a source whose finding nobody could see (no internal notes and
    no Slack path, `has_visible_output`): SKIPPED.
 3. Checks the kill switch (the config's `safety.kill_switch` or the settings switch), then
-   `max_per_day` (runs that reached a reservation today, whatever their outcome): SKIPPED.
+   `max_per_day` (runs that reached a reservation today, whatever their outcome, except runs
+   that ended because the agent provider was unavailable and spent nothing): SKIPPED.
 4. Reserves `max_usd_per_run` as this run's own per-run cap (day and month caps still apply);
    BudgetExceeded is REFUSED with its scope.
 5. Exports a snapshot of each selected repo through the code reader's `SnapshotExporter` into
@@ -389,10 +390,13 @@ class InvestigateJob:
         if self.kill_switch_on():
             out["reason"] = "kill_switch"
             return RunStatus.SKIPPED
-        # A run deferred because the agent provider was unavailable spent nothing and is
-        # tried again: it uses no slot (every other run that reached a reservation does).
+        # A run that ended because the agent provider was unavailable (deferred, or past the
+        # deferral limit an attempt used) spent nothing: it uses no slot, so a long outage
+        # cannot fill the cap. Every other run that reached a reservation counts.
         if (
-            self._ledger.runs_reserved(lane=LANE, except_run_reason=PROVIDER_DEFERRED)
+            self._ledger.runs_reserved(
+                lane=LANE, except_run_reasons=(PROVIDER_DEFERRED, PROVIDER_UNAVAILABLE)
+            )
             >= cfg.max_per_day
         ):
             out.update(reason="max_per_day", max_per_day=cfg.max_per_day)

@@ -12,7 +12,7 @@ would exceed 2 x per_day_usd or the month per_month_usd.
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Literal
@@ -70,25 +70,29 @@ class Ledger:
         lane: str,
         scope: Literal["day", "month"] = "day",
         include_released: bool = True,
-        except_run_reason: str | None = None,
+        except_run_reasons: Collection[str] = (),
     ) -> int:
         """Distinct runs of `lane` with a ledger row created in the window, whatever became of
         it (reserved, settled or released): every run that reached a reservation counts.
         `include_released=False` counts only settled and open reservations: a run that was
-        deferred and released its reservation (nothing spent) uses no slot. `except_run_reason`
-        leaves out runs whose stored output carries that `reason` (a run that ended for that
-        cause spent nothing and is tried again)."""
+        deferred and released its reservation (nothing spent) uses no slot.
+        `except_run_reasons` leaves out only a released reservation (nothing spent) of a run
+        whose stored output carries one of those `reason`s exactly (it ended for that cause
+        and is tried again); the same reason with a spend or an open reservation still counts."""
         lo, hi = self._window(scope)
+        reasons = list(dict.fromkeys(except_run_reasons))
         row = self._conn.execute(
             "SELECT COUNT(DISTINCT l.run_id) AS n FROM ledger l JOIN runs r ON r.run_id = l.run_id"
             " WHERE r.lane = ? AND l.created_at >= ? AND l.created_at < ?"
             + ("" if include_released else " AND l.status != 'released'")
             + (
-                ""
-                if except_run_reason is None
-                else " AND COALESCE(json_extract(r.output_json, '$.reason'), '') != ?"
+                " AND NOT (l.status = 'released'"
+                " AND COALESCE(json_extract(r.output_json, '$.reason'), '')"
+                f" IN ({', '.join('?' * len(reasons))}))"
+                if reasons
+                else ""
             ),
-            (lane, lo, hi) if except_run_reason is None else (lane, lo, hi, except_run_reason),
+            (lane, lo, hi, *reasons),
         ).fetchone()
         return int(row["n"])
 

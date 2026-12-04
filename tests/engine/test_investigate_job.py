@@ -1102,6 +1102,30 @@ def test_provider_deferrals_do_not_use_the_daily_cap(tmp_path: Path) -> None:
     assert agent.calls == 5
     assert [r["state"] for r in env.jobs("investigate")] == ["done"]
 
+    # Past the deferral bound: the runs that gave up waiting (an attempt each, nothing spent)
+    # use no slot either, so once the provider is back the investigation runs.
+    gave_up = 3  # as many as the cap, which they would fill if they counted
+    agent = _Flaky(down=PROVIDER_DEFERRAL_LIMIT + gave_up)
+    env = InvEnv(tmp_path, agent=agent, cfg=InvestigateConfig(enabled=True, max_per_day=gave_up))
+    env.worker.run_once()  # triage
+    for _ in range(PROVIDER_DEFERRAL_LIMIT + gave_up + 1):
+        env.worker.run_once()
+        env.clock.advance(5 * 60)
+    runs = env.runs_of("investigate")
+    assert [(s, o.get("reason")) for _, s, o in runs] == (
+        [("skipped", PROVIDER_DEFERRED)] * PROVIDER_DEFERRAL_LIMIT
+        + [("failed", "agent_provider_unavailable")] * gave_up
+        + [("done", None)]
+    )
+    assert [(r["state"], r["attempts"]) for r in env.jobs("investigate")] == [("done", gave_up + 1)]
+    # Only the run that spent counts toward the cap.
+    assert (
+        env.ledger.runs_reserved(
+            lane="investigate", except_run_reasons=(PROVIDER_DEFERRED, "agent_provider_unavailable")
+        )
+        == 1
+    )
+
 
 _SPEND_LOG = "firstline.engine.agent_spend"
 _DEFERRED_LOG = f"investigate job for case {KEY}: agent provider unavailable; deferred 5 minutes"
