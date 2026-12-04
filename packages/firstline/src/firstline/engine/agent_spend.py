@@ -1,8 +1,9 @@
 """Ledger settlement for one agent run, shared by the investigate and fix stages.
 
 One rule for every terminal. A run that reports its exact spend (`spend_complete`) settles at
-pricing.toml applied to that spend, zero included (a model without a price: the full
-reservation). Otherwise: pricing.toml applied to the SDK's per-model usage when it reported
+pricing.toml applied to that spend, zero included. A model without a price, in any run,
+settles at the full reservation, or at the SDK's own cost when it reported a higher one.
+Otherwise: pricing.toml applied to the SDK's per-model usage when it reported
 any; else the SDK's own total cost when it reported one; else (no usage report at all, or the
 agent raised) the full reservation. Spend over the reservation is recorded as is (never
 capped), audited as `budget.overrun` and raised as a run-scope `budget.alert`.
@@ -154,8 +155,9 @@ def settle_agent_run(
             )
             basis = "complete" if complete else "priced"
         except UnknownModelError:
-            # A model without a price: never settle below what may have been spent.
-            actual = reserved if complete else max(reserved, sdk_cost or Decimal(0))
+            # A model without a price: never settle below what may have been spent (the full
+            # reservation, or the SDK's own cost when it reported a higher one).
+            actual = max(reserved, sdk_cost or Decimal(0))
             basis = "unpriced"
     elif sdk_cost is not None:
         actual, basis = sdk_cost, "sdk_cost"

@@ -60,13 +60,19 @@ def test_settle_complete_priced_includes_estimated_entries() -> None:
     assert out["settled_basis"] == "complete"
 
 
-def test_settle_complete_unpriced_full_reservation() -> None:
+def test_settle_complete_unpriced_never_below_reservation_or_sdk_cost() -> None:
+    """As every unpriced run: the full reservation, or the SDK's cost when that is higher."""
     spend = [ModelSpend(model="mystery-model", input_tokens=10, output_tokens=10)]
+    out, actual = _settle(AgentRunInfo(terminal="completed", spend=spend, spend_complete=True))
+    assert (out["settled_basis"], actual) == ("unpriced", RESERVED)
     out, actual = _settle(
         AgentRunInfo(terminal="completed", spend=spend, spend_complete=True, sdk_cost_usd=D("3.5"))
     )
-    assert actual == RESERVED
-    assert out["settled_basis"] == "unpriced"
+    assert (out["settled_basis"], actual) == ("unpriced", D("3.5"))
+    out, actual = _settle(
+        AgentRunInfo(terminal="completed", spend=spend, spend_complete=True, sdk_cost_usd=D("0.5"))
+    )
+    assert (out["settled_basis"], actual) == ("unpriced", RESERVED)
 
 
 def test_settle_sdk_paths_unchanged() -> None:
