@@ -23,7 +23,8 @@ Firstline is pre-1.0: the config format and interfaces may change between releas
 - Test output that looks like a byte dump (hex, random-looking base64, byte lists, raw bytes)
   is withheld from the model and from storage, on both backends. This narrows the fix lane's
   binary-files limit (known limit F13) to disguised or short dumps. Consecutive lines of bare
-  hashes, and repeated dashed hex words, are held back by mistake.
+  hashes, repeated dashed hex words, and a long hash right after a word with an invisible
+  formatting character in it, are held back by mistake.
 
 ### v0.5: fix lane
 
