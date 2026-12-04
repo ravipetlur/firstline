@@ -18,6 +18,7 @@ from firstline.agents.guard import (
     ALLOWED_MCP,
     BUILD_PROFILE,
     DEFAULT_PATH_SHAPE,
+    FAILED_REASON,
     INVESTIGATE_PROFILE,
     LOCAL_BUILD_PROFILE,
     LOCAL_INVESTIGATE_PROFILE,
@@ -1193,6 +1194,36 @@ def test_post_withholds_output_when_redaction_fails(root: Path) -> None:
     assert out == WITHHELD_MARKER
     reason = guard.records[-1].reason
     assert reason is not None and "withheld" in reason
+
+
+def test_post_records_a_failed_call_with_a_fixed_reason(root: Path) -> None:
+    """A tool that refused or failed: the model still sees its message (capped and redacted),
+    and the record says so in fixed text, never the message itself."""
+    guard = _guard(root)
+    guard.pre("Read", {"file_path": _APP})
+    message = f"path is not allowed: {_KEY}"
+    out = guard.post("Read", message, _redactor(), failed=True)
+    assert _KEY not in out and out.startswith("path is not allowed")
+    record = guard.records[-1]
+    assert (record.allowed, record.reason, record.result_chars) == (
+        True,
+        FAILED_REASON,
+        len(message),
+    )
+    assert FAILED_REASON == "tool refused or failed"
+    # A successful call keeps no reason.
+    guard.pre("Read", {"file_path": _APP})
+    guard.post("Read", "ok", _redactor())
+    assert guard.records[-1].reason is None
+
+
+def test_post_failed_and_withheld_says_both(root: Path) -> None:
+    guard = _guard(root)
+    guard.pre("Read", {"file_path": _APP})
+    out = guard.post("Read", "refused", _FailingRedactor("case-1", b"k"), failed=True)
+    assert out == WITHHELD_MARKER
+    reason = guard.records[-1].reason
+    assert reason is not None and reason.startswith(FAILED_REASON) and "withheld" in reason
 
 
 def test_post_without_matching_allowed_call_withholds(root: Path) -> None:

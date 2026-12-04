@@ -615,7 +615,7 @@ class _Run[R: AgentRunInfo]:
                 output, failed = _NO_TOOL, True
             else:
                 output, failed, stopped = self._watched_tool(runner, allowed)
-        content = self._guard.post(call.name, output, self._redactor, call_id)
+        content = self._guard.post(call.name, output, self._redactor, call_id, failed=failed)
         if stopped is not None:
             raise _End("aborted", stopped)
         return ToolResult(call.id, call.name, content, is_error=failed)

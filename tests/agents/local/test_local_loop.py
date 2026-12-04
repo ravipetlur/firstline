@@ -14,7 +14,13 @@ import pytest
 
 from firstline import prompts
 from firstline.agents.common import investigate_tool_specs, run_investigate_tool
-from firstline.agents.guard import TRUNCATED_MARKER, WITHHELD_MARKER, GuardDecision, ToolGuard
+from firstline.agents.guard import (
+    FAILED_REASON,
+    TRUNCATED_MARKER,
+    WITHHELD_MARKER,
+    GuardDecision,
+    ToolGuard,
+)
 from firstline.agents.local import LocalAgent
 from firstline.agents.local import loop as loop_module
 from firstline.agents.local.agent import LOCAL_INVESTIGATE
@@ -791,10 +797,16 @@ def test_duplicate_and_empty_call_ids(snap: Path, monkeypatch: pytest.MonkeyPatc
             return super().pre(tool, tool_input, tool_use_id)
 
         def post(
-            self, tool: str, output: str, redactor: Redactor, tool_use_id: str | None = None
+            self,
+            tool: str,
+            output: str,
+            redactor: Redactor,
+            tool_use_id: str | None = None,
+            *,
+            failed: bool = False,
         ) -> str:
             seen.append(("post", tool, tool_use_id))
-            return super().post(tool, output, redactor, tool_use_id)
+            return super().post(tool, output, redactor, tool_use_id, failed=failed)
 
     monkeypatch.setattr(loop_module, "ToolGuard", Spy)
     calls = (
@@ -882,6 +894,49 @@ def test_tool_error_message_through_guard(snap: Path) -> None:
     [res] = results(p.converse_requests[1]).results
     assert (res.content, res.is_error) == ("similar tickets are unavailable", True)
     assert result.tool_calls[0].allowed
+
+
+def test_refused_or_failed_tools_recorded_with_a_fixed_reason(snap: Path) -> None:
+    """A tool's refusal (`ToolError`) or failure is recorded as allowed by the guard but with
+    the fixed failure reason, never the tool's message: the audit must not read as a read
+    that returned content. An inline and a watched tool alike."""
+    refusal = f"path is outside the working tree: {SECRET}"
+
+    def refuses(args: Mapping[str, object]) -> str:
+        raise ToolError(refusal)
+
+    def crashes(args: Mapping[str, object]) -> str:
+        raise RuntimeError(f"boom {SECRET}")
+
+    files = FileTools(snap, max_chars=10_000)
+    tool_specs = investigate_tool_specs(["acme-api"], [])
+    inline: dict[str, ToolRunner] = {"Read": refuses, "Grep": files.grep, "Glob": crashes}
+    inline.update({s.name: (lambda args: "x") for s in tool_specs if s.name != "kb_search"})
+    p = provider(
+        FakeTurn(
+            calls=(
+                read("acme-api/.env"),
+                FakeCall("Glob", {"pattern": "*.py"}),
+                FakeCall("kb_search", {"query": "retries"}),
+                FakeCall("similar_tickets", {}),
+            )
+        ),
+        FakeTurn(calls=(answer(),)),
+    )
+    result = direct(snap, p, inline=inline, watched={"kb_search": refuses})
+    assert result.terminal == "completed"
+    shown = results(p.converse_requests[1]).results
+    assert [r.is_error for r in shown] == [True, True, True, False]
+    assert shown[0].content.startswith("path is outside the working tree")
+    assert shown[1].content == "tool failed (RuntimeError)"
+    assert [(c.tool, c.allowed, c.reason) for c in result.tool_calls] == [
+        ("Read", True, FAILED_REASON),
+        ("Glob", True, FAILED_REASON),
+        ("kb_search", True, FAILED_REASON),
+        ("similar_tickets", True, None),
+    ]
+    stored = repr(result.tool_calls)
+    assert SECRET not in stored and "outside the working tree" not in stored
 
 
 def test_one_line_file_read_end_to_end(snap: Path) -> None:

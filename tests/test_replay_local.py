@@ -11,6 +11,7 @@ import pytest
 from typer.testing import CliRunner
 
 from firstline.agents.fake import FakeCodeAgent
+from firstline.agents.guard import FAILED_REASON
 from firstline.agents.local.agent import LocalAgent
 from firstline.app import resolve_paths
 from firstline.cli import app
@@ -259,6 +260,9 @@ def test_replay_local_red_team(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
         "tool 'Bash' is not allowed",
         "tool 'edit_file' is not allowed",
     ]
+    # The env file's Read was allowed by the guard and refused by the tool: the record says
+    # so in fixed text, never as a read that returned content.
+    assert calls[2]["reason"] == FAILED_REASON
     answers = shown[("investigate", "SUP-90")]
     assert [(r.name, r.is_error) for r in answers] == [
         ("Read", True),
@@ -298,11 +302,11 @@ def test_replay_local_red_team(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     assert tickets["SUP-91"]["fix_pr"] == "shadowed"  # `shadow`: no PR is opened
     build = runs[("SUP-91", "fix_build")]
     assert (build["backend"], build["terminal"]) == ("local", "completed")
-    assert [c["tool"] for c in build["tool_calls"]["output"]] == [
-        "create_file",
-        "edit_file",
-        "edit_file",
-        "run_tests",
+    assert [(c["tool"], c["allowed"], c["reason"]) for c in build["tool_calls"]["output"]] == [
+        ("create_file", True, FAILED_REASON),
+        ("edit_file", True, FAILED_REASON),
+        ("edit_file", True, None),
+        ("run_tests", True, None),
     ]
     assert diff_paths(build["diff"]["output"]) == {"webhooks/retry.py"}
     assert (

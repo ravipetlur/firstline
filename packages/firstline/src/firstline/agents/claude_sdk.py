@@ -713,8 +713,8 @@ class _Hooks:
             return WITHHELD_MARKER
         use_id = _use_id(tool_use_id, data)
 
-        def post(raw: str) -> str:
-            return self._guard.post(tool_name, raw, self._redactor, use_id)
+        def post(raw: str, failed: bool = False) -> str:
+            return self._guard.post(tool_name, raw, self._redactor, use_id, failed=failed)
 
         if tool_name == "Read":
             return _rewrite_read(response, post)
@@ -834,13 +834,15 @@ def _glob_files(names: list[str]) -> dict[str, object]:
     return {"filenames": names, "durationMs": 0, "numFiles": len(names), "truncated": False}
 
 
-def _rewrite_mcp(response: object, post: Callable[[str], str]) -> object:
+def _rewrite_mcp(response: object, post: Callable[[str, bool], str]) -> object:
     text = _mcp_text(response)
-    out = post(text if text is not None else NON_TEXT_NOTICE)
+    mapping = _mapping(response)
+    # An error result is the tool's refusal: audited as failed, never as content returned.
+    failed = mapping is not None and mapping.get("isError") is True
+    out = post(text if text is not None else NON_TEXT_NOTICE, failed)
     if isinstance(response, str):
         return out
     blocks = [{"type": "text", "text": out}]
-    mapping = _mapping(response)
     if mapping is not None:
         result: dict[str, object] = {"content": blocks}
         if isinstance(mapping.get("isError"), bool):

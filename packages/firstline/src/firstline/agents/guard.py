@@ -70,7 +70,10 @@ redaction detector matches across a line break, so a secret is never cut into an
 undetectable prefix; a single over-long line is dropped whole), redacts it, cuts again if
 the placeholders made it longer than the cap, and appends TRUNCATED_MARKER when anything was
 cut. If redaction fails, or no allowed call is waiting for this result, it returns
-WITHHELD_MARKER instead.
+WITHHELD_MARKER instead. A caller whose tool refused or failed passes `failed=True`: the
+model still gets the tool's message, and the record keeps the fixed FAILED_REASON (still
+`allowed`, since the guard allowed it), so the audit never reads as a call that returned
+content.
 
 Audit: `records` holds one ToolCallRecord per `pre` call (and one per unmatched `post`).
 `arg_shape` keeps the argument keys and, as values: for path fields, the path relative to the
@@ -145,6 +148,9 @@ MAX_PATH_CHARS = 4096
 TRUNCATED_MARKER = "\n[truncated]"
 WITHHELD_MARKER = "[tool output withheld]"
 DEFAULT_PATH_SHAPE = "<default: snapshot root>"
+# The reason recorded for an allowed call whose tool refused (`ToolError`) or failed. Fixed
+# text: the tool's own message reaches the model, never the record.
+FAILED_REASON = "tool refused or failed"
 
 _BAD_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
 _EXPANDING_CHARS = ("~", "$", "`")
@@ -490,8 +496,16 @@ class ToolGuard:
         return index
 
     def post(
-        self, tool: str, output: str, redactor: Redactor, tool_use_id: str | None = None
+        self,
+        tool: str,
+        output: str,
+        redactor: Redactor,
+        tool_use_id: str | None = None,
+        *,
+        failed: bool = False,
     ) -> str:
+        """`failed`: the tool refused or failed, and `output` is its message. The model still
+        gets it (capped and redacted); the record keeps FAILED_REASON, never the message."""
         index = self._waiting_call(tool, tool_use_id)
         if index is None:
             self.records.append(
@@ -504,12 +518,13 @@ class ToolGuard:
                 )
             )
             return WITHHELD_MARKER
-        reason = self.records[index].reason
+        reason = FAILED_REASON if failed else self.records[index].reason
         try:
             text = self._cap_and_redact(output, redactor)
         except Exception as exc:  # RedactionError or anything else: never pass raw output
             text = WITHHELD_MARKER
-            reason = f"output withheld ({type(exc).__name__})"
+            withheld = f"output withheld ({type(exc).__name__})"
+            reason = f"{reason}; {withheld}" if reason else withheld
         self.records[index] = self.records[index].model_copy(
             update={"result_chars": len(output), "reason": reason}
         )
