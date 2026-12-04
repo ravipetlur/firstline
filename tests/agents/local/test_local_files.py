@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import itertools
 import os
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -20,10 +22,18 @@ from firstline.ports.agent import ToolError
 from firstline.safety.textfile import split_lines
 
 MAX = 100_000
+TIME_NOTE = "[search stopped at the time limit; results are partial]"
+SIZE_NOTE = "[stopped at the size limit; results are partial]"
 
 
 def tools(root: Path, **kw: object) -> FileTools:
     return FileTools(root, max_chars=MAX, **kw)  # type: ignore[arg-type]
+
+
+def ticking() -> Callable[[], float]:
+    """A clock that moves one second on every call."""
+    ticks = itertools.count()
+    return lambda: float(next(ticks))
 
 
 def put(root: Path, rel: str, text: str | bytes) -> Path:
@@ -90,6 +100,45 @@ def test_directory_and_missing_file(root: Path) -> None:
     os.mkfifo(fifo)
     with pytest.raises(ToolError):
         t.read({"file_path": "fifo"})
+
+
+def test_absolute_path_checked_as_written(root: Path, tmp_path: Path) -> None:
+    """A deny-listed directory name that is a symlink to an allowed directory is refused
+    when the path is written absolute, as when it is written relative. The root may be
+    spelled unresolved, as /var is for /private/var on macOS."""
+    put(root, "real/a.txt", "hello\n")
+    (root / "secrets").symlink_to("real")
+    (tmp_path / "alias").symlink_to(tmp_path)  # another spelling of the root's parent
+    unresolved = tmp_path / "alias" / "snap"
+    for t in (tools(root), tools(unresolved)):
+        with pytest.raises(ToolError):
+            t.read({"file_path": "secrets/a.txt"})
+        for spelled in (root, unresolved):
+            assert t.read({"file_path": f"{spelled}/real/a.txt"}) == "     1\thello"
+            assert t.read({"file_path": f"{spelled}/./real//a.txt"}) == "     1\thello"
+            assert t.grep({"pattern": "hello", "path": str(spelled)}) == "real/a.txt"
+            assert t.glob({"pattern": "*.txt", "path": f"{spelled}/real"}) == "real/a.txt"
+            denied = f"{spelled}/secrets"
+            for call, args in (
+                (t.read, {"file_path": f"{denied}/a.txt"}),
+                (t.grep, {"pattern": "hello", "path": denied}),
+                (t.grep, {"pattern": "hello", "path": f"{denied}/a.txt"}),
+                (t.glob, {"pattern": "*", "path": denied}),
+            ):
+                with pytest.raises(ToolError) as e:
+                    call(args)
+                assert str(e.value) == "path is outside the working tree or not allowed"
+            # ".." is refused in an absolute path as in a relative one.
+            with pytest.raises(ToolError):
+                t.read({"file_path": f"{spelled}/real/../real/a.txt"})
+
+
+def test_absolute_path_must_be_written_under_the_root(root: Path, tmp_path: Path) -> None:
+    """A path that reaches the tree only through a link outside it is refused."""
+    put(root, "real/a.txt", "hello\n")
+    (tmp_path / "side").symlink_to(root / "real")
+    with pytest.raises(ToolError):
+        tools(root).read({"file_path": str(tmp_path / "side" / "a.txt")})
 
 
 def test_denied_path_refused(root: Path) -> None:
@@ -405,14 +454,41 @@ def test_grep_deadline_partial(root: Path) -> None:
     calls = iter(range(1000))
 
     def clock() -> float:
-        # Call 0 sets the deadline; each file then makes two calls (its check and its line).
-        return 0.0 if next(calls) < 3 else 100.0
+        # Call 0 sets the deadline; each file then makes three calls (the walk's check at
+        # its entry, its own check and its line).
+        return 0.0 if next(calls) < 4 else 100.0
 
     out = tools(root, grep_deadline_s=10.0, clock=clock).grep({"pattern": "hit"})
     assert out.splitlines() == [
         "a.txt",
         "[search stopped at the time limit; results are partial]",
     ]
+
+
+def test_walk_stops_at_deadline_before_any_file(root: Path) -> None:
+    """A walk that yields no file before the deadline still stops at it, for Grep and Glob."""
+    deep = "/".join(f"d{i}" for i in range(30))
+    put(root, f"{deep}/needle.txt", "needle\n")
+    for i in range(30):
+        put(root, f"flat/f{i:02}.txt", "needle\n")
+    found = tools(root)
+    assert found.grep({"pattern": "needle", "path": "d0"}) == f"{deep}/needle.txt"
+    assert found.glob({"pattern": "*.txt", "path": "d0"}) == f"{deep}/needle.txt"
+    assert found.grep({"pattern": "needle", "glob": "*.py"}) == "No matches found."
+    t = tools(root, grep_deadline_s=5.0, clock=ticking())
+    assert t.grep({"pattern": "needle", "path": "d0"}) == TIME_NOTE
+    t = tools(root, grep_deadline_s=5.0, clock=ticking())
+    assert t.glob({"pattern": "*.txt", "path": "d0"}) == TIME_NOTE
+    t = tools(root, grep_deadline_s=5.0, clock=ticking())
+    assert t.grep({"pattern": "needle", "glob": "*.py"}) == TIME_NOTE
+
+
+def test_glob_partial_at_deadline(root: Path) -> None:
+    for name in "abcdef":
+        put(root, f"{name}.txt", "x\n")
+    # Call 0 sets the deadline; the walk checks the clock once per entry.
+    out = tools(root, grep_deadline_s=3.0, clock=ticking()).glob({"pattern": "*.txt"})
+    assert out.splitlines() == ["a.txt", "b.txt", TIME_NOTE]
 
 
 def test_grep_never_follows_symlinks(root: Path, tmp_path: Path) -> None:
@@ -429,6 +505,39 @@ def test_grep_long_match_line_cut(root: Path) -> None:
     put(root, "a.txt", "needle" + "z" * 5000 + "\n")
     out = tools(root).grep({"pattern": "needle", "output_mode": "content"})
     assert out.endswith("…[line cut]") and len(out) < LINE_MAX_CHARS + 100
+
+
+def test_grep_one_match_line_longer_than_the_budget_is_cut_to_fit(root: Path) -> None:
+    put(root, "a.txt", "needle" + "z" * 5000 + "\n")
+    out = FileTools(root, max_chars=1000).grep({"pattern": "needle", "output_mode": "content"})
+    first, note = out.splitlines()
+    assert first.startswith("a.txt:1:needlezzz") and first.endswith("…[line cut]")
+    assert note == SIZE_NOTE
+    assert len(out) <= 1000
+
+
+def test_grep_context_cut_before_its_match_shows_the_match(root: Path) -> None:
+    """Long context lines that fill the budget before the match line give way to it."""
+    text = "".join(("needle" if n == 15 else "c") + "x" * 1990 + "\n" for n in range(1, 31))
+    put(root, "a.txt", text)
+    t = FileTools(root, max_chars=10_000)
+    out = t.grep({"pattern": "needle", "output_mode": "content", "context": 10})
+    assert out.splitlines() == [f"a.txt:15:needle{'x' * 1990}", SIZE_NOTE]
+
+
+def test_grep_cut_group_ends_at_its_last_match_line(root: Path) -> None:
+    """A group cut by the budget drops the lines after its last match line that fits."""
+    text = "".join(f"{'needle' if n in (20, 22) else 'c'}{n:02}{'x' * 92}\n" for n in range(1, 41))
+    put(root, "a.txt", text)
+    lines = split_lines(text)
+    # Rows are 9 + 100 characters: lines 10 to 24 fit in 1800 less the note room, 25 does not.
+    out = FileTools(root, max_chars=1800).grep(
+        {"pattern": "needle", "output_mode": "content", "context": 10}
+    )
+    mark = {20: ":", 22: ":"}
+    assert out.splitlines() == [
+        f"a.txt{mark.get(n, '-')}{n}{mark.get(n, '-')}{lines[n - 1]}" for n in range(10, 23)
+    ] + [SIZE_NOTE]
 
 
 def test_grep_control_chars_in_names_are_escaped(root: Path) -> None:
@@ -464,6 +573,18 @@ def test_glob_cap_and_order(root: Path) -> None:
     lines = tools(root).glob({"pattern": "*.txt"}).splitlines()
     assert lines[:-1] == [f"d/f{i:04}.txt" for i in range(GLOB_MAX)]
     assert lines[-1] == "[7 more not shown]"
+
+
+def test_glob_output_respects_max_chars(root: Path) -> None:
+    names = [f"d/{'n' * 60}{i:02}.txt" for i in range(50)]
+    for name in names:
+        put(root, name, "x\n")
+    out = FileTools(root, max_chars=1000).glob({"pattern": "*.txt"})
+    lines = out.splitlines()
+    shown = len(lines) - 1
+    assert len(out) <= 1000 and 0 < shown < 50
+    assert lines[:-1] == names[:shown]
+    assert lines[-1] == f"[{50 - shown} more not shown]"
 
 
 def test_grep_output_respects_max_chars(root: Path) -> None:

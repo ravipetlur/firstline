@@ -6,9 +6,12 @@ itself:
 
 - A path is resolved with symlinks followed and must stay under the resolved root, so a
   symlink never leads out. Paths on the code reader's secret deny list are refused, as the
-  path given and as it resolves; an absolute path is checked only as it resolves. Only
-  regular files are read, opened without following a final symlink.
-- Directory walks (Grep, Glob) use `os.scandir` and never follow a symlink.
+  path is written and as it resolves. An absolute path's written form is what follows its
+  shortest prefix that is the root directory, which may spell the root unresolved (/var
+  for /private/var on macOS); an absolute path with no such prefix is refused. Only regular
+  files are read, opened without following a final symlink.
+- Directory walks (Grep, Glob) use `os.scandir` and never follow a symlink. They stop at the
+  deadline with a note.
 - A key outside the tool's arguments is refused. A null is an absent argument; a wrongly
   typed number is the default and an out-of-range one is clamped; other wrong values raise
   `ToolError`.
@@ -72,6 +75,7 @@ READ_MAX_BYTES = 20_000_000
 
 _LINE_CUT = "…[line cut]"
 _NOTE_ROOM = 120  # characters kept free for a closing note
+_TIME_NOTE = "[search stopped at the time limit; results are partial]"
 _OUTPUT_MODES = ("files_with_matches", "content", "count")
 # Arguments of the SDK's built-ins: the only names an error may repeat.
 _KNOWN_ARGS = frozenset(
@@ -208,6 +212,44 @@ def _cut(line: str) -> str:
     return line if len(line) <= LINE_MAX_CHARS else line[:LINE_MAX_CHARS] + _LINE_CUT
 
 
+# One Grep output line: its head ("path:n:" for a match line, "path-n-" for a context line),
+# its text, and whether it is a match line.
+type _Row = tuple[str, str, bool]
+
+
+def _fit(group: list[_Row], room: int) -> tuple[list[str], bool]:
+    """The lines of one Grep group that fit in `room` characters, line breaks included, and
+    whether the group was cut.
+
+    A cut group ends at its last match line that fits, so context never shows without its
+    match. When no match line fits after the context before it, the group is its first
+    match line alone, cut to fit if need be, or nothing when not even its head fits.
+    """
+    lines = [head + text for head, text, _match in group]
+    count = 0
+    used = 0
+    for line in lines:
+        if used + len(line) + 1 > room:
+            break
+        used += len(line) + 1
+        count += 1
+    if count == len(lines):
+        return lines, False
+    matches = [index for index, (_head, _text, match) in enumerate(group) if match]
+    shown = [index for index in matches if index < count]
+    if shown:
+        return lines[: shown[-1] + 1], True
+    if not matches:
+        return [], True
+    head, line = group[matches[0]][0], lines[matches[0]]
+    if len(line) + 1 <= room:
+        return [line], True
+    width = room - 1 - len(_LINE_CUT)
+    if width < len(head):
+        return [], True
+    return [line[:width] + _LINE_CUT], True
+
+
 def _open_regular(path: str) -> int | None:
     """A read-only descriptor for a regular file, never through a final symlink, else None."""
     try:
@@ -234,7 +276,8 @@ def _read_bytes(path: str, limit: int) -> bytes | None:
 
 
 class FileTools:
-    """Read, Grep and Glob over one tree. `max_chars` bounds every answer."""
+    """Read, Grep and Glob over one tree. `max_chars` bounds every answer, and
+    `grep_deadline_s` (on `clock`) the time of each Grep and each Glob."""
 
     def __init__(
         self,
@@ -246,7 +289,7 @@ class FileTools:
     ) -> None:
         self._root = root.resolve()
         self._max_chars = max_chars
-        self._grep_deadline_s = grep_deadline_s
+        self._deadline_s = grep_deadline_s
         self._clock = clock
 
     # --- paths -----------------------------------------------------------------------------
@@ -254,15 +297,14 @@ class FileTools:
     def _resolve(self, given: str) -> tuple[Path, str]:
         """The resolved path and its root-relative form ("" for the root itself).
 
-        Refuses a path that resolves outside the root, or whose given (relative) or resolved
-        form names a deny-listed segment. An absolute path's given form is not checked: it is
-        resolved first, so a symlinked directory in it is seen only as its target.
+        Refuses a path that resolves outside the root, or whose written or resolved form
+        names a deny-listed segment. A relative path and an absolute one alike are checked as
+        written, so a symlinked directory in either is checked by its own name and by its
+        target's.
         """
         try:
-            candidate = Path(given)
-            if candidate.is_absolute():
-                lexical = candidate.resolve().relative_to(self._root).as_posix()
-                rel_given = lexical
+            if Path(given).is_absolute():
+                rel_given = self._written(given)
             else:
                 rel_given = normalize_path(given)
             resolved = (self._root / rel_given).resolve()
@@ -270,10 +312,30 @@ class FileTools:
         except (OSError, ValueError, RuntimeError, PathNotAllowedError):
             raise ToolError(_NOT_ALLOWED) from None
         rel = "" if rel == "." else rel
-        rel_given = "" if rel_given == "." else rel_given
         if (rel_given and is_denied(rel_given)) or (rel and is_denied(rel)):
             raise ToolError(_NOT_ALLOWED)
         return resolved, rel
+
+    def _written(self, given: str) -> str:
+        """An absolute path's written form relative to the root ("" for the root itself).
+
+        The root is the shortest prefix of the path that is the root directory, so it may be
+        spelled unresolved (/var for /private/var on macOS). The rest is normalized as a
+        relative path is. Raises `PathNotAllowedError` when no prefix is the root.
+        """
+        parts = [part for part in given.split("/") if part not in ("", ".")]
+        root = os.stat(self._root)
+        for index in range(len(parts) + 1):
+            try:
+                prefix = os.stat("/" + "/".join(parts[:index]))
+            except (OSError, ValueError):
+                break
+            if os.path.samestat(prefix, root):
+                rest = "/".join(parts[index:])
+                return normalize_path(rest) if rest else ""
+            if not stat.S_ISDIR(prefix.st_mode):
+                break
+        raise PathNotAllowedError("path is not under the root")
 
     def _file(self, given: str) -> tuple[Path, str]:
         path, rel = self._resolve(given)
@@ -291,10 +353,11 @@ class FileTools:
             raise ToolError("path not found")
         return path, rel
 
-    def _walk(self, base: Path, base_rel: str) -> Iterator[tuple[str, str, int]]:
+    def _walk(self, base: Path, base_rel: str, deadline: float) -> Iterator[tuple[str, str, int]]:
         """Regular files under `base` as (absolute path, root-relative path, size), by name.
 
-        Symlinks are neither followed nor listed; deny-listed names are skipped.
+        Symlinks are neither followed nor listed; deny-listed names are skipped. Raises
+        `TimeoutError` once the deadline passes, checked at every entry.
         """
         stack: list[tuple[str, str]] = [(str(base), base_rel)]
         while stack:
@@ -306,6 +369,8 @@ class FileTools:
                 continue
             subdirs: list[tuple[str, str]] = []
             for entry in entries:
+                if self._clock() >= deadline:
+                    raise TimeoutError
                 rel = f"{rel_dir}/{entry.name}" if rel_dir else entry.name
                 try:
                     if entry.is_symlink() or is_denied(entry.name):
@@ -389,62 +454,55 @@ class FileTools:
             raise ToolError("pattern is not a valid regular expression") from None
         base, base_rel = self._base(args)
 
-        deadline = self._clock() + self._grep_deadline_s
-        files = self._grep_candidates(base, base_rel, glob)
+        deadline = self._clock() + self._deadline_s
+        files = self._grep_candidates(base, base_rel, glob, deadline)
         groups: list[list[str]] = []
         stopped = ""
         matched = 0
         used = 0
         budget = self._max_chars - _NOTE_ROOM
-        for abs_path, rel, size in files:
-            left = deadline - self._clock()
-            if left <= 0:
-                stopped = "time"
-                break
-            if size > GREP_MAX_FILE_BYTES:
-                continue
-            data = _read_bytes(abs_path, GREP_MAX_FILE_BYTES)
-            if data is None or len(data) > GREP_MAX_FILE_BYTES or is_binary(data):
-                continue
-            lines = split_lines(decode(data))
-            try:
+        try:
+            for abs_path, rel, size in files:
+                if self._clock() >= deadline:
+                    raise TimeoutError
+                if size > GREP_MAX_FILE_BYTES:
+                    continue
+                data = _read_bytes(abs_path, GREP_MAX_FILE_BYTES)
+                if data is None or len(data) > GREP_MAX_FILE_BYTES or is_binary(data):
+                    continue
+                lines = split_lines(decode(data))
                 hits = self._matching_lines(pattern, lines, deadline, head - matched + 1, mode)
-            except TimeoutError:
-                stopped = "time"
-                break
-            if not hits:
-                continue
-            more = len(hits) > head - matched if mode == "content" else matched >= head
-            if more:
-                stopped = "head"
-                hits = hits[: head - matched]
                 if not hits:
-                    break
-            shown = _shown(rel)
-            if mode == "content":
-                new = self._render_groups(shown, lines, hits, context)
-                matched += len(hits)
-            elif mode == "count":
-                new = [[f"{shown}:{len(hits)}"]]
-                matched += 1
-            else:
-                new = [[shown]]
-                matched += 1
-            for group in new:
-                kept: list[str] = []
-                for line in group:  # fill the budget line by line, never drop a file whole
-                    if used + len(line) + 1 > budget:
+                    continue
+                more = len(hits) > head - matched if mode == "content" else matched >= head
+                if more:
+                    stopped = "head"
+                    hits = hits[: head - matched]
+                    if not hits:
+                        break
+                shown = _shown(rel)
+                new: list[list[_Row]]
+                if mode == "content":
+                    new = self._render_groups(shown, lines, hits, context)
+                    matched += len(hits)
+                elif mode == "count":
+                    new = [[("", f"{shown}:{len(hits)}", False)]]
+                    matched += 1
+                else:
+                    new = [[("", shown, False)]]
+                    matched += 1
+                for group in new:  # fill the budget line by line, never drop a file whole
+                    kept, cut = _fit(group, budget - used)
+                    if kept:
+                        groups.append(kept)
+                        used += sum(len(line) + 1 for line in kept) + 3
+                    if cut:
                         stopped = "size"
                         break
-                    kept.append(line)
-                    used += len(line) + 1
-                if kept:
-                    groups.append(kept)
-                    used += 3
-                if stopped == "size":
+                if stopped == "size" or more:
                     break
-            if stopped == "size" or more:
-                break
+        except TimeoutError:
+            stopped = "time"
         if not groups and not stopped:
             return "No matches found."
         out: list[str] = []
@@ -455,13 +513,13 @@ class FileTools:
         if stopped == "head":
             out.append(f"[stopped at head_limit={head}]")
         elif stopped == "time":
-            out.append("[search stopped at the time limit; results are partial]")
+            out.append(_TIME_NOTE)
         elif stopped == "size":
             out.append("[stopped at the size limit; results are partial]")
         return "\n".join(out) if out else "No matches found."
 
     def _grep_candidates(
-        self, base: Path, base_rel: str, glob: str | None
+        self, base: Path, base_rel: str, glob: str | None, deadline: float
     ) -> Iterator[tuple[str, str, int]]:
         if not base.is_dir():
             if not base_rel:
@@ -477,7 +535,7 @@ class FileTools:
                     return
             return
         prefix = f"{base_rel}/" if base_rel else ""
-        for abs_path, rel, size in self._walk(base, base_rel):
+        for abs_path, rel, size in self._walk(base, base_rel, deadline):
             if glob is None or glob_match(glob, rel[len(prefix) :]):
                 yield abs_path, rel, size
 
@@ -509,7 +567,7 @@ class FileTools:
     @staticmethod
     def _render_groups(
         shown: str, lines: list[str], hits: list[int], context: int
-    ) -> list[list[str]]:
+    ) -> list[list[_Row]]:
         hit_set = set(hits)
         windows: list[list[int]] = []
         for number in hits:
@@ -518,14 +576,12 @@ class FileTools:
                 windows[-1][1] = max(windows[-1][1], end)
             else:
                 windows.append([start, end])
-        return [
-            [
-                f"{shown}{':' if n in hit_set else '-'}{n}{':' if n in hit_set else '-'}"
-                f"{_cut(lines[n - 1])}"
-                for n in range(start, end + 1)
-            ]
-            for start, end in windows
-        ]
+
+        def row(n: int) -> _Row:
+            mark = ":" if n in hit_set else "-"
+            return f"{shown}{mark}{n}{mark}", _cut(lines[n - 1]), n in hit_set
+
+        return [[row(n) for n in range(start, end + 1)] for start, end in windows]
 
     # --- Glob ------------------------------------------------------------------------------
 
@@ -540,15 +596,30 @@ class FileTools:
         base, base_rel = self._base(args)
         if not base.is_dir():
             raise ToolError("path is not a directory")
+        deadline = self._clock() + self._deadline_s
         prefix = f"{base_rel}/" if base_rel else ""
-        found = sorted(
-            rel
-            for _abs, rel, _size in self._walk(base, base_rel)
-            if glob_match(pattern, rel[len(prefix) :])
-        )
-        if not found:
+        found: list[str] = []
+        timed_out = False
+        try:
+            for _abs, rel, _size in self._walk(base, base_rel, deadline):
+                if glob_match(pattern, rel[len(prefix) :]):
+                    found.append(rel)
+        except TimeoutError:
+            timed_out = True
+        if not found and not timed_out:
             return "No files found."
-        out = [_shown(rel) for rel in found[:GLOB_MAX]]
-        if len(found) > GLOB_MAX:
-            out.append(f"[{len(found) - GLOB_MAX} more not shown]")
+        found.sort()
+        out: list[str] = []
+        used = 0
+        budget = self._max_chars - _NOTE_ROOM
+        for rel in found[:GLOB_MAX]:
+            line = _shown(rel)
+            if used + len(line) + 1 > budget:
+                break
+            out.append(line)
+            used += len(line) + 1
+        if len(found) > len(out):
+            out.append(f"[{len(found) - len(out)} more not shown]")
+        if timed_out:
+            out.append(_TIME_NOTE)
         return "\n".join(out)
