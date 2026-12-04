@@ -31,10 +31,12 @@ Tool calling (`converse`) is `models.generate_content` with `config` (a dict the
 
 `contents`: a `UserTurn` is a user content with one text part. An `AssistantTurn` goes back as the
 candidate's `types.Content` object exactly as received (thought signatures on the parts included;
-`AssistantTurn.state`); a turn made elsewhere is rebuilt from its text and calls. A
-`ToolResultsTurn` is one user content: a `function_response` part per result in call order
-(`name`, `response={"output": text}`, or `{"error": text}` for an error result; `id` only when the
-call part carried one), then the note as a text part.
+`AssistantTurn.state`); a turn made elsewhere is rebuilt from its text and calls. A model turn
+with no parts is left out (the API rejects an empty content). A `ToolResultsTurn` is one user
+content: a `function_response` part per result in call order (`name`, `response={"output":
+text}`, or `{"error": text}` for an error result; `id` only when the call part carried one), then
+the note as a text part. A user content that would follow another (after a left-out model turn)
+is merged into it, as roles must alternate.
 
 Response: the first candidate's `content.parts`. A part with `function_call` is a call (`name`,
 `args`); a call without an `id` is named `call-<turn>-<n>`, where `<turn>` counts the assistant
@@ -59,7 +61,7 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Sequence
-from typing import Any, Literal, cast
+from typing import Any, Literal
 
 from google import genai
 from google.genai import errors, types
@@ -74,6 +76,7 @@ from firstline.llm.converse import (
     Turn,
     UserTurn,
 )
+from firstline.llm.providers._shared import CUT_OFF, REFUSED
 from firstline.llm.types import (
     LLMOutputInvalid,
     LLMRefusal,
@@ -91,8 +94,6 @@ _BLOCKED = {"SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "IMAGE_SAFETY"}
 # `xhigh` and `max` map to the highest level Gemini accepts.
 _LEVELS = {"low": "LOW", "medium": "MEDIUM", "high": "HIGH", "xhigh": "HIGH", "max": "HIGH"}
 _Stop = Literal["tool_use", "end_turn", "max_tokens", "other"]
-_CUT_OFF = "the call was cut off at the output token limit"
-_REFUSED = "the model refused the request"
 
 
 def _name(value: Any) -> str:
@@ -189,8 +190,9 @@ def _declaration(spec: ToolSpec) -> types.FunctionDeclaration:
     if spec.strict:
         schema = _inline_refs(schema, dict(schema.get("$defs") or {}))
         _close(schema)
-    # A typed object, so the SDK writes the wire name `parametersJsonSchema` and leaves the
-    # schema's own keys (property names included) untouched.
+    # A typed object, so the SDK sends it as `parameters_json_schema` (snake_case on the wire,
+    # which the API accepts) and leaves the schema's own keys (property names included) as they
+    # are.
     return types.FunctionDeclaration(
         name=spec.name, description=spec.description, parameters_json_schema=schema
     )
@@ -202,17 +204,17 @@ def _call_ids(content: types.Content) -> set[str]:
     }
 
 
-def _add_user(out: list[Any], content: dict[str, Any]) -> None:
+def _add_user(out: list[dict[str, Any] | types.Content], content: dict[str, Any]) -> None:
     """Append a user content, merging into a user content just before it (roles alternate)."""
-    last: Any = out[-1] if out else None
-    if isinstance(last, dict) and cast("dict[str, Any]", last).get("role") == "user":
-        cast("list[Any]", cast("dict[str, Any]", last)["parts"]).extend(content["parts"])
+    last = out[-1] if out else None
+    if isinstance(last, dict) and last["role"] == "user":
+        last["parts"].extend(content["parts"])
     else:
         out.append(content)
 
 
-def _contents_for(turns: Sequence[Turn]) -> list[Any]:
-    out: list[Any] = []
+def _contents_for(turns: Sequence[Turn]) -> list[dict[str, Any] | types.Content]:
+    out: list[dict[str, Any] | types.Content] = []
     native: set[str] = set()  # call ids the vendor made (the rest are ours: never sent back)
     for turn in turns:
         if isinstance(turn, UserTurn):
@@ -258,7 +260,7 @@ def _tool_calls(parts: Sequence[types.Part], turn_index: int, cut: bool) -> tupl
         call_id = fc.id or f"call-{turn_index}-{len(calls)}"
         name = fc.name or ""
         if cut and i == len(parts) - 1:
-            calls.append(ToolCall(call_id, name, None, error=_CUT_OFF))
+            calls.append(ToolCall(call_id, name, None, error=CUT_OFF))
         else:
             calls.append(ToolCall(call_id, name, dict(fc.args or {})))
     return tuple(calls)
@@ -381,7 +383,7 @@ class GeminiProvider:
         finish = _name(candidate.finish_reason) if candidate else ""
         blocked = (feedback is not None and feedback.block_reason is not None) or finish in _BLOCKED
         if blocked:
-            raise LLMRefusal(_REFUSED, usage=raw, model_usage=usage if raw else ())
+            raise LLMRefusal(REFUSED, usage=raw, model_usage=usage if raw else ())
 
         content = candidate.content if candidate else None
         parts = list(content.parts or ()) if content else []

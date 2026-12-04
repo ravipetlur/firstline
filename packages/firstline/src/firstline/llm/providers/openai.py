@@ -72,7 +72,6 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, cast
 
-import httpx2
 import openai
 from openai.lib._pydantic import (
     _ensure_strict_json_schema,  # pyright: ignore[reportPrivateUsage]
@@ -89,6 +88,13 @@ from firstline.llm.converse import (
     ToolSpec,
     Turn,
     UserTurn,
+)
+from firstline.llm.providers._shared import (
+    CUT_OFF,
+    NOT_OBJECT,
+    REFUSED,
+    connection_error,
+    status_error,
 )
 from firstline.llm.types import (
     LLMOutputInvalid,
@@ -110,8 +116,10 @@ _RETRYABLE = (
     openai.APIConnectionError,  # includes APITimeoutError
 )
 _Stop = Literal["tool_use", "end_turn", "max_tokens", "other"]
-# A compat server that rejects one of these fields loses it for good (see `_post`). `include` is
-# first: its error text can quote `reasoning.encrypted_content`.
+# A compat server that rejects one of these fields loses it for good (see `_post`). The first
+# that matches wins, so a message that rejects `include` and also quotes its value
+# `reasoning.encrypted_content` drops `include`. A message that quotes only that value beside a
+# rejection phrase drops `reasoning` (a dotted name counts as its first part).
 _DROPPABLE = ("include", "store", "reasoning")
 _NOT_KEPT = re.compile(r"persist|stored", re.I)  # the stateless-mode complaint, not a rejection
 _PHRASE = (
@@ -188,9 +196,6 @@ _UNSUPPORTED = (
     "minItems",
     "maxItems",
 )
-_CUT_OFF = "the call was cut off at the output token limit"
-_NOT_OBJECT = "the call's arguments are not a JSON object"
-_REFUSED = "the model refused the request"
 
 
 def _usage(raw: Any) -> Usage | None:
@@ -345,9 +350,9 @@ def _tool_calls(output: Sequence[Any], cut: bool) -> tuple[ToolCall, ...]:
         except (ValueError, TypeError):  # TypeError: `"arguments": null`
             args = None
         if cut and i == len(output) - 1:
-            calls.append(ToolCall(item.call_id, item.name, None, error=_CUT_OFF))
+            calls.append(ToolCall(item.call_id, item.name, None, error=CUT_OFF))
         elif not isinstance(args, dict):
-            calls.append(ToolCall(item.call_id, item.name, None, error=_NOT_OBJECT))
+            calls.append(ToolCall(item.call_id, item.name, None, error=NOT_OBJECT))
         else:
             calls.append(ToolCall(item.call_id, item.name, dict(args)))  # pyright: ignore[reportUnknownArgumentType]
     return tuple(calls)
@@ -469,22 +474,18 @@ class OpenAIProvider:
         try:
             response = self._post(kwargs, timeout=req.timeout_s)
         except openai.APIConnectionError as exc:  # includes APITimeoutError
-            # A connection that was never made (refused, or the connect timed out) sent nothing.
-            unsent = isinstance(exc.__cause__, httpx2.ConnectError | httpx2.ConnectTimeout)
-            raise LLMRetryable(type(exc).__name__, maybe_billed=not unsent) from None
+            raise connection_error(exc) from None
         except openai.APIStatusError as exc:
-            status = exc.status_code
-            if status == 429 or status >= 500:
-                raise LLMRetryable(type(exc).__name__, maybe_billed=False) from None
-            if status >= 400:
-                raise LLMRejected(status) from None
-            raise
+            mapped = status_error(exc, exc.status_code)
+            if mapped is None:
+                raise
+            raise mapped from None
 
         raw = _usage(response.usage)
         usage = (ModelUsage(req.model, raw or Usage(input_tokens=0, output_tokens=0)),)
         if _refusal_text(response) is not None:
             raise LLMRefusal(
-                _REFUSED, usage=usage[0].usage if raw else None, model_usage=usage if raw else ()
+                REFUSED, usage=usage[0].usage if raw else None, model_usage=usage if raw else ()
             )
 
         output: list[Any] = list(response.output)
