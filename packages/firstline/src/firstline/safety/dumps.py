@@ -101,7 +101,7 @@ _HEX_SEP = regex.compile(r"[ \t]{1,2}|[ \t]?,[ \t]?|:")
 _COLON_SEP = regex.compile(r"[ \t]?:[ \t]?")
 _HEX_ONLY = regex.compile(r"[0-9A-Fa-f-]++")
 _HEX_LETTER = regex.compile(r"[A-Fa-f]")
-_HEX_WORD = regex.compile(r"[ \t]*+[0-9A-Fa-f]{8}+[ \t]*+")
+_HEX_WORD = regex.compile(r"[ \t]*+[0-9A-Fa-f]{8}[ \t]*+")
 # An `xxd` (`00000000: 8950`), `hexdump -C` (`00000000  89 50`) or `od` offset.
 _OFFSET = regex.compile(
     r"[ \t]*+(?:0[xX])?+[0-9A-Fa-f]{4,16}+(?::[ \t]?|[ \t]{1,2})(?=[0-9A-Fa-f])"
