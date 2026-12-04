@@ -398,6 +398,9 @@ Known limits of the local backend:
   `error`.
 - It has no OS sandbox. Confinement is the guard plus each tool's own checks.
 - Grep is slower than ripgrep, and a very large snapshot gets partial results at the deadline.
+- While a provider is down, agent jobs retry every 5 minutes and each retry holds the worker
+  for up to about 90 s. Investigations and spec drafts give up after about an hour; approved
+  builds keep waiting. Each retry logs a warning.
 
 ## Development
 

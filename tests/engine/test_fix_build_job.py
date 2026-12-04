@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import random
 import re
 import sqlite3
@@ -37,6 +38,7 @@ from firstline.config import BudgetConfig, FixConfig
 from firstline.connectors.base import PermanentError, RetryableError
 from firstline.connectors.container_fake import FakeTestRunner
 from firstline.engine import fix_build_job
+from firstline.engine.agent_spend import PROVIDER_DEFERRAL_LIMIT, PROVIDER_DEFERRED
 from firstline.engine.fix_build_job import (
     BUILD_STAGE,
     LANE,
@@ -1304,6 +1306,34 @@ def test_build_passes_max_spend_usd() -> None:
     env.run_build()
     [req] = env.build_agent.build_requests
     assert (req.limits.max_spend_usd, req.limits.max_budget_usd) == (D("5"), D("4.0"))
+
+
+def test_build_provider_deferrals_never_use_attempts(caplog: pytest.LogCaptureFixture) -> None:
+    """An approved build keeps waiting out a provider outage, past the limit the other agent
+    stages stop at, without using an attempt; each deferral logs one fixed warning."""
+    result = build_result(started=False, retryable=True, terminal="error", spend=[])
+    env = BuildEnv(builds={KEY: ScriptedBuild(edits=[], test_runs=0, result=result)})
+    rounds = PROVIDER_DEFERRAL_LIMIT + 3
+    with caplog.at_level(logging.WARNING):
+        for _ in range(rounds):
+            exc = env.work("fix_build")
+            assert isinstance(exc, RetryableError) and exc.retry_at is not None
+            row = env.job_row("fix_build")
+            assert (row["state"], row["attempts"]) == ("queued", 0)
+            env.clock.now = exc.retry_at
+    runs = env.lane_runs("fix_build")
+    assert [(s, o.get("reason")) for _, s, o in runs] == [("skipped", PROVIDER_DEFERRED)] * rounds
+    warnings = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "firstline.engine.agent_spend" and r.levelno == logging.WARNING
+    ]
+    assert (
+        warnings
+        == [f"fix_build job for case {KEY}: agent provider unavailable; deferred 5 minutes"]
+        * rounds
+    )
+    assert env.spec().status is FixStatus.APPROVED
 
 
 def test_build_retryable_not_started_releases_and_retries() -> None:

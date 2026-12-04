@@ -77,6 +77,26 @@ class FakeClock:
         self.now += timedelta(seconds=seconds)
 
 
+def seed_runs(
+    conn: sqlite3.Connection, job_id: int, lane: str, runs: Sequence[tuple[str, dict[str, Any]]]
+) -> None:
+    """Store finished runs (status, output) of a job, oldest first, as earlier runs left them."""
+    for status, output in runs:
+        conn.execute(
+            "INSERT INTO runs (run_id, job_id, lane, status, output_json, started_at, finished_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                f"seed{conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0]:04d}",
+                job_id,
+                lane,
+                status,
+                json.dumps(output),
+                iso(T0),
+                iso(T0),
+            ),
+        )
+
+
 class SeqRunStore(RunStore):
     """RunStore with sequential run ids, so these tests are deterministic.
 

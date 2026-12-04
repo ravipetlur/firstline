@@ -33,7 +33,9 @@ second investigation of the same revision).
    it was never launched, or never handed the prompt) releases the reservation and ends the
    run SKIPPED (`agent_not_started`, the agent's reason stored behind the scrub). With
    `retryable` too (the provider was unavailable) the job is deferred a few minutes instead,
-   no attempt used.
+   no attempt used, with a warning logged; after PROVIDER_DEFERRAL_LIMIT such deferrals in a
+   row (about an hour) it is no longer deferred and uses its attempts
+   (`agent_spend.provider_unavailable`).
 8. Otherwise settles the ledger (`agent_spend.settle_agent_run`), one rule for every
    terminal: pricing.toml applied to the SDK's per-model usage when it reported any; else the
    SDK's own total cost when it reported one; else (no usage report at all, or the agent
@@ -83,8 +85,10 @@ from firstline.connectors.base import (
     RetryableError,
 )
 from firstline.engine.agent_spend import (
-    NOT_STARTED_RETRY,
+    PROVIDER_DEFERRED,
+    PROVIDER_UNAVAILABLE,
     SDK_BUDGET_SHARE,
+    provider_unavailable,
     release_quietly,
     settle_agent_run,
 )
@@ -128,8 +132,6 @@ TRIAGE_STAGE = "triage"
 TRIAGE_LANE = "triage"
 LEASE_SECONDS = 900
 PROMPT_TAG = "investigate@1"
-# The stored reason of a run deferred because the agent provider was unavailable.
-PROVIDER_DEFERRED = "deferred: agent_provider_unavailable"
 _LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 
 
@@ -473,14 +475,12 @@ class InvestigateJob:
                 self._ledger.release(rid)
                 if result.retryable:
                     # The provider was unavailable: nothing was billed, so try again later.
-                    # The job waits a few minutes (no attempt used) and tries again.
-                    out.update(reason="agent_provider_unavailable", terminal=result.terminal)
+                    # The job waits a few minutes (no attempt used) and tries again, up to
+                    # PROVIDER_DEFERRAL_LIMIT times in a row; then it uses its attempts.
+                    out.update(reason=PROVIDER_UNAVAILABLE, terminal=result.terminal)
                     out["agent"] = hooks.stored({"finding": None, "error": result.error}, redactor)
                     progress.spent = False
-                    raise RetryableError(
-                        "agent provider unavailable; retrying later",
-                        retry_at=self._clock() + NOT_STARTED_RETRY,
-                    )
+                    raise provider_unavailable(self._runs, job, run_id, LANE, self._clock())
                 out.update(reason="agent_not_started", terminal=result.terminal)
                 out["agent"] = hooks.stored({"finding": None, "error": result.error}, redactor)
                 return RunStatus.SKIPPED

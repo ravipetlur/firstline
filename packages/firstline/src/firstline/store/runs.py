@@ -49,6 +49,34 @@ class RunStore:
             (str(status), json.dumps(output, sort_keys=True), iso(self._clock()), run_id),
         )
 
+    def deferral_streak(
+        self, job: Job, lane: str, run_id: str, *, reason: str, gave_up: str
+    ) -> int:
+        """How many of `job`'s `lane` runs other than `run_id` were SKIPPED with the stored
+        `reason` since its last run that ended any other way. A FAILED run with the stored
+        reason `gave_up` (the job stopped waiting and used an attempt) neither counts nor ends
+        the streak."""
+        row = self._conn.execute(
+            "WITH earlier AS (SELECT rowid AS n, status, COALESCE(CASE WHEN"
+            " json_valid(output_json) THEN json_extract(output_json, '$.reason') END, '') AS why"
+            " FROM runs WHERE job_id=? AND lane=? AND run_id != ?)"
+            " SELECT COUNT(*) AS streak FROM earlier WHERE status=? AND why=?"
+            " AND n > COALESCE((SELECT MAX(n) FROM earlier"
+            " WHERE NOT ((status=? AND why=?) OR (status=? AND why=?))), 0)",
+            (
+                job.id,
+                lane,
+                run_id,
+                str(RunStatus.SKIPPED),
+                reason,
+                str(RunStatus.SKIPPED),
+                reason,
+                str(RunStatus.FAILED),
+                gave_up,
+            ),
+        ).fetchone()
+        return int(row["streak"])
+
     def latest_output(
         self,
         source: str,

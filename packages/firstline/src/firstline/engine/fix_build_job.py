@@ -35,7 +35,8 @@ the agent was called is never retried. `fix_pr` jobs (an approver's "Open draft 
    test container; `stop` is also set when the agent returns or raises. The SDK gets 0.8x the
    reservation. The spend is settled; `started=False` (nothing booked; also
    `retryable`, the provider being unavailable) is released, puts the spec back to `approved`
-   and defers the job a few minutes without using an attempt.
+   and defers the job a few minutes without using an attempt (a provider outage logs a
+   warning each time, and an approved build keeps waiting however long it lasts).
 8. A terminal other than `completed` fails the spec (`terminal:<state>`), as does no report
    (`no_output`). The change is the snapshot against the scratch tree: none fails the spec
    (`no_change`); `check_change` on the whole change fails it with its reasons.
@@ -96,7 +97,12 @@ from firstline.config import FixConfig
 from firstline.connectors.base import PermanentError, RetryableError
 from firstline.connectors.code.catalog import FixRepoSpec, RepoSpec
 from firstline.connectors.code.guarded import DEFAULT_LIMITS
-from firstline.engine.agent_spend import NOT_STARTED_RETRY, SDK_BUDGET_SHARE
+from firstline.engine.agent_spend import (
+    NOT_STARTED_RETRY,
+    PROVIDER_UNAVAILABLE,
+    SDK_BUDGET_SHARE,
+    provider_unavailable,
+)
 from firstline.engine.agent_stage import (
     AgentStage,
     Progress,
@@ -559,18 +565,20 @@ class FixBuildJob:
             # The agent proved no model request was made: nothing was booked, so the spec goes
             # back to approved and the job is tried again a little later (no attempt used).
             # `retryable`: the provider was unavailable, a cause kept apart in the reason.
-            reason = "agent_provider_unavailable" if result.retryable else "agent_not_started"
+            reason = PROVIDER_UNAVAILABLE if result.retryable else "agent_not_started"
             out.update(reason=reason, terminal=result.terminal)
             out["agent"] = hooks.stored({"report": None, "error": result.error}, redactor)
             if self._fixes.transition(row.id, FixStatus.APPROVED, expect={FixStatus.BUILDING}):
                 out["spec_status"] = FixStatus.APPROVED.value
             progress.spent = False
-            message = (
-                "agent provider unavailable; retrying later"
-                if result.retryable
-                else f"{LANE}: agent_not_started"
+            if result.retryable:
+                # An outage never uses up an approved build's attempts: no limit here.
+                raise provider_unavailable(
+                    self._runs, job, run_id, LANE, self._clock(), stop_after=None
+                )
+            raise RetryableError(
+                f"{LANE}: agent_not_started", retry_at=self._clock() + NOT_STARTED_RETRY
             )
-            raise RetryableError(message, retry_at=self._clock() + NOT_STARTED_RETRY)
         return self._conclude(
             job, redactor, run_id, hooks, row, spec, repo_spec, ready, result, runs, out
         )

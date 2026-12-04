@@ -28,7 +28,9 @@ agent was called is never retried.
    the configured log queries; the SDK gets 0.8x the reservation.
 7. Calls the agent and settles the ledger (`agent_spend.settle_agent_run`). `started=False`
    is released and SKIPPED (`agent_not_started`); with `retryable` (the provider was
-   unavailable) the job is deferred a few minutes, no attempt used.
+   unavailable) the job is deferred a few minutes, no attempt used, with a warning logged;
+   after PROVIDER_DEFERRAL_LIMIT such deferrals in a row (about an hour) it is no longer
+   deferred and uses its attempts.
 8. A terminal other than `completed`, or no spec, stores an `invalid` spec row (reason
    `terminal:<state>` or `no_output`); the run is FAILED and proposes nothing.
 9. Re-checks the revision: a newer one stores a `superseded` spec row (run SUPERSEDED).
@@ -62,7 +64,11 @@ from firstline.config import FixConfig
 from firstline.connectors.base import RetryableError
 from firstline.connectors.code.catalog import RepoSpec
 from firstline.engine import investigate_job as investigate
-from firstline.engine.agent_spend import NOT_STARTED_RETRY, SDK_BUDGET_SHARE
+from firstline.engine.agent_spend import (
+    PROVIDER_UNAVAILABLE,
+    SDK_BUDGET_SHARE,
+    provider_unavailable,
+)
 from firstline.engine.agent_stage import AgentStage, Progress, Refusal
 from firstline.engine.fix_rules import PathRules, validate_spec
 from firstline.engine.investigate_job import (
@@ -357,14 +363,12 @@ class FixSpecJob:
             if not result.started:
                 if result.retryable:
                     # The provider was unavailable: nothing was billed, so the job waits a
-                    # few minutes (no attempt used) and tries again.
-                    out.update(reason="agent_provider_unavailable", terminal=result.terminal)
+                    # few minutes (no attempt used) and tries again, up to
+                    # PROVIDER_DEFERRAL_LIMIT times in a row; then it uses its attempts.
+                    out.update(reason=PROVIDER_UNAVAILABLE, terminal=result.terminal)
                     out["agent"] = hooks.stored({"spec": None, "error": result.error}, redactor)
                     progress.spent = False
-                    raise RetryableError(
-                        "agent provider unavailable; retrying later",
-                        retry_at=self._clock() + NOT_STARTED_RETRY,
-                    )
+                    raise provider_unavailable(self._runs, job, run_id, LANE, self._clock())
                 # The agent proved no model request was made: nothing was booked.
                 out.update(reason="agent_not_started", terminal=result.terminal)
                 out["agent"] = hooks.stored({"spec": None, "error": result.error}, redactor)

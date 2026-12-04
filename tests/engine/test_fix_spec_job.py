@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -19,12 +20,13 @@ from fix_support import (
     fix_spec,
     spec_result,
 )
-from investigate_support import InvEnv, completed, spend
+from investigate_support import InvEnv, completed, seed_runs, spend
 
 from firstline.agents.fake import FakeCodeAgent
 from firstline.autonomy import ActionKind, Mode
 from firstline.config import BudgetConfig, FixConfig
 from firstline.connectors.base import PermanentError, RetryableError
+from firstline.engine.agent_spend import PROVIDER_DEFERRAL_LIMIT, PROVIDER_DEFERRED
 from firstline.engine.fix_spec_job import LANE, LEASE_SECONDS, PROMPT_TAG, STAGE, stored_finding
 from firstline.ports.agent import PlannedChange, SpecRequest, SpecResult
 from firstline.ports.code import RepoUnavailableError
@@ -633,3 +635,60 @@ def test_spec_retryable_not_started_releases_and_retries() -> None:
     # Deferred five minutes, no attempt used.
     assert (row["state"], row["attempts"]) == ("queued", 0)
     assert row["not_before"] == iso(env.clock.now + timedelta(minutes=5))
+
+
+def _spec_provider_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "firstline.engine.agent_spend" and r.levelno == logging.WARNING
+    ]
+
+
+def test_spec_provider_deferrals_stop_after_the_limit(caplog: pytest.LogCaptureFixture) -> None:
+    vendor = "upstream: organization acme-prod has no credit left"
+    result = SpecResult(terminal="error", started=False, retryable=True, error=vendor)
+    env = FixEnv(agent=FakeCodeAgent({}, specs={KEY: result}))
+    with caplog.at_level(logging.WARNING):
+        for _ in range(PROVIDER_DEFERRAL_LIMIT):
+            exc = env.work()
+            assert isinstance(exc, RetryableError) and exc.retry_at is not None
+            env.clock.now = exc.retry_at
+        exc = env.work()
+    # Not deferred again: a plain retryable error, so the job uses an attempt.
+    assert isinstance(exc, RetryableError) and exc.retry_at is None
+    row = env.conn.execute(
+        "SELECT state, attempts, not_before FROM jobs WHERE stage='fix_spec'"
+    ).fetchone()
+    assert (row["state"], row["attempts"], row["not_before"]) == ("queued", 1, None)
+    assert [(s, o.get("reason")) for _, s, o in env.spec_runs()] == [
+        ("skipped", PROVIDER_DEFERRED)
+    ] * PROVIDER_DEFERRAL_LIMIT + [("failed", "agent_provider_unavailable")]
+    deferred = f"fix_spec job for case {KEY}: agent provider unavailable; deferred 5 minutes"
+    gave_up = (
+        f"fix_spec job for case {KEY}: agent provider unavailable"
+        f" after {PROVIDER_DEFERRAL_LIMIT} deferrals in a row; not deferred again"
+    )
+    assert _spec_provider_warnings(caplog) == [deferred] * PROVIDER_DEFERRAL_LIMIT + [gave_up]
+    assert vendor not in caplog.text
+    # A run that gave up does not restart the count: the next one uses an attempt too.
+    exc = env.work()
+    assert isinstance(exc, RetryableError) and exc.retry_at is None
+
+
+def test_spec_run_that_was_not_a_provider_deferral_restarts_the_count() -> None:
+    result = SpecResult(terminal="error", started=False, retryable=True, error="429")
+    env = FixEnv(agent=FakeCodeAgent({}, specs={KEY: result}))
+    job_id = env.conn.execute("SELECT id FROM jobs WHERE stage='fix_spec'").fetchone()["id"]
+    deferred = ("skipped", {"reason": PROVIDER_DEFERRED})
+    limit = PROVIDER_DEFERRAL_LIMIT
+    seed_runs(env.conn, job_id, "fix_spec", [deferred] * limit)
+    seed_runs(
+        env.conn, job_id, "fix_spec", [("skipped", {"reason": "deferred: max_specs_per_day"})]
+    )
+    seed_runs(env.conn, job_id, "fix_spec", [deferred] * (limit - 1))
+    exc = env.work()
+    assert isinstance(exc, RetryableError) and exc.retry_at is not None
+    env.clock.now = exc.retry_at
+    exc = env.work()
+    assert isinstance(exc, RetryableError) and exc.retry_at is None
